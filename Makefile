@@ -77,17 +77,6 @@ $(BUILD)/client-delivery-steer: tests/client-connect.c $(CLIENT_SRC) src/lib/ctl
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=connect -o $@ tests/client-connect.c $(CLIENT_SRC)
 
-# Серверная половина обфускации (VPS, server/install.sh и архив steer-obfs-<версия>-<арх>.tar.gz в build.sh):
-# программа плагина obfs из тех же исходников (PROFILE_plug_obfs) — её команда obfs-server. Ядро (steerd)
-# этой команды с 2.1 не несёт, клиент сокета build/steer — тем более; без своей цели установка из исходников
-# клала на VPS бинарник, который отвечал «нет такой команды: obfs-server». Ни библиотек steer, ни wolfSSL
-# программе не нужно: собирается системным cc без зависимостей.
-.PHONY: obfs-server
-obfs-server: $(BUILD)/obfs-server
-$(BUILD)/obfs-server: $(PROFILE_plug_obfs) $(CORE_HDR) VERSION
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(DEFS) -o $@ $(PROFILE_plug_obfs)
-
 # Сборка под Android — тот же движок и те же исходники, у которого только умолчание выбора
 # платформы при запуске — телефон (-DSTEER_DEFAULT_PLATFORM=android, src/platform/platform.c):
 # своё поле метки (биты 22-27, в 0-21 пишет netd), свои каталоги (/data/misc/steer) и
@@ -108,8 +97,8 @@ spec-source-test: all
 spec-source-netns-test: all
 	unshare -n sh tests/spec-source/netns.sh "$(abspath $(BUILD)/steer)"
 
-test: $(BUILD)/tgpickmatch $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
-test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/hosttcpmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/warpmatch $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
+test: $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
+test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/hosttcpmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
 	@$(BUILD)/hy2rasmbudget
 	@$(BUILD)/clock64match
 	@$(BUILD)/loopfairmatch
@@ -119,9 +108,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/v2match.sh
 	@sh tests/mesh-client-diag.sh "$(BUILD)/steer"
 	@sh tests/specschemamatch.sh
-	@sh tests/tgwsmatch.sh
 	@sh tests/proto-netns-cleanup.sh
-	@BUILD=$(BUILD) sh tests/obfsserver.sh
 	@BUILD=$(BUILD) sh tests/noforward.sh
 	@BUILD=$(BUILD) sh tests/boxenv.sh
 	@sh tests/climatch.sh
@@ -144,8 +131,6 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(MAKE) client-delivery-test
 	@sh tests/pluginlimits.sh
 	@sh tests/pluginkindmatch.sh
-	@python3 tests/recheckmatch.py
-	@if command -v go >/dev/null; then GOCACHE="$${GOCACHE:-$(abspath $(BUILD))/recheck-gocache}" go test tools/recheck-helper/*.go; else echo 'ReCheck: Go не установлен — тесты адаптера пропущены'; fi
 	@sh tests/reroutematch.sh
 	@sh tests/supdmatch.sh
 	@sh tests/modhello.sh
@@ -184,12 +169,6 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(BUILD)/helpersmatch
 	@$(BUILD)/rrkeepmatch
 	@$(BUILD)/runmatch
-	@$(BUILD)/dcmatch
-	@$(BUILD)/msgsplitmatch
-	@$(BUILD)/warmmatch
-	@$(BUILD)/upmatch
-	@$(BUILD)/tgwsfailmatch
-	@$(BUILD)/tgpickmatch
 	@$(BUILD)/h2match
 	@$(BUILD)/grpcmatch
 	@$(BUILD)/xhupmatch
@@ -238,7 +217,6 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/hwidmatch.sh
 	@$(BUILD)/awgmatch
 	@$(BUILD)/awgmatch-android
-	@$(BUILD)/warpmatch
 	@sh tests/awgns.sh
 	@$(BUILD)/irmatch
 	@$(BUILD)/irmatch-android
@@ -330,7 +308,7 @@ ext-syntax:
 # STEER_WOLFSSL или скачивание со сверкой суммы; не нашлись — ГРОМКИЙ пропуск, а не падение.
 # Вся логика — в tests/ext-test.sh, как у прочих *.sh-стендов.
 # Зависимости — не для сборки стендов самого ext-test (их он собирает сам), а для последнего шага,
-# libs-test: tgwsmatch берёт каталог плагинов у $(BUILD)/pkhooks, specschemamatch и nestlong —
+# libs-test: каталог плагинов стендов берёт хуки у $(BUILD)/pkhooks, specschemamatch и nestlong —
 # $(BUILD)/steerd и $(BUILD)/steer. В чистом дереве (свежий worktree) без них ext-test падал
 # «не собран», хотя код был в порядке.
 ext-test: all $(BUILD)/pkhooks
@@ -378,25 +356,6 @@ $(BUILD)/dupfragmatch: tests/dupfragmatch.c tests/unit.h $(DNSD_SRC) src/dnsd/du
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/dupfragmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
 
-# Парсер конфигурации проверяется отдельной программой по той же причине: load_spec
-# читает файл и зовёт die()/exit(2) на неверной спеке — перехватить это через подкоманду
-# движка нельзя. load_spec ошибку возвращает (правило 5, docs/architecture.md, раздел 2), и
-# стенд линкуется с парсером отдельным объектом (MODEL_SRC) — см. tests/specmatch.c.
-# Таблица дата-центров Telegram — см. пояснение в самом стенде. Криптографию моста (гамму
-# AES-CTR через src/lib/scrypto.h) стенд подменяет своими функциями sc_aesctr_*: настоящей
-# библиотеки в `make test` нет по построению (см. ext-syntax).
-$(BUILD)/dcmatch: tests/dcmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/lib/evline.c src/lib/scrypto.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/dcmatch.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC)
-
-$(BUILD)/msgsplitmatch: tests/msgsplitmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/lib/evline.c src/lib/scrypto.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/msgsplitmatch.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC)
-
-# Запас поднятых соединений — там же и по той же причине: warm_* статические.
-$(BUILD)/warmmatch: tests/warmmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/lib/evline.c src/lib/scrypto.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/warmmatch.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC)
 
 # Исходы пробы браузерным рукопожатием и то, как она их называет (I-272). Там же и по той же
 # причине: bind_local и hello12_build статические. Срок пробы подменён секундой — с шестью
@@ -406,19 +365,6 @@ $(BUILD)/tlsprobematch: tests/tlsprobematch.c src/proto/tls/tlsprobe.c src/proto
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
 
-# Освобождение соединения наверх: чем обозначено «дескриптора нет» (I-204). Там же и по той
-# же причине: up_drop статическая.
-$(BUILD)/upmatch: tests/upmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/lib/evline.c src/lib/scrypto.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/upmatch.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC)
-
-# Пути отказа моста, которых прогон настоящего бинаря не достаёт: длинная строка списка
-# запасных доменов, отказ источника случайности, отказ рукопожатия после разворота ключа
-# (I-155, I-196, I-197), срок затишья сессии через веб-сокет и причины её конца. Там же и по
-# той же причине: alt_init, ws_upgrade, tls_start и pump статические.
-$(BUILD)/tgwsfailmatch: tests/tgwsfailmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/lib/evline.c src/lib/scrypto.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/tgwsfailmatch.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC)
 
 $(BUILD)/specmatch: tests/specmatch.c $(MODEL_KINDS) src/kinds/awg.c src/model/spec.h
 	@mkdir -p $(BUILD)
@@ -457,15 +403,6 @@ $(BUILD)/awgmatch: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/awg.c src/
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/awgmatch.c $(BUILD)/awgconf-test.o $(filter-out src/kinds/awgdev.c src/lib/awgconf.c,$(MODEL_KINDS))
 
-# Модуль steer-warpbox без сети: группа kind: warp в спеке, JSON по пути, файл туннеля и маски I1
-# через разбор awg ядра (tests/warpmatch.c).
-$(BUILD)/warpmatch: tests/warpmatch.c src/kinds/awg.c src/kinds/awg.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h \
-                    src/proto/warp/wbjson.c src/proto/warp/wbmask.h src/proto/warp/wbpolicy.h src/proto/warp/wbexpand.c src/plugkit/pkjson.c \
-                    $(MODEL_KINDS) src/model/spec.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/warpmatch.c src/kinds/awg.c src/proto/warp/wbconf.c src/proto/warp/wbjson.c \
-		src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c $(MODEL_KINDS)
-
 $(BUILD)/awgmatch-android: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/awgmatch.c $(BUILD)/awgconf-test.o $(filter-out src/kinds/awgdev.c src/lib/awgconf.c,$(MODEL_KINDS))
@@ -487,14 +424,11 @@ $(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h tests/memcap.h $(MODEL_KIND
 # Хуки официальных плагинов без сети (tests/pkhooks.c): программа bin/<id> каталога плагинов стендов ядра
 # (tests/plugroot.sh) — check и expand те же, что у настоящих программ протоколов.
 PKHOOKS_SRC := src/plugkit/plugkit.c src/plugkit/pkjson.c src/plugkit/pktun.c src/proto/xsteer/xshook.c \
-               src/proto/tgws/tghook.c src/proto/warp/wbexpand.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC) src/lib/err.c
+               src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC) src/lib/err.c
 $(BUILD)/pkhooks: tests/pkhooks.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/pkhooks.c $(PKHOOKS_SRC)
 
-$(BUILD)/tgpickmatch: tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) src/lib/monotime.h tests/unit.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=posix_spawn,--wrap=posix_spawn_file_actions_addopen,--wrap=pthread_create,--wrap=sleep,--wrap=clock_gettime -o $@ tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) -lpthread
 
 # Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
 $(BUILD)/pkmatch: tests/pkmatch.c src/proto/vless/vlmain.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
@@ -1038,13 +972,13 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 # .gitignore об этом прямо предупреждает, а clean их сносил (I-023). Удаляются
 # только артефакты: то, что здесь же и собирается, плюс упаковка из build.sh.
 clean:
-	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch tgpickmatch)
+	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch)
 	@rm -rf $(BUILD)/hy2-audit
 	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
-	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
+	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
 	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsdatabench $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xlossless $(BUILD)/xsqosmatch $(BUILD)/xsquicmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xsrouting $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
-	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
+	       $(BUILD)/steer-hub $(BUILD)/steer-ext \
 	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
@@ -1265,113 +1199,19 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all: expor
 perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
 
-.PHONY: warp-control-test warp-owner-netns-test
-$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbclient.c src/proto/warp/wbclient.h src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
+# Обработчики HTTP/3 туннеля MASQUE (вид tunnel:masque плагина proxy) без сокетов, TUN и библиотеки QUIC.
+$(BUILD)/masque-frames: tests/masque-frames.c tests/unit.h src/proto/proxy/pxmasque.c src/proto/proxy/pxmasque.h src/proto/quic/quic.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-$(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbpolicy.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
-warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpstate $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
-	$(BUILD)/warpmatch
-	python3 tests/warpcontrol.py $(BUILD)/warpcontrol $(BUILD)/warpstate
-	python3 -B tests/warpbroker.py $(BUILD)
-test: warp-control-test
+	$(CC) $(CFLAGS) -DSTEER_PXMQ_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
+.PHONY: masque-frames-test
+masque-frames-test: $(BUILD)/masque-frames
+	$<
+test: masque-frames-test
 
-# Explicit, privileged gate; never a prerequisite of ordinary tests.
-warp-owner-netns-test:
-	@set -e; for t in awg masque; do for f in drop direct; do for a in plain offload; do \
-	    sh tests/warp-owner-netns.sh $$t $$f "$(PKG)" $$a; done; done; done
-$(BUILD)/warp-masque-frames: tests/warp-masque-frames.c tests/unit.h src/proto/warp/wbmq.c src/proto/warp/wbmq.h src/proto/quic/quic.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_WBMQ_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
-.PHONY: warp-masque-frames-test
-warp-masque-frames-test: $(BUILD)/warp-masque-frames
-	$<
-test: warp-masque-frames-test
-
-.PHONY: warp-masque-peer-test
-warp-masque-peer-test:
-	python3 -B tests/warp-masque-probe.py "$(PKG)"
-
-.PHONY: warp-registration-test
-$(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c src/plugkit/pkjson.c src/proto/warp/wbreg.c src/proto/warp/wbbudget.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbbudget.h src/proto/warp/wbreg.h src/proto/warp/wbhttps.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read,--wrap=clock_gettime -o $@ $(filter %.c,$^)
-warp-registration-test: $(BUILD)/warpregistration
-	python3 -B tests/warpregistration.py $<
-	python3 -B tests/warp-registration-paths.py $<
-test: warp-registration-test
-.PHONY: warp-registration-conf-test
-warp-registration-conf-test: $(BUILD)/steerd $(BUILD)/pkhooks $(BUILD)/warpcontrol
-	python3 -B tests/warp-registration-conf.py $(BUILD)
-test: warp-registration-conf-test
-$(BUILD)/warpcandidates: tests/warpcandidates.c src/proto/warp/wbcandidate.c src/proto/warp/wbcandidate.h src/lib/jsonw.c
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-.PHONY: warp-candidate-test
-warp-candidate-test: $(BUILD)/warpcandidates
-	$<
-test: warp-candidate-test
-
-$(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbscan.h src/proto/warp/wbpolicy.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h src/proto/warp/wbmask.h src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep,--wrap=getrandom -o $@ $(filter %.c,$^)
-$(BUILD)/warp-ping: tests/warp-ping.c src/proto/warp/wbping.c src/proto/warp/wbping.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -ftrapv -Wl,--wrap=clock_gettime,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recv,--wrap=__recv_chk -o $@ $(filter %.c,$^)
-.PHONY: warp-scan-test
-warp-scan-test: $(BUILD)/warpscan $(BUILD)/warp-ping
-	$<
-	$(BUILD)/warp-ping
-test: warp-scan-test
-
-.PHONY: warp-scan-owner-test
-warp-scan-owner-test:
-	python3 -B tests/warp-scan-owner.py "$(PKG)"
-$(BUILD)/warpslot: tests/warpslot.c src/proto/warp/wbslot.c src/proto/warp/wbconf.c src/proto/warp/wbslot.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-.PHONY: warp-slot-test
-warp-slot-test: $(BUILD)/warpslot
-	$<
-test: warp-slot-test
-$(BUILD)/warpgate: tests/warpgate.c src/proto/warp/wbipc.c src/lib/ownergate.h src/lib/ownerlease.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-.PHONY: warp-gate-test
-warp-gate-test: $(BUILD)/warpgate
-	$<
-test: warp-gate-test
-$(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbregnet.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbdns.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk,--wrap=fopen -o $@ $(filter %.c,$^)
-.PHONY: warp-route-test
-warp-route-test: $(BUILD)/warp-route
-	$<
-test: warp-route-test
-$(BUILD)/warpfix: tests/warpfix.c src/proto/warp/wbfix.c src/proto/warp/wbfix.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-.PHONY: warp-fix-test
-warp-fix-test: $(BUILD)/warpfix
-	$<
-test: warp-fix-test
-.PHONY: warp-transaction-test
-warp-transaction-test:
-	sh tests/warp-transaction.sh "$(PKG)"
-
-WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbscan.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
-WARP_TXN_WRAP := pk_status_write clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev wb_trace_live if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
-$(BUILD)/warp-recovery: tests/warp-transaction.c src/plugkit/plugkit.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
-		-o $@ $(filter-out src/proto/warp/wbmain.c,$(filter %.c,$^)) -pthread
-.PHONY: warp-recovery-test
-warp-recovery-test: $(BUILD)/warp-recovery $(BUILD)/warpcontrol
-	@t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; cd "$$t" && "$(abspath $<)"
-	python3 -B tests/warp-owner-priority.py $(BUILD)/warp-recovery $(BUILD)/warpcontrol
-test: warp-recovery-test
+# Проба и сессия MASQUE к своему серверу на петле (без TUN и прав): объекты из собранного пакета.
+.PHONY: masque-peer-test
+masque-peer-test:
+	python3 -B tests/masque-probe.py "$(PKG)"
 
 .PHONY: tags-test
 tags-test: all

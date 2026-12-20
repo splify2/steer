@@ -183,6 +183,11 @@ size_t pk_node_list(const struct pk_tun *t, size_t usable, int *dst, size_t max)
 int pk_node_named(const struct pk_tun *t) { return t->nodes_n == 1 && t->chosen_n == 1; }
 
 int pk_tun_check_hook(int (*extra)(const struct pk_tun *t, const struct pk_out *o, char *err, size_t errn)) {
+    return pk_tun_check_hook_own(NULL, NULL, extra);
+}
+
+int pk_tun_check_hook_own(const char *own_kind, int (*own)(const struct pk_out *o, char *err, size_t errn),
+                          int (*extra)(const struct pk_tun *t, const struct pk_out *o, char *err, size_t errn)) {
     char err[512];
     struct pk_out o;
     memset(&o, 0, sizeof o);
@@ -192,6 +197,13 @@ int pk_tun_check_hook(int (*extra)(const struct pk_tun *t, const struct pk_out *
     o.keys = pkj_get(o.output, "keys");
     snprintf(o.tun.name, sizeof o.tun.name, "%s", pkj_str(pkj_get(o.output, "name")) ? pkj_str(pkj_get(o.output, "name")) : "");
     snprintf(o.kind, sizeof o.kind, "%s", pkj_str(pkj_get(o.output, "kind")) ? pkj_str(pkj_get(o.output, "kind")) : "");
+    if (own_kind && own && !strcmp(o.kind, own_kind)) {
+        /* Вид без подписки и узлов (у него свои ключи): разбор — его собственный. */
+        int rc = own(&o, err, sizeof err);
+        if (rc) fprintf(stderr, "%s\n", err);
+        pkj_free(o.doc);
+        return rc ? 2 : 0;
+    }
     struct pk_tun t;
     int bad = pk_tun_load(&o, &t, err, sizeof err) != 0 ||
               pk_tun_check(&t, err, sizeof err) != 0 ||

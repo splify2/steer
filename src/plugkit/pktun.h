@@ -61,6 +61,9 @@ int pk_node_named(const struct pk_tun *t);
 /* Хук check вида туннеля (steer-api.md, 3.2): stdin — {"output":{"keys":…}}, отказ — код 2 и строка
  * в stderr. extra — свои проверки протокола поверх общих (NULL — нет). */
 int pk_tun_check_hook(int (*extra)(const struct pk_tun *t, const struct pk_out *o, char *err, size_t errn));
+/* То же, но вид own_kind разбирает own (вид со своими ключами, без подписки и узлов: tunnel:masque). */
+int pk_tun_check_hook_own(const char *own_kind, int (*own)(const struct pk_out *o, char *err, size_t errn),
+                          int (*extra)(const struct pk_tun *t, const struct pk_out *o, char *err, size_t errn));
 
 /* Строка diag в файл состояния (steer-api.md, 2.3): {"id","verdict","what","why"} через запятую. */
 void pk_diag_json(char **buf, const char *id, const char *verdict, const char *what, const char *why);

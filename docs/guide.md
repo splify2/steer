@@ -77,14 +77,12 @@ opkg install /tmp/luci-app-steer_${V}_all.ipk
 |---|---|---|
 | `vless` | выход `kind: tunnel, protocol: vless` — VLESS/Reality по подписке или ссылкам `vless://` ([docs/vless.md](vless.md)) | `steer-core` |
 | `hysteria2` | `protocol: hysteria2` — QUIC, Brutal, Salamander, прыжки по портам ([docs/hysteria2.md](hysteria2.md)) | `steer-core` |
-| `proxy` | `protocol: trojan`, `shadowsocks`, `socks`, `http`, `vmess` ([docs/proxy.md](proxy.md)) | `steer-core` |
+| `proxy` | `protocol: trojan`, `shadowsocks`, `socks`, `http`, `vmess`, `masque` ([docs/proxy.md](proxy.md)) | `steer-core` |
 | `xsteer` | выход `kind: xsteer` — клиент сети нод Steer ([docs/xsteer.md](xsteer.md)) | `steer-core` |
-| `obfs` | обфускатор для выхода `kind: interface` с ключом `obfs`: WireGuard поверх поддельного TCP | `steer-core` |
-| `warpbox` | выход `kind: warp` — Cloudflare WARP: регистрация, подбор точек, watchdog туннелей ([docs/warp.md](warp.md)); ставит и `awg` | `steer-core` |
 | `awg` | [WireGuard и AmneziaWG](amnezia.md) в ядре Linux или через TUN, выход `kind: awg` | `steer-core` |
-| `net1` | общая сетевая библиотека плагинов `vless`, `hysteria2`, `proxy`, `xsteer` и `warpbox`; ставится вместе с ними | `steer-core` |
-| `recheck` | [Обработка прямого трафика в NFQUEUE](recheck.md), отдельный процесс на выход | [Дополнительный каталог](https://splify2.github.io/splify2-extended-plugins/index.json) |
-| `tgws` | выход `kind: tgws` — мост Telegram; пул доменов, пути и адреса дата-центров, туннели WARP — настройки плагина | репозиторий `splify2-extended-plugins` |
+| `net1` | общая сетевая библиотека плагинов `vless`, `hysteria2`, `proxy` и `xsteer`; ставится вместе с ними | `steer-core` |
+
+Плагины `obfs`, `warpbox`, `recheck` и `tgws` в 2.8 убраны; MASQUE — `protocol: masque` плагина `proxy`.
 
 Если плагин отсутствует или выключен, `steer apply` отклонит конфигурацию с таким выходом. В `steer status` у выхода появится отметка `unavail` и причина. Список доступных типов выходов и параметров показывает `steer spec-schema`.
 
@@ -124,17 +122,6 @@ opkg install /tmp/luci-app-steer_${V}_all.ipk
 Начиная с 2.1 пакет `steer-core` заменяет `steer`, `libsteer`, `libsteer-wolfssl` и отдельные пакеты модулей. Например, вместо `steer-vless` менеджер ставит `vless`. Для `tgws` нужен дополнительный каталог. Выход `kind: zapret` в [формате v2](spec-v2.md) больше не поддерживается.
 
 При удалении `steer-core` скрипт ждёт по умолчанию 60 секунд. Если `/usr/sbin/steerd` не появился снова, скрипт удаляет файлы плагинов, кэш и `state.json`. Настройки `plugins/conf` и `plugins/repos.d` остаются в `/etc/steer`.
-
-### Как выбрать путь моста Telegram
-
-В спеке у выхода остаётся `kind: tgws, domain: tg.example`. Остальное меняется в **настройках плагина tgws**, общих для его выходов. Если свой домен работает, после обновления ничего включать не нужно.
-
-- Нужны запасные посредники? Добавьте свои в `domains` или включите **«Использовать встроенный список доменов Cloudflare»** (`default_domains`). Снимок из 20 публичных зон добавляется после своих; из сети он не обновляется. Такой посредник видит адрес роутера и объём обмена.
-- Ответы бывают, но одна зона перегружена? **«Чередовать домены Cloudflare»** (`cf_balance`) начинает очередной дозвон со следующего домена. Активный разговор не переезжает. Ручной WS-маршрут ДЦ важнее ротации. Без неё первым среди CF остаётся домен из маршрута/замера, затем домен выхода и запасные.
-- Часто ждёте подключения к прямой WS-точке Telegram? **«Пробовать Cloudflare до прямого WebSocket»** (`cf_priority`) ставит её после CF. Это не меняет заданный или измеренный `direct` и не отключает WARP. Если и они должны быть исключены, проверьте `routes`, `pick` и `warp`: одного `cf_priority` недостаточно.
-- Есть IPv6 от роутера до CDN? **«Разрешить IPv6 для подключения к WebSocket»** (`upstream_ipv6`) разрешает резолверу вернуть оба семейства. Это не добавляет перехват IPv6 клиентов.
-
-Все четыре переключателя по умолчанию выключены. Путь до выбранного домена проверяется обменом с ДЦ, например `steer tgws-probe media --node 203 --domain tg.example`. [Сверка с апстримами и подписи для панели](tgws-upstream.md).
 
 ### Ошибка apk после прерванной установки
 
@@ -273,8 +260,8 @@ outputs:
 
 - `kind` — `direct` (не маршрутизировать), `interface` (уже существующее устройство), `awg`
   (AmneziaWG, устройство заводит ядро), `block` (трафик правила не пропускается), `group` (группа
-  выходов) и виды плагинов: `tunnel` (VLESS, hysteria2, trojan, shadowsocks, socks, http, vmess),
-  `xsteer`, `warp`, `tgws`.
+  выходов) и виды плагинов: `tunnel` (VLESS, hysteria2, trojan, shadowsocks, socks, http, vmess,
+  MASQUE) и `xsteer`.
 - `group` — `members` по предпочтению и способ выбора `pick`: `order` — первый живой, `latency` —
   самый быстрый с допуском, `manual` — выбор человека (`steer select <группа> <член>`), `balance` —
   новые соединения раздаются по живым членам. У `order` и `latency` установленное соединение
@@ -307,11 +294,12 @@ outputs:
   пути продвигает ближайшую попытку, но не запускает параллельные круги. Без сетевого события
   (например, при перезапуске сервера) helper узнаёт о восстановлении следующей пробой.
 
-- `obfs` — WireGuard поверх поддельного TCP, только для `kind: interface` (нужен плагин `obfs`). Поля:
+- `obfs` — WireGuard поверх поддельного TCP, только для `kind: interface`; ведёт его сторонний плагин
+  (официальный `obfs` в 2.8 убран). Поля:
   `server` и `listen` — `адрес:порт` литералами (`"203.0.113.10:4567"`, `"127.0.0.1:51820"`;
   `listen` должен совпадать с `Endpoint` пира WireGuard), `mode` — `wg-over-tcp` (умолчание).
 
-Подмену адреса IPv4 (masquerade) для выходов `interface`, `awg` и членов WARP ставит само ядро steer в
+Подмену адреса IPv4 (masquerade) для выходов `interface`, `awg` и `tunnel:masque` ставит само ядро steer в
 своей таблице — в зоне fw4 она не нужна.
 
 ### Правила
@@ -476,8 +464,7 @@ steer version --json       # версии ядра, steer-api и steer-abi
 Команды плагинов: `vless-nodes`, `vless-probe`, `sub-fetch`, `sub-quota`, `sub-check`, `tls-probe`
 (плагин `vless`, [docs/vless.md](vless.md)); `hysteria2-nodes`, `hysteria2-probe` (плагин
 `hysteria2`); `proxy-nodes`, `proxy-probe` (плагин `proxy`); `xsteer-key`, `xsteer-link`,
-`xsteer-peers`, `xsteer-check` (плагин `xsteer`); `warp-scan`, `warp-reg` (плагин `warpbox`);
-`obfs-server` (плагин `obfs`). Справка — `steer help <команда>`, когда плагин стоит.
+`xsteer-peers`, `xsteer-check` (плагин `xsteer`). Справка — `steer help <команда>`, когда плагин стоит.
 
 `sub-fetch` скачивает подписку с потолком 64 МиБ на скачанное и на распакованное тело. Ответ панели
 без единого пригодного узла не заменяет рабочую подписку: отказ «прежняя подписка оставлена».
@@ -554,13 +541,12 @@ netfilter, и перенаправление порта 53 забирает да
 настройку не трогает — она общесистемная, её ставят docker и libvirt.
 
 **Трафик уходит в туннель и не возвращается.** У устройства выхода нет подмены адреса (NAT). Для
-выходов `interface`, `awg` и членов `kind: warp` masquerade IPv4 ставит само ядро steer, в своей
+выходов `interface`, `awg` и `tunnel:masque` masquerade IPv4 ставит само ядро steer, в своей
 таблице (цепочка `postrouting_nat4`); выходам, которые сами завершают соединения (VLESS, hysteria2,
 прокси), и xsteer она не нужна. `diag` проверяет подмену для устройства и говорит об этом отдельной
 строкой.
 
-**Через туннель работает всё, кроме больших пакетов.** MTU. Особенно при обфускации, см.
-[server/README.md](../server/README.md).
+**Через туннель работает всё, кроме больших пакетов.** MTU.
 
 **Правило заведено, а трафик им не идёт.** Проверьте порядок: побеждает первое совпавшее правило. И
 посмотрите `for` — если клиента там нет, правило его не касается.
@@ -587,26 +573,6 @@ N` (номер таблицы — в `/var/lib/steer/registry`): в таблиц
 отказ (TCP — `RST`, UDP — ICMP «порт недоступен»), а медленные читатели ждут; журнал называет
 занятое и бюджет. Бюджет в мегабайтах задаёт переменная окружения `STEER_TUN_MEM_MB`. Рукопожатие с
 узлом целиком укладывается в 16 с.
-
-## Обфускация: WireGuard поверх TCP
-
-На роутере нужен плагин `obfs`, на VPS с WireGuard — сервер из [последнего релиза Steer](https://github.com/splify2/steer/releases/latest) или [ветки dist-vps](https://github.com/splify2/steer/tree/dist-vps). Выберите `x86_64` или `aarch64` для сервера.
-
-```sh
-V=2.7.3   # версия скачанного архива
-tar -xzf steer-obfs-$V-x86_64.tar.gz
-cd obfs-x86_64 && sudo sh install.sh --port 4567 --forward 127.0.0.1:51820
-```
-
-Бинарник в архиве статический — компилятор на сервере не нужен. Подробности, требования к
-firewall и расчёт MTU — [server/README.md](../server/README.md).
-
-Формат на проводе совместим с [phantun](https://github.com/dndx/phantun): с той стороны может
-стоять `phantun_server`.
-
-Этот слой **не шифрует** (это делает WireGuard) и не защищает от целенаправленного зондирования:
-поток без ретрансмиссий отличим от настоящего TCP при анализе. Задача — пройти там, где UDP режут,
-а не спрятаться от исследователя.
 
 ## Сборка из исходников
 
@@ -654,10 +620,8 @@ Brutal), которые в дереве не лежат, а скачиваютс
 - [docs/hysteria2.md](hysteria2.md) — клиент hysteria2: формат узла, Brutal, Salamander и Gecko,
   прыжки по портам, слежка за узлом.
 - [docs/proxy.md](proxy.md) — клиенты trojan, shadowsocks, socks, http и vmess: форматы ссылок,
-  что поддерживается и что нет.
+  что поддерживается и что нет; туннель MASQUE.
 - [xsteer](xsteer.md) — клиент сети нод Steer, импорт профиля и выбор транспорта.
-- [docs/warp.md](warp.md) — Cloudflare WARP выходом `kind: warp`.
-- [server/README.md](../server/README.md) — серверная половина обфускации.
 
 ## Известные ограничения
 

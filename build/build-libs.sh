@@ -398,7 +398,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
         compile "$_pf" "$_od" $_ps
         if [ "$_net" = tls ]; then
             # shellcheck disable=SC2086
-            $CC $(optf "$CRYPTO") $_pf -DSC_ABI_TGWS $WCFLAGS -c "$CRYPTO" -o "$_od/$(echo "$CRYPTO" | tr / _).o"
+            $CC $(optf "$CRYPTO") $_pf $WCFLAGS -c "$CRYPTO" -o "$_od/$(echo "$CRYPTO" | tr / _).o"
             # shellcheck disable=SC2086
             link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$WSO" $_ldi $RPL -Wl,--gc-sections -Wl,--as-needed
         elif [ "$_net" = 1 ]; then

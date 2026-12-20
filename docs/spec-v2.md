@@ -195,9 +195,7 @@ rules:
 | `tunnel` | `protocol: vless`, `hysteria2`, `trojan`, `shadowsocks`, `socks`, `http` или `vmess`; `subscription`, `nodes`, `device`, `transport`, `insecure`, `exclude`, `exclude_name`, `only_name`, `only`, `active`, `by`, `interval`, `silence`, `pick`, `tolerance` | туннель по подписке; `subscription` — файл подписки (v1: `sub_file`), `nodes` — номера или точные имена пригодных узлов по предпочтению (пусто — первый рабочий); `transport` — какими транспортами узлов ходить (ниже; только у vless); `exclude`, `exclude_name` — какие узлы не брать, `only`, `only_name` — какие страны и куски имени оставить (ниже; у всех протоколов); `active`, `by`, `interval`, `silence`, `pick`, `tolerance` — сколько узлов работают сразу, как делятся соединения, как выбираются узлы и как клиент следит за ними (ниже, «Пул узлов туннеля») | `vless`; `hysteria2`; `proxy` — trojan, shadowsocks, socks, http, vmess |
 | `xsteer` | `conf`, `bootstrap_file`, `transport`, `node`, `fixed_endpoint`, `receive_kbps`, `provider_root`, `certificate`, `tls_mode`, `tls_name`, `tls_ca_file`, `stream`, `stream_port`, `device` | [клиент xsteer 1 и 2](xsteer.md#клиент-xsteer-2), по умолчанию `{etc}/xsteer/<имя>.conf`. В v2 `transport: auto` пробует QUIC и TCP, `node` принимает имя или код страны. `receive_kbps: 0` включает [автооценку](xsteer.md#скорость-и-очереди) | `xsteer` |
 | `awg` | `conf`, `device`, `userspace` | [AmneziaWG и WireGuard](amnezia.md), путь по умолчанию `{etc}/awg/<имя>.conf`. `auto` выбирает доступный модуль Linux или TUN, `required` требует TUN, `off` требует модуль. На Android доступны `auto` и `required`, оба используют TUN | `awg` (код вида в ядре Steer) |
-| `tgws` | `domain` | мост Telegram; `domain` нужен только без настроенного пула; пул доменов, пути дата-центров и туннели WARP — настройки плагина | `tgws` (репозиторий `splify2-extended-plugins`) |
 | `group` | `members`, `pick`, `default`, `tolerance`, `interval`, `url`, `idle_timeout`, `weights`, `by`, `only`, `exclude` | группа выходов (ниже) | — |
-| `warp` | `count`, `transport`, `countries`, `exclude_countries`, `pick`, `tolerance`, `interval`, `url`, `idle_timeout`, `on_fail`, `over`, `ipv6` (`nat` или `off`) | Cloudflare WARP: группа из `count` туннелей «<имя>.<n>» (по умолчанию один: самую быструю точку входа плагин держит у того же устройства) — `awg` или, с `transport: masque`, MASQUE (устройство TUN плагина); `count` — 1..255; `transport` — `awg` (умолчание) или `masque`; `pick` — `latency` (умолчание) или `order`; `interval` по умолчанию 600 с; `ipv6` по умолчанию `nat`; имя выхода не длиннее 27 знаков. Регистрацию и точки ведёт плагин ([docs/warp.md](warp.md)) | `warpbox` (тянет `awg`) |
 
 `kind: interface` на Ethernet-WAN берёт шлюз из `main` на указанном устройстве, отдельно для
 IPv4 и IPv6: сначала `default via`, иначе самый широкий маршрут `via`; при равной длине — меньшая
@@ -205,10 +203,6 @@ IPv4 и IPv6: сначала `default via`, иначе самый широкий
 идёт по IPv4: без шлюза она не запускается, действует `on_fail`, а `status` и `diag` называют
 причину. Сторож не перезапускает устройство, через которое проходит `default` роутера хотя бы
 одного семейства. У туннелей point-to-point и NOARP шлюз не требуется.
-
-Для `kind: recheck` см. [ключи выхода, миграцию `opts_file`, status и поведение при отказе](recheck.md).
-
-У `kind: tgws` единственный ключ вида — `domain`; его можно опустить при `default_domains: true` или непустом `domains` в настройках плагина. Не добавляйте `default_domains`, `cf_balance`, `cf_priority` или `upstream_ipv6` в YAML выхода: это четыре независимых boolean **настройки плагина**, по умолчанию `false`. Они соответственно добавляют публичные зоны к `domains`, чередуют CF-домены между дозвонами, ставят CF перед прямым WebSocket и разрешают исходящие соединения к WS по IPv6. Формат `routes` не меняется: например, `203 ws tg.example` и `203m direct` задают разные пути. Без своей записи для 203 действует прежний выбор по ДЦ2. [Примеры и взаимодействие с автоподбором](guide.md#как-выбрать-путь-моста-telegram).
 
 `kind: zapret` убран в 2.1.0 вместе с обработчиком `steer-nfqws`: спека с ним отвергается с названием
 замены — модуль DPI recheck или `kind: direct`. `on_fail: zapret` (уживание с системным zapret) остался.
@@ -228,14 +222,10 @@ IPv4 и IPv6: сначала `default via`, иначе самый широкий
 PMTU задаются в узле подписки. [Отложенное подключение](hysteria2.md#отложенное-подключение)
 меняет момент готовности выхода. В спеке v1 hysteria2 не выражается.
 
-`kind: warp` — выход через Cloudflare WARP одной строкой, только с плагином warpbox. Подготовка спеки
-(хук `expand` плагина) разворачивает его в группу с именем выхода и члены `<имя>.1` … `<имя>.<count>`: вида `awg` с файлами
-`{etc}/warp/<имя>-<n>.conf` (файлы пишет плагин, а до первого файла член ждёт и ошибкой apply не
-считается) или, с `transport: masque`, вида `plugin-device` — устройство TUN, которое держит процесс плагина-владельца
-(руками этот вид в спеке не пишется: его принимает только подготовленная спека и только с `owner`). Подмену IPv4 на устройствах членов ставит само ядро (`postrouting_nat4`). Имена членов заняты: выход с таким именем рядом — отказ разбора. `steer spec convert`
-печатает выход обратно одной строкой `kind: warp`. Ключи и поведение — [docs/warp.md](warp.md).
+Виды `warp`, `tgws` и `recheck` (плагины warpbox, tgws, recheck) в 2.8 убраны: спека с ними загружается, такой выход
+недоступен. MASQUE — `protocol: masque` плагина proxy ([docs/proxy.md](proxy.md#masque)).
 
-`protocol: trojan`, `shadowsocks`, `socks`, `http`, `vmess` — клиенты протоколов прокси
+`protocol: trojan`, `shadowsocks`, `socks`, `http`, `vmess`, `masque` — клиенты протоколов прокси
 (podkop/forkop поверх steer через коннектор sing-box), только с плагином proxy (без него —
 «нужен плагин proxy — поставить»). Узлы из подписки:
 стандартные share-ссылки `trojan://`, `ss://`, `socks*://`, `http(s)://`, `vmess://`
@@ -1055,7 +1045,5 @@ rules:
 | `family: 6` у правила со списком `srs` | списками `prefixes_file` и `domains_file` либо `to: all` |
 | `torrent` у правила со списком `srs` | `to: all` или списки `prefixes_file` и `domains_file` |
 | `quic: block` у правила со списком `srs` | отдельный список `all: true, proto: udp, ports: [443]` с `out` в выход `block` выше правила (для всех адресов) |
-
-У `kind: warp` порядок `member_order` задаётся номерами стабильных слотов, а не именами Linux-устройств. Начиная с 2.4.3 `countries` и `exclude_countries` фильтруют страну колонии, не страну видимого сайтами адреса. Поля `source`, `geo_policy`, `optimization` и `repair` проверяются схемой установленного warpbox; пример и старые умолчания — в [warp.md](warp.md).
 
 **Теги выходов.** `tags: [LTE, Мобильный]` — метаданные любого выхода, включая группу. Каждый тег — 1–32 знака Unicode без управляющих; сравнение точное, с учётом регистра. У группы отдельный ключ `members_tags: [LTE]`: после явных `members` добавляются все остальные выходы с любым указанным тегом, в порядке `outputs`, кроме самой группы. Отбор повторяется при каждом apply. Все четыре `pick` используют один состав; для добавленных членов `balance` вес равен 1 (`weights` относится к явным членам). Проверки устройств, циклов и стран сохраняются. Если итог пуст, apply отказывает. В `status` список `members` развёрнут; `spec source` сохраняет исходные ссылки и теги.

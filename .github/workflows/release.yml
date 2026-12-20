@@ -195,19 +195,13 @@ jobs:
           for f in out/*.s2p; do "$S2P" verify "$f" --keys-dir "$S2P_KEYS/pub" --role protocols >/dev/null || {
             echo "::error::$f не проходит проверку подписи ключами выпуска"; exit 1; }; done
           echo "архивов .s2p: $s + awg, подписи сходятся с ключами выпуска"
-          # Серверная половина: по архиву на каждую VPS-архитектуру из build.sh. Список
-          # берётся оттуда же по той же причине — чтобы не разойтись молча.
+          # VPS-архитектуры — из build.sh (цикл хаба xsteer). Список берётся оттуда
+          # же по той же причине — чтобы не разойтись молча.
           vps_n=$(sed -n '/^for arch in .* do$/{/aarch64_generic/p}' build.sh | head -1 |
                   sed 's/^for arch in //; s/; *do$//' | wc -w)
           [ "$vps_n" -ge 1 ] || { echo "::error::не нашёл список VPS-архитектур в build.sh"; exit 1; }
-          t=$(ls out/steer-obfs-*.tar.gz 2>/dev/null | wc -l)
-          [ "$t" -eq "$vps_n" ] || {
-            echo "::error::архивов steer-obfs $t, а ожидалось $vps_n"
-            ls -la out/ 2>/dev/null
-            exit 1; }
-          echo "собрано архивов steer-obfs: $t из $vps_n ожидаемых"
           ls -la out/
-          # Хаб xsteer: по архиву на каждую VPS-архитектуру, тот же список, что и obfs.
+          # Хаб xsteer: по архиву на каждую VPS-архитектуру.
           # Установщик тянет их по фиксированному имени, поэтому пропажа архива — это
           # тихий откат к прежнему релизу; барьер не даёт релизу выйти без них.
           h=$(ls out/steer-hub-*.tar.gz 2>/dev/null | wc -l)
@@ -287,7 +281,7 @@ jobs:
           # splify2. Хосты самого GitHub (`api.` и `codeload.`, сеть 140.82.121.x) работают,
           # и оба умеют отдать файл из ветки: поштучно через contents API и архивом.
           #
-          # Только пакеты роутера. Сборки для VPS (`steer-hub-*`, `steer-obfs-*`) едут в
+          # Только пакеты роутера. Сборки для VPS (`steer-hub-*`) едут в
           # СВОЮ ветку соседним шагом: эту роутер качает архивом ЦЕЛИКОМ, и лишние два
           # мегабайта платил бы каждый роутер, который до архива дойдёт.
           #
@@ -327,7 +321,6 @@ jobs:
           rm -rf /tmp/dist-vps
           mkdir -p /tmp/dist-vps
           cp out/steer-hub-*.tar.gz /tmp/dist-vps/
-          cp out/steer-obfs-*.tar.gz /tmp/dist-vps/
           echo "$VERSION" > /tmp/dist-vps/VERSION
           cd /tmp/dist-vps
           git init -q -b "$DIST_VPS"
@@ -349,7 +342,7 @@ jobs:
             **Какой пакет брать.** Пакет один — `steer-core-*` с архитектурой в имени (та же, что показывает
             `apk --print-arch` на роутере): ядро, библиотеки, менеджер плагинов, ключи официального
             репозитория и семя — подписанные плагины протоколов под эту архитектуру. Протоколы (vless,
-            hysteria2, trojan/shadowsocks/socks/http/vmess, xsteer, obfs, WARP) — плагины `.s2p` официального
+            hysteria2, trojan/shadowsocks/socks/http/vmess/MASQUE, xsteer) — плагины `.s2p` официального
             репозитория splify2: при установке ядро ставит их само из сети, а без сети — из семени. Прежние
             пакеты `steer-vless`, `steer-hysteria2`, `steer-proxy`, `steer-xsteer`, `steer-obfs`,
             `steer-tgws`, `steer-warpbox` и `steer-extended` пакет ядра заменяет и снимает в той же
@@ -369,18 +362,7 @@ jobs:
             opkg install ./steer-core_${{ env.VERSION }}-1_<arch>.ipk
             ```
 
-            **`steer-obfs-*.tar.gz` — серверная половина обфускации, для VPS.** Нужна
-            только выходу с `obfs`: она принимает поддельный TCP снаружи и отдаёт
-            датаграммы локальному WireGuard. Компилятор на сервере не нужен: бинарник в
-            архиве статический — программа плагина `obfs`, та же, что на роутере.
-
-            ```sh
-            tar xzf steer-obfs-${{ env.VERSION }}-x86_64.tar.gz
-            cd obfs-x86_64 && sudo sh install.sh --port 4567 --forward 127.0.0.1:51820
-            ```
-
-            **`steer-hub-*.tar.gz` — хаб звезды xsteer, для VPS.** Отдельная половина от
-            obfs: здесь свой протокол (поддельный TCP с обликом TLS) и своя подкоманда
+            **`steer-hub-*.tar.gz` — хаб звезды xsteer, для VPS.** Здесь свой протокол (поддельный TCP с обликом TLS) и своя подкоманда
             `xsteer-hub`, которой в сборке для роутера нет. Имя архива без версии —
             установщик тянет его по фиксированному пути. Внутри бинарник, установщик и
             справка; распаковал и запустил, ключи хаб делает сам.

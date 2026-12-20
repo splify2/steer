@@ -1881,50 +1881,6 @@ const struct plugin_kind *plugin_helper_kind(const struct output *o) {
     return NULL;
 }
 
-/* Регистрация не должна зависеть от самого WARP. Проверяем общие
- * подгруппы один раз. Возврат в незавершённую ветвь означает петлю. */
-static int warp_registration_safe(const struct spec *sp, size_t idx, unsigned char *state) {
-    const struct output *o = spec_out(sp, idx);
-    unsigned char *slot = spec_is_named(idx) ? &state[idx] : NULL;
-    if (slot && *slot) return *slot == 2;
-    if (slot) *slot = 1;
-    const struct plugin_kind *k = out_plugin_kind(o);
-    if (out_owned_by(o, "warpbox", NULL) || (k && !strcmp(k->owner->id, "warpbox"))) return 0;
-    if (o->over[0]) {
-        const struct output *under = out_over(sp, o);
-        if (!under || !warp_registration_safe(sp, (size_t)(under - sp->out), state)) return 0;
-    }
-    const struct group_cfg *g = out_group(o);
-    for (size_t i = 0; g && i < g->members_n; i++)
-        if (!warp_registration_safe(sp, g->members[i], state)) return 0;
-    if (slot) *slot = 2;
-    return 1;
-}
-
-static void warp_registration_paths(struct sbuf *b, const struct spec *sp, const struct output *self) {
-    sb_printf(b, ",\"registration_direct_mark\":%u,\"registration_paths\":[", STEER_SELF_MARK);
-    unsigned char *state = calloc(sp && sp->out_n ? sp->out_n : 1, 1);
-    if (!state) { b->oom = 1; return; }
-    size_t n = 0;
-    for (int pass = 0; pass < 2; pass++)
-        for (size_t i = 0; sp && i < sp->out_n; i++) {
-            const struct output *o = &sp->out[i];
-            if (o == self || !o->mark || o->unavail || !warp_registration_safe(sp, i, state)) continue;
-            const struct plugin_kind *k = out_plugin_kind(o);
-            unsigned probe = k && k->queue.original && o->plg.queues_n && !strcmp(k->owner->id, "recheck")
-                                 ? k->queue.probe : 0;
-            if (pass ? !probe : !out_has_device(o) || !o->table) continue;
-            if (n++) sb_str(b, ",");
-            sb_str(b, "{\"name\":");
-            sb_json(b, o->name);
-            sb_printf(b, ",\"mark\":%u,\"table\":%d,\"queue\":%u}",
-                      probe ? o->mark | probe : o->mark | STEER_TUNNEL_BIT,
-                      probe ? 0 : o->table, probe ? o->plg.queues[0] + 1u : 0);
-        }
-    free(state);
-    sb_str(b, "]");
-}
-
 char *plugin_conf_json(const struct spec *sp, const struct output *o, const struct plugin_kind *pk) {
     const struct plugin *pl = pk->owner;
     struct sbuf b = { 0 };
@@ -1965,8 +1921,7 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
     }
     sb_json(&b, device);
     int trace_used = output_trace_used(sp,o);
-    if (pk->proto || !strcmp(pl->id,"vless") || !strcmp(pl->id,"hysteria2") ||
-        !strcmp(pl->id,"proxy") || !strcmp(pl->id,"warpbox"))
+    if (pk->proto || !strcmp(pl->id,"vless") || !strcmp(pl->id,"hysteria2") || !strcmp(pl->id,"proxy"))
         sb_printf(&b, ",\"trace_used\":%s",trace_used ? "true" : "false");
     sb_printf(&b, ",\"mark\":\"0x%08x\",\"mark_mask\":\"0x%08x\",\"table\":%d,\"ipv6\":%s", o->mark,
               plat()->mark_mask, o->table, out_route6(o) ? "true" : "false");
@@ -2015,7 +1970,6 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
         }
         sb_str(&b, "]");
     }
-    if (!strcmp(pl->id, "warpbox")) warp_registration_paths(&b, sp, o);
     sb_str(&b, "},\"paths\":{\"etc\":");
     sb_json(&b, plat()->etc_dir);
     /* Таблица fake-IP резолвера (только чтение): по ней туннель плагина узнаёт имя за поддельным адресом

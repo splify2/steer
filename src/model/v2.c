@@ -860,7 +860,7 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
         kd = &kind_plugin_device;
     } else {
         if (!strcmp(kname, "zapret"))
-            return fail(x, kn, "spec.kind_zapret_removed", "%s: kind zapret убран из ядра steer: обход DPI — отдельный модуль recheck, без обхода выход заменяет kind: direct", where);
+            return fail(x, kn, "spec.kind_zapret_removed", "%s: kind zapret убран из ядра steer: обхода DPI в steer нет, выход заменяет kind: direct", where);
         pk = plugin_kind_find(kname);
         kd = pk ? &pk->ops : kind_by_name_v2(kname);
         if (!kd) {

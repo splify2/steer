@@ -4,7 +4,7 @@
   "version": "@VERSION@",
   "type": "plugin",
   "name": "Прокси",
-  "description": "Туннели trojan, shadowsocks, socks, http и vmess",
+  "description": "Туннели trojan, shadowsocks, socks, http, vmess и MASQUE",
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/splify2/steer",
   "compat": {
@@ -32,7 +32,7 @@
       "/dev/net/tun"
     ],
     "plugins": {
-      "net1": "^1.18.6"
+      "net1": "^1.19.0"
     }
   },
   "permissions": [
@@ -225,6 +225,35 @@
         },
         "texts": {
           "selfnat_why": "masquerade не нужен: туннель завершает TCP сам, адреса клиентов наружу не уходят"
+        }
+      },
+      {
+        "name": "tunnel:masque",
+        "keys": "kinds/masque.schema.json",
+        "caps": [
+          "device",
+          "mark",
+          "ctmark",
+          "over",
+          "ipv6"
+        ],
+        "helper": {
+          "prog": "bin/proxy",
+          "cmd": "proxy",
+          "argv": [
+            "proxy",
+            "{out}",
+            "--conf",
+            "{conf}"
+          ]
+        },
+        "health": "events",
+        "description": "Туннель MASQUE (connect-ip поверх HTTP/3, как Cloudflare WARP): ключи и точка в спеке.",
+        "check": {
+          "prog": "bin/proxy",
+          "argv": [
+            "check"
+          ]
         }
       }
     ],

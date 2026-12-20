@@ -89,8 +89,8 @@ Steer проверяет правила сверху вниз до первог�
 ## Документация
 
 - [Установка, обновление и диагностика](docs/guide.md) · [Формат v2](docs/spec-v2.md) · [CLI и события](docs/ctl.md) · [Коды ошибок](docs/errors.md)
-- [WireGuard и AmneziaWG](docs/amnezia.md) · [VLESS](docs/vless.md) · [Hysteria 2](docs/hysteria2.md) · [Прокси](docs/proxy.md) · [WARP](docs/warp.md)
-- [Протокол и сеть нод xsteer](docs/xsteer.md) · [Плагины](https://github.com/splify2/plugins) · [Сервер obfs](server/README.md) · [Изменения](CHANGELOG.md)
+- [WireGuard и AmneziaWG](docs/amnezia.md) · [VLESS](docs/vless.md) · [Hysteria 2](docs/hysteria2.md) · [Прокси и MASQUE](docs/proxy.md)
+- [Протокол и сеть нод xsteer](docs/xsteer.md) · [Плагины](https://github.com/splify2/plugins) · [Изменения](CHANGELOG.md)
 
 ## Для разработчиков
 

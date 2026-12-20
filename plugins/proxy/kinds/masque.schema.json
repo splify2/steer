@@ -1,0 +1,48 @@
+{
+  "type": "object",
+  "properties": {
+    "private_key": {
+      "type": "string",
+      "minLength": 40,
+      "description": "Ключ клиента P-256: base64 (сырые 32 байта, SEC1 или PKCS#8) или PEM."
+    },
+    "public_key": {
+      "type": "string",
+      "minLength": 40,
+      "description": "Ключ сервера: base64 SubjectPublicKeyInfo (DER или PEM) или точки P-256."
+    },
+    "address": {
+      "type": "string",
+      "minLength": 7,
+      "description": "Адрес туннеля IPv4, выданный при регистрации."
+    },
+    "address6": {
+      "type": "string",
+      "minLength": 2,
+      "description": "Адрес туннеля IPv6 (необязателен)."
+    },
+    "server": {
+      "type": "string",
+      "minLength": 1,
+      "default": "162.159.198.1",
+      "description": "Точка: адрес или имя."
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 443
+    },
+    "sni": {
+      "type": "string",
+      "minLength": 1,
+      "default": "consumer-masque.cloudflareclient.com"
+    }
+  },
+  "required": [
+    "private_key",
+    "public_key",
+    "address"
+  ],
+  "additionalProperties": false
+}

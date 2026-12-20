@@ -42,9 +42,11 @@
 /* С 1.9 отпечаток различает порядок байт и раскладку расширений QUIC и XHTTP. Новый помощник требует эту сверку и при прямом запуске. */
 /* 1.17: стек понимает DC_WAIT_US (срок loop_wait в микросекундах, epoll_pwait2); hysteria2 с ним на старом
  * net1 спал бы в тысячу раз дольше. */
-#define S2P_NET_ABI_MINOR 17
+/* 1.18: операция raw_fd у dialer_ops и биты DC_RAW_FD (splice после Vision direct) и DC_UDP_CONE (одна
+ * UDP-сессия на источник); на старом net1 плагин с ними шёл бы по раскладке без raw_fd. */
+#define S2P_NET_ABI_MINOR 18
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
-#define S2P_NET_VERSION "1.18.6"
+#define S2P_NET_VERSION "1.19.0"
 
 struct s2p_net_abi {
     uint32_t size;           /* sizeof(struct s2p_net_abi) — новые поля только в конец */

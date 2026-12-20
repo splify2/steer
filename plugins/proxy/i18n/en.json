@@ -1,4 +1,4 @@
 {
   "plugin.name": "Proxy",
-  "plugin.description": "Trojan, Shadowsocks, SOCKS, HTTP and VMess tunnels"
+  "plugin.description": "Trojan, Shadowsocks, SOCKS, HTTP, VMess and MASQUE tunnels"
 }

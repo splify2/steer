@@ -328,7 +328,7 @@ int awg_apply_all(const struct spec *sp) {
             continue;
         }
         if (warp_waiting(o))
-            fprintf(stderr, LOG_I "выход %s: ждёт точку WARP от модуля steer-warpbox\n", o->name);
+            fprintf(stderr, LOG_I "выход %s: ждёт файл туннеля от плагина-владельца\n", o->name);
         else if (awg_configure(sp, o, 1, NULL, 0) != 0) bad++;
         /* В реестр — даже при отказе: устройство могло быть создано до отказа настройки, и
          * снять его потом должен кто-то. */

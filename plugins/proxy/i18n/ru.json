@@ -1,4 +1,4 @@
 {
   "plugin.name": "Прокси",
-  "plugin.description": "Туннели trojan, shadowsocks, socks, http и vmess"
+  "plugin.description": "Туннели trojan, shadowsocks, socks, http, vmess и MASQUE"
 }

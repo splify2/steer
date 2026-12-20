@@ -1213,8 +1213,10 @@ static int cmd_migrate(struct pm_ctx *x) {
             const struct ynode *c = ynode_at(pk, i);
             if (!yn_is_str(c) || strncmp(c->str, "steer-", 6)) continue;
             const char *m = c->str + 6;
-            if (!strcmp(m, "extended")) { idset_add(&want, "vless"); idset_add(&want, "xsteer"); idset_add(&want, "obfs"); }
-            else if (strcmp(m, "tgws") && strcmp(m, "core") && strcmp(m, "box-connector")) idset_add(&want, m);
+            /* obfs, tgws и warpbox с 2.8 не выпускаются: прежние пакеты их — не повод ставить плагин. */
+            if (!strcmp(m, "extended")) { idset_add(&want, "vless"); idset_add(&want, "xsteer"); }
+            else if (strcmp(m, "tgws") && strcmp(m, "obfs") && strcmp(m, "warpbox") && strcmp(m, "core") &&
+                     strcmp(m, "box-connector")) idset_add(&want, m);
         }
         ydoc_free(md);
     }

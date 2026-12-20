@@ -44,9 +44,6 @@ REV="$(git describe --tags --exact-match 2>/dev/null ||
       { _h="$(git rev-parse --short HEAD 2>/dev/null)" && echo "$VERSION-g$_h"; } || true)"
 [ -n "$REV" ] || REV="неизвестна"
 OUT=out
-if [ -n "${RECHECK_SRC:-}" ] && [ "${STEER_RELEASE:-0}" = 1 ] && [ -z "${S2P_KEY:-}" ]; then
-    echo 'для выпуска нужен S2P_KEY' >&2; exit 1
-fi
 # Сколько частей сборки не собралось (FAILED в выводе) — код возврата в конце.
 fails=0
 # Предупреждения компилятора (-Wall -Wextra) удачных сборок — для итоговой строки.
@@ -306,7 +303,7 @@ mk_ipk() {
 # Раскладка роутера: 2.1 (умолчание) — ядро без стека протоколов, net1 и протоколы плагинами (.s2p и семя
 # в steer-core, build/pack-s2p.sh); 2.0 — прежние пакеты steer-<m> на libsteer (STEER_LAYOUT=2.0).
 LAYOUT="${STEER_LAYOUT:-2.1}"
-PLUGS="$(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS)"
+PLUGS="$(profile_var PLUGINS_NET1)"
 echo "steer $VERSION (раскладка $LAYOUT)"
 for spec in $ISAS; do
     arch=${spec%%:*}; rest=${spec#*:}
@@ -498,12 +495,6 @@ for spec in $ISAS; do
                fails=$((fails + 1)) ;;
         esac
     fi
-    # Private artifacts never enter the seed or a public release index.
-    if [ -n "${RECHECK_SRC:-}" ]; then
-        case "$arch" in x86_64|aarch64_cortex-a53)
-            sh build/recheck-s2p.sh "$arch" "$target" "$mcpu" ;;
-        esac
-    fi
     chmod 0755 "$root/usr/sbin/steerd" "$root/usr/sbin/steer" \
                "$root/etc/init.d/steer" "$root/etc/hotplug.d/iface/95-steer"
     chmod 0644 "$root/lib/upgrade/keep.d/steer"
@@ -545,7 +536,7 @@ for spec in $ISAS; do
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 [ -e /etc/steer/plugins/migrate.done.json ] && exit 0
 _pk=""
-for _m in vless hysteria2 proxy xsteer obfs warpbox; do
+for _m in vless hysteria2 proxy xsteer; do
 	if [ -e "/usr/sbin/steer-$_m" ] || grep -Eq "^steer-$_m(><.*)?\$" /etc/apk/world 2>/dev/null; then
 		_pk="$_pk${_pk:+,}\"steer-$_m\""
 	fi
@@ -575,8 +566,8 @@ fi
 # фоновое автообновление ставит новое только в ночное окно. Исправление, вышедшее в плагине (net1 у 2.1.1),
 # человек, обновивший ядро, ждал бы до ночи — поэтому сразу после установки пакета обновление плагинов
 # спрашивается один раз, в фоне: установку не задерживает, без сети молча кончается ничем.
-# Тем же заходом — migrate ещё раз: плагин, которому нужен системный пакет не из этой транзакции (warpbox —
-# kmod-wireguard), внутри неё не встаёт (база apk/opkg занята); после её конца ставится и подхватывается службой.
+# Тем же заходом — migrate ещё раз: плагин, которому нужен системный пакет не из этой транзакции,
+# внутри неё не встаёт (база apk/opkg занята); после её конца ставится и подхватывается службой.
 ( sleep 15; /usr/sbin/steer plugin migrate 2>&1 | logger -t steer-plugins; /usr/sbin/steer plugin update 2>&1 | logger -t steer-plugins ) >/dev/null 2>&1 &
 exit 0
 EOF
@@ -721,12 +712,10 @@ EOF
     # Модули: по одному бинарнику в usr/sbin рядом со steerd, где их находит движок (src/lib/
     # module.c). Зависимость от steer-core — точной версии: ядро и модуль общаются линией событий,
     # формат которой между выпусками не обещан (hello в docs/ctl.md).
-    # steer-hysteria2, steer-proxy и steer-warpbox — тоже модули, но в steer-extended они НЕ входят:
-    # отдельные пакеты, которые ставят сознательно (см. мета-пакет ниже). У steer-warpbox нет
-    # зависимости от модуля ядра: туннели WARP — выходы awg ядра steer, а им годится и kmod-amneziawg
-    # (сторонний, с обфускацией), и kmod-wireguard из фидов OpenWrt — выбор за человеком.
+    # steer-hysteria2 и steer-proxy — тоже модули, но в steer-extended они НЕ входят: отдельные пакеты,
+    # которые ставят сознательно (см. мета-пакет ниже).
     _modlist=""
-    [ "$LAYOUT" = 2.0 ] && _modlist="vless xsteer obfs hysteria2 proxy warpbox"
+    [ "$LAYOUT" = 2.0 ] && _modlist="vless xsteer hysteria2 proxy"
     for m in $_modlist; do
         mroot="build/pkg/$arch-$m"
         rm -rf "$mroot"
@@ -736,10 +725,8 @@ EOF
         case "$m" in
             vless)  md="steer-vless: клиент VLESS/Reality для steer (модуль)"; mk=tun ;;
             xsteer) md="steer-xsteer: клиент звезды xsteer для steer (модуль)"; mk=tun ;;
-            obfs)   md="steer-obfs: обфускатор WireGuard для steer (модуль)"; mk=mod ;;
             hysteria2) md="steer-hysteria2: клиент hysteria2 (QUIC, Brutal) для steer (модуль)"; mk=tun ;;
             proxy)  md="steer-proxy: клиенты trojan, shadowsocks, socks, http, vmess для steer (модуль)"; mk=tun ;;
-            warpbox) md="steer-warpbox: Cloudflare WARP для steer — регистрация, подбор точек, замена (модуль)"; mk=mod ;;
         esac
         mdeps="steer-core $(pkg_deps "$mroot/usr/sbin/steer-$m" "$mk")"
         pack "steer-$m" "$mroot" "$mdeps" "$md" mod
@@ -747,14 +734,14 @@ EOF
 
     # steer-box-connector — свой репозиторий (github.com/splify2/steer-box-connector).
 
-    # Мета-пакет steer-extended (устарел, оставлен на переход): ядро и модули vless, xsteer, obfs;
+    # Мета-пакет steer-extended (устарел, оставлен на переход): ядро и модули vless, xsteer;
     # hysteria2 не входит. Пустой пакет менеджеры не любят, поэтому в нём один маленький
     # файл-метка. Имя сохранено ради splify2, который ставит его по имени.
     [ "$LAYOUT" = 2.0 ] || continue
     xroot="build/pkg/$arch-extended"
     rm -rf "$xroot"
     mkdir -p "$xroot/usr/lib/steer"
-    printf 'steer-extended %s: мета-пакет — steer-core, steer-vless, steer-xsteer, steer-obfs\n' \
+    printf 'steer-extended %s: мета-пакет — steer-core, steer-vless, steer-xsteer\n' \
         "$VERSION" > "$xroot/usr/lib/steer/extended"
     # Системные зависимости 1.5.x (nftables ip-full conntrack kmod-nft-queue kmod-tun) мета-пакет
     # повторяет нарочно. opkg (OpenWrt 24.10 и старше) при обновлении steer-extended 1.5.x до этого
@@ -762,74 +749,8 @@ EOF
     # и снимает: после `opkg install ./*-2.0.0-1_<арх>.ipk` на роутере не оставалось ip-full,
     # conntrack, kmod-nft-queue и (без hysteria2) kmod-tun. apk решает транзакцию целиком и этого
     # не делает, но зависимости общие для обоих форматов.
-    pack steer-extended "$xroot" "steer-core steer-vless steer-xsteer steer-obfs $(pkg_deps "" core) $(pkg_deps "" tun)" \
-        "steer-extended (устарел, взамен — steer-core и нужные модули): ядро, VLESS/Reality, xsteer, обфускатор" noop
-done
-
-# ---- серверная половина обфускации: архив для VPS -----------------------------
-#
-# steer obfs-server живёт не на роутере, а на VPS рядом с WireGuard, и пакетом OpenWrt
-# туда не поставишь: там обычный Linux с systemd. До сих пор единственным путём была
-# сборка из исходников (server/install.sh), то есть на голой VPS установка начиналась с
-# apt install build-essential ради одного файла — и упиралась в него же на образах, где
-# компилятора нет и ставить его нельзя.
-#
-# Архив содержит ровно то, что нужно на той стороне: статический бинарник, установщик и
-# краткую справку. Бинарник — программа плагина obfs (PROFILE_plug_obfs, src/modules/main_obfs.c), с 2.1
-# только она несёт команду obfs-server: ядро steerd её больше не знает, и архив из steerd-<арх> отвечал
-# «нет такой команды: obfs-server». Код тот же, что у плагина obfs на роутере, — отдельной обфускации
-# для сервера нет и быть не должно: две реализации означали бы две обфускации, расходящиеся в
-# мелочах на проводе. Сборка здесь статическая (на VPS нет ни musl OpenWrt, ни net1): у программы
-# плагина на роутере загрузчик musl вшит по пути роутера, на glibc-VPS она не запустилась бы. Подкоманду
-# программа берёт из argv[1], а не из имени файла, поэтому в архиве она по-прежнему зовётся steer —
-# так её зовут server/install.sh, юнит steer-obfs и уже стоящие установки.
-#
-# Архитектуры только те, на которых VPS реально бывают. Собирать архив под mips значило
-# бы предлагать людям то, чего не существует.
-echo "серверная половина:"
-OBFS_SRV_SRC="$(profile_var PROFILE_plug_obfs)" || exit 2
-for arch in x86_64 aarch64_generic; do
-    spec=""
-    for s in $ISAS; do [ "${s%%:*}" = "$arch" ] && spec="$s" && break; done
-    [ -n "$spec" ] || continue
-    rest=${spec#*:}; target=${rest%%:*}; mcpu=${rest#*:}
-    # Имя внутри архива — привычное человеку, а не имя цели OpenWrt: на VPS про
-    # aarch64_generic никто не знает, там знают uname -m.
-    case "$arch" in
-        x86_64)           uarch=x86_64 ;;
-        aarch64_generic)  uarch=aarch64 ;;
-        *)                uarch=$arch ;;
-    esac
-    bin="build/obfs-server-$arch"
-    # shellcheck disable=SC2086
-    if ! docker run --rm -v "$PWD:/src" -w /src "$IMAGE" \
-            cc -target "$target" -mcpu="$mcpu" -static -Os -Wall -Wextra \
-               -DSTEER_VERSION="\"$VERSION\"" \
-               -o "$bin" $BASE_INC $THIRD_DEFS $OBFS_SRV_SRC \
-               2>"build/$arch-obfs-server.err"; then
-        rm -f "$bin" "$OUT/steer-obfs-$VERSION-$uarch.tar.gz"
-        printf '  %-26s FAILED — %s\n' "$uarch" "$(grep -m1 error "build/$arch-obfs-server.err" || head -1 "build/$arch-obfs-server.err")"
-        fails=$((fails + 1))
-        continue
-    fi
-    warn_report "build/$arch-obfs-server.err"
-    # Своя архитектура — спросить у бинарника команду, ради которой архив и собран: архив без неё уже
-    # уходил в выпуск (из steerd, после переноса obfs-server в плагин), и заметил это только человек на VPS.
-    if [ "$(uname -m)" = "$uarch" ] && ! "$bin" obfs-server --help >/dev/null 2>&1; then
-        rm -f "$OUT/steer-obfs-$VERSION-$uarch.tar.gz"
-        printf '  %-26s FAILED — %s не отвечает на obfs-server --help\n' "$uarch" "$bin"
-        fails=$((fails + 1))
-        continue
-    fi
-    stage="build/obfs-$uarch"
-    rm -rf "$stage"
-    mkdir -p "$stage"
-    cp "$bin" "$stage/steer"
-    cp server/install.sh "$stage/install.sh"
-    [ -f server/README.md ] && cp server/README.md "$stage/README.md"
-    chmod 0755 "$stage/steer" "$stage/install.sh"
-    tar -C build -czf "$OUT/steer-obfs-$VERSION-$uarch.tar.gz" "obfs-$uarch"
-    printf '  %-26s %s bytes\n' "$uarch" "$(stat -c %s "$OUT/steer-obfs-$VERSION-$uarch.tar.gz")"
+    pack steer-extended "$xroot" "steer-core steer-vless steer-xsteer $(pkg_deps "" core) $(pkg_deps "" tun)" \
+        "steer-extended (устарел, взамен — steer-core и нужные модули): ядро, VLESS/Reality, xsteer" noop
 done
 
 # ---- хаб xsteer: архив для VPS -----------------------------------------------
@@ -881,7 +802,6 @@ for arch in x86_64 aarch64_generic; do
     mkdir -p "$stage"
     cp "build/steer-hub-$arch" "$stage/steer-hub"
     cp server/xs_install.sh "$stage/xs_install.sh"
-    [ -f server/README.md ] && cp server/README.md "$stage/README.md"
     chmod 0755 "$stage/steer-hub" "$stage/xs_install.sh"
     tar -C "$stage" -czf "$OUT/steer-hub-$uarch.tar.gz" .
     printf '%s bytes\n' "$(stat -c %s "$OUT/steer-hub-$uarch.tar.gz")"

@@ -396,21 +396,21 @@ check "steer.postinst зовёт steer plugin migrate до перезапуск�
     "$(awk '/plugin migrate/ { if (!m) m = NR } /init.d\/steer enable/ { if (!r) r = NR } END { print (m && r && m < r) ? "yes" : "no" }' build.sh)"
 check "pack передаёт pre-install и pre-upgrade, если есть preinst" "1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c -- '--script pre-install:build/scripts/\$_sk.preinst --script pre-upgrade:')"
-check "pack-s2p кладёт в семя awg (плагин без файлов, нужен warpbox)" "1 1" \
-    "$(grep -c 'awg-\$VERSION-all.s2p' build/pack-s2p.sh) $(grep -c '"awg": *"\^2' plugins/warpbox/plugin.json)"
+check "pack-s2p кладёт в семя awg (плагин без файлов)" "1" \
+    "$(grep -c 'awg-\$VERSION-all.s2p' build/pack-s2p.sh)"
 check "pack пишет конфликты как !имя (apk) и Conflicts (opkg)" "1 1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c '_dall="\$_dall !\$_c"') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c "Conflicts: ")"
 check "pack пишет Replaces и Provides в обоих форматах" "1 1 1 1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c -- '--info replaces:') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c -- '--info provides:') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'Replaces: ') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'Provides: ')"
-check "build.sh: в 2.1 пакетов модулей нет (мост — плагин), 2.0 — прежние шесть" "1 1 1 1" \
-    "$(grep -c '^ *pack "steer-\$m" ' build.sh) $(grep -c '^    _modlist=""$' build.sh) $(grep -c '_modlist="vless xsteer obfs hysteria2 proxy warpbox"' build.sh) $(grep -c '^    for m in \$_modlist; do' build.sh)"
+check "build.sh: в 2.1 пакетов модулей нет, 2.0 — прежние четыре" "1 1 1 1" \
+    "$(grep -c '^ *pack "steer-\$m" ' build.sh) $(grep -c '^    _modlist=""$' build.sh) $(grep -c '_modlist="vless xsteer hysteria2 proxy"' build.sh) $(grep -c '^    for m in \$_modlist; do' build.sh)"
 check "pack зовёт apk mkpkg и mk_ipk из одного дерева" "1 1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'apk mkpkg') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'mk_ipk ')"
 # Мета-пакет steer-extended ставит ядро и три модуля (имя ждёт splify2, пакет устарел), а
 # модули зависят от ядра. Системные зависимости 1.5.x он повторяет, иначе opkg при переходе с
 # steer-extended 1.5.x снимает ip-full, conntrack, kmod-nft-queue и kmod-tun как осиротевшие.
-check "steer-extended зависит от ядра и трёх модулей" "1" \
-    "$(grep -c 'pack steer-extended "\$xroot" "steer-core steer-vless steer-xsteer steer-obfs ' build.sh)"
+check "steer-extended зависит от ядра и двух модулей" "1" \
+    "$(grep -c 'pack steer-extended "\$xroot" "steer-core steer-vless steer-xsteer ' build.sh)"
 check "steer-extended повторяет системные зависимости ядра и модуля с TUN" "1" \
     "$(grep 'pack steer-extended' build.sh | grep -c 'pkg_deps "" core) $(pkg_deps "" tun)')"
 check "steer-extended помечен устаревшим в описании" "1" \
@@ -629,20 +629,6 @@ check "но свои списки объявлены" "1" \
 check "build.sh кладёт keep.d в пакет ядра" "1" \
     "$(grep -c 'cp files/lib/upgrade/keep.d/steer "' build.sh)"
 
-# Серверная половина. Установщик обязан уметь работать БЕЗ компилятора — ради этого архив
-# и собирается; проверка ловит откат к «всегда собираем из исходников».
-check "install.sh берёт готовый бинарник, если он рядом" "1" \
-    "$(grep -c 'if \[ -x "\$here/steer" \]' server/install.sh)"
-check "build.sh кладёт архив steer-obfs в out" "1" \
-    "$(grep -c 'tar -C build -czf "\$OUT/steer-obfs' build.sh)"
-# С 2.1 obfs-server — команда программы плагина obfs, а не ядра: архив из steerd-<арх> и установка из
-# исходников через `make all` (build/steer — клиент сокета) отвечали «нет такой команды». Поведение
-# проверяет tests/obfsserver.sh, здесь — что источник не откатился к ядру.
-check "архив steer-obfs — из программы плагина obfs (PROFILE_plug_obfs), а не из steerd" "1 0" \
-    "$(grep -c 'OBFS_SRV_SRC="\$(profile_var PROFILE_plug_obfs)"' build.sh) $(grep -c 'bin="build/steerd-\$arch"' build.sh)"
-check "install.sh из исходников собирает make obfs-server" "1 0" \
-    "$(grep -c 'make -C "\$root" -s obfs-server' server/install.sh) $(grep -c 'make -C "\$root" -s all' server/install.sh)"
-
 # Каждое слово в профилях обязано быть существующим файлом .c.
 #
 # Проверка ловит класс, который уже сломал релиз: строка списка кончалась ДВУМЯ обратными
@@ -700,8 +686,6 @@ check "барьер релиза считает apk и ipk" "1" "$(grep -c 'for 
 # ВЫКЛАДКИ (в ветки dist и dist-vps), и проверка «ровно одно вхождение» падала на добавлении
 # такого шага, обвиняя его в том, чего он не делает. Проверка обязана стоять на том, что
 # сторожит, а не на подстроке, которая рядом.
-check "барьер релиза считает архивы steer-obfs" "1" \
-    "$(grep -c 'ls out/steer-obfs-\*.tar.gz' "$wf")"
 # Хаб xsteer — отдельный артефакт со своей ролью сборки; забыть его так же легко, как формат
 # пакета, и так же тихо: установщик просто не найдёт архив. Поэтому build.sh обязан его
 # собирать, а барьер релиза — считать.
@@ -734,7 +718,7 @@ check "идентификаторы проверок diag совпадают с 
 
 # Документация на русском — проект для русскоязычных пользователей. Проверяется наличие
 # кириллицы, а не отсутствие латиницы: имена команд, полей и флагов остаются как есть.
-for d in README.md docs/guide.md docs/contract-v1.md docs/vless.md docs/proxy.md docs/hysteria2.md server/README.md; do
+for d in README.md docs/guide.md docs/contract-v1.md docs/vless.md docs/proxy.md docs/hysteria2.md; do
     check "$d написан по-русски" "yes" \
         "$(grep -qP '[А-Яа-я]' "$d" && echo yes || echo no)"
 done
@@ -742,7 +726,7 @@ done
 # Номер версии в документации устаревает молча к следующему же релизу: примеры команд
 # обязаны быть с подстановкой, а не с числом.
 stale=""
-for d in README.md docs/guide.md docs/contract-v1.md docs/vless.md docs/proxy.md docs/hysteria2.md server/README.md; do
+for d in README.md docs/guide.md docs/contract-v1.md docs/vless.md docs/proxy.md docs/hysteria2.md; do
     grep -qE 'steer(-extended|-obfs)?-[0-9]+\.[0-9]+\.[0-9]+' "$d" && stale="$stale$d "
 done
 check "в документации нет зашитых номеров версии" "" "$stale"
@@ -781,7 +765,7 @@ if [ -x ./build/steer ] && [ -x ./build/pkhooks ]; then
     pr="$(mktemp -d)"
     sh tests/plugroot.sh "$pr/plugins" build >/dev/null
     for c in apply status diag explain outputs needs-dnsd dnsd failover fit \
-             vless-nodes vless-probe sub-fetch sub-quota hysteria2-nodes proxy-nodes warp-scan warp-reg obfs-server; do
+             vless-nodes vless-probe sub-fetch sub-quota hysteria2-nodes proxy-nodes; do
         grep -q "\`$c" README.md docs/guide.md || continue
         STEER_PLUGINS_ROOT="$pr/plugins" ./build/steer help "$c" >/dev/null 2>&1 || bad_cmd="$bad_cmd$c "
     done
@@ -998,19 +982,16 @@ for q in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var
     check "2.1: плагин $q — программа на plugkit (PK_PROGRAM \"$q\" в src/modules/main_$q.c)" "1 1" \
         "$(grep -c '^src/plugkit/plugkit\.c$' "$sd/plug_$q") $(grep -c "^PK_PROGRAM(\"$q\", CMDS);" "src/modules/main_$q.c")"
 done
-# Мост tgws — плагин репозитория splify2-extended-plugins, программу собирает это дерево: в семя steer-core
-# он не входит (pack-s2p.sh берёт только PLUGINS_NET1 и PLUGINS_STATIC).
-check "мост tgws — плагин extended: PLUGINS_TLS и PLUGINS_EXTENDED, не в семени" "tgws tgws 0" \
-    "$(profile_var PLUGINS_TLS) $(profile_var PLUGINS_EXTENDED) $(grep -c 'PLUGINS_TLS\|PLUGINS_EXTENDED' build/pack-s2p.sh)"
-check "build-libs.sh: tgws — свой TLS статически, wolfSSL — общая библиотека ядра (ось steer-crypto), без net1 и libsteer" "1 1 0" \
-    "$(grep -c 'for _p in \$(profile_var PLUGINS_TLS); do plug "\$_p" tls; done' build/build-libs.sh) $(grep -c 'link_exe "\$_pd/\$_n" "\$_od"/\*.o \$MEMOPS "\$WSO" \$_ldi' build/build-libs.sh) $(grep -v '^[[:space:]]*#' build/build-libs.sh | sed -n '/^    plug() {/,/^    }/p' | grep -c 'WLIB')"
+# С 2.8 статических плагинов и программ splify2-extended-plugins (tgws) это дерево не собирает.
+check "2.8: PLUGINS_STATIC, PLUGINS_TLS и PLUGINS_EXTENDED пусты" "" \
+    "$(profile_var PLUGINS_STATIC)$(profile_var PLUGINS_TLS)$(profile_var PLUGINS_EXTENDED)"
 cat "$sd/libsteer" "$sd/net1" "$sd/steerd" "$sd"/plug_* | sort -u > "$sd/all21"
 check "раскладка 2.1 покрывает расширенный профиль (кроме файла профиля)" "src/profile/extended.c " \
     "$(comm -23 "$sd/extended" "$sd/all21" | tr '\n' ' ')"
 # Сверх статического профиля — точки входа программ (main_* плагинов, которых в нём нет, pkmain.c, мост),
 # обёртка QUIC (в статическом профиле её нет: потребителя нет, телефону — шаг 6), менеджер плагинов
-# (steerd), протоколы hysteria2, proxy и warpbox (только плагинами) и файлы net1.
-EXTRA_21="src/modules/main_hysteria2.c src/modules/main_proxy.c src/modules/main_warpbox.c src/pluginmgr/pmindex.c src/pluginmgr/pminst.c src/pluginmgr/pmkind.c src/pluginmgr/pmmain.c src/pluginmgr/pmstate.c src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/plugkit/pkmain.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2main.c src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2wire.c src/proto/proxy/pxdial.c src/proto/proxy/pxhttp.c src/proto/proxy/pxmain.c src/proto/proxy/pxsocks.c src/proto/proxy/pxss.c src/proto/proxy/pxsub.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxvmess.c src/proto/proxy/pxwire.c src/proto/quic/qcdoq.c src/proto/quic/qcssl.c src/proto/quic/quic.c src/proto/warp/wbbudget.c src/proto/warp/wbcandidate.c src/proto/warp/wbclient.c src/proto/warp/wbcontrol.c src/proto/warp/wbfix.c src/proto/warp/wbipc.c src/proto/warp/wbregpolicy.c src/proto/warp/wbreport.c src/proto/warp/wbslot.c src/proto/warp/wbconf.c src/proto/warp/wbexpand.c src/proto/warp/wbmain.c src/proto/warp/wbmq.c src/proto/warp/wbns.c src/proto/warp/wbping.c src/proto/warp/wbreg.c src/proto/warp/wbregnet.c src/proto/warp/wbscan.c src/proto/warp/wbx509.c"
+# (steerd), протоколы hysteria2 и proxy (только плагинами) и файлы net1.
+EXTRA_21="src/modules/main_hysteria2.c src/modules/main_proxy.c src/pluginmgr/pmindex.c src/pluginmgr/pminst.c src/pluginmgr/pmkind.c src/pluginmgr/pmmain.c src/pluginmgr/pmstate.c src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/plugkit/pkmain.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2main.c src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2wire.c src/proto/proxy/pxdial.c src/proto/proxy/pxhttp.c src/proto/proxy/pxmain.c src/proto/proxy/pxsocks.c src/proto/proxy/pxss.c src/proto/proxy/pxsub.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxvmess.c src/proto/proxy/pxwire.c src/proto/proxy/pxmasque.c src/proto/proxy/pxmqx509.c src/proto/proxy/pxmqrun.c src/proto/quic/qcdoq.c src/proto/quic/qcssl.c src/proto/quic/quic.c"
 check "  и добавляет только точки входа программ, обёртку QUIC, менеджер плагинов, протоколы-плагины и файлы net1" \
     "$(printf '%s\n' $EXTRA_21 $(profile_var NET1_CHECK_SRC) $(profile_var NET1_OWN_SRC) | LC_ALL=C sort | tr '\n' ' ')" \
     "$(comm -13 "$sd/extended" "$sd/all21" | LC_ALL=C sort | tr '\n' ' ')"
@@ -1097,7 +1078,7 @@ k = [tuple(int(p) for p in x.split(".")) for x in v]
 print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
     check "  CLI_STEER_CRYPTO (src/cli/cli.h) = последней оси" "$crax" \
         "$(sed -n 's/^#define CLI_STEER_CRYPTO "\(.*\)"$/\1/p' src/cli/cli.h)"
-    for q in net1 tgws; do
+    for q in net1; do
         check "  plugins/$q: compat.steer-crypto = ^$crax" "^$crax" "$(jget "plugins/$q/plugin.json" 'd["compat"].get("steer-crypto")')"
     done
     check "  build-libs.sh: SONAME библиотек ядра — по версии wolfSSL и серии ngtcp2" "1 1" \

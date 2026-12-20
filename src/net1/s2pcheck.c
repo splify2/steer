@@ -19,8 +19,6 @@
 #include "s2pnet.h"
 #if defined(STEER_NET1_PLUGIN_vless)
 #include "sublink.h"
-#elif defined(STEER_NET1_PLUGIN_warpbox)
-#include "wbjson.h"
 #endif
 
 __attribute__((constructor)) static void s2p_net_check(void) {
@@ -43,8 +41,6 @@ __attribute__((constructor)) static void s2p_net_check(void) {
     const char *missing = NULL;
 #if defined(STEER_NET1_PLUGIN_vless)
     if (!SL_FULL) missing = "s2p_SL_FULL";
-#elif defined(STEER_NET1_PLUGIN_warpbox)
-    if (!wb_json_string) missing = "s2p_wb_json_string";
 #endif
     if (missing) {
         fprintf(stderr, "steer: библиотека net1 %s неполна (нет %s) — обновите net1\n", a->version, missing);

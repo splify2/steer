@@ -29,7 +29,7 @@ CORE_DIRS := src/lib src/model src/platform src/compile src/daemon src/kinds src
 # PLATFORM_SRC); остальные — по одному на профиль, у base своего файла нет. Отдельно от ядра и
 # от расширенной части, потому что файл профиля не входит ни в одну сборку, кроме своей.
 PROFILE_DIRS := src/profile
-EXT_DIRS  := src/proto/awg src/plugkit src/proto/obfs src/net1 src/tunnel src/proto/tls src/proto/transport src/proto/vless src/proto/xsteer src/proto/tgws src/proto/quic src/proto/hysteria2 src/proto/proxy src/proto/warp src/modules
+EXT_DIRS  := src/proto/awg src/plugkit src/proto/obfs src/net1 src/tunnel src/proto/tls src/proto/transport src/proto/vless src/proto/xsteer src/proto/quic src/proto/hysteria2 src/proto/proxy src/modules
 # Клиент сокета `steer` (src/client) — отдельный бинарник, не профиль движка: CLIENT_SRC ниже.
 CLIENT_DIRS := src/client
 # Сторонний код (src/third_party) — не слой движка: файлы в нём не правятся (см. UPSTREAM в
@@ -46,7 +46,7 @@ INC_DIRS  := $(CORE_DIRS) $(PROFILE_DIRS) $(EXT_DIRS) $(CLIENT_DIRS) $(THIRD_DIR
 # в профиль android не входят, телефон собирает QUIC для xsteer без модулей steer-hysteria2 и
 # steer-proxy). tests/buildmatch.sh сверяет
 # Android.bp с INC_DIRS за вычетом этого списка.
-PHONE_SKIP_DIRS := src/net1 src/proto/hysteria2 src/proto/proxy src/proto/warp src/pluginmgr
+PHONE_SKIP_DIRS := src/net1 src/proto/hysteria2 src/proto/proxy src/pluginmgr
 # Определения, которых ждёт сторонний код: yaml_private.h подключает config.h (номер версии
 # libyaml) только при HAVE_CONFIG_H. Ключ идёт во ВСЕ пути сборки движка — Makefile, build.sh,
 # build/build-ext*.sh (там он читается отсюда), в Android.bp — флагом библиотеки libsteer_yaml;
@@ -131,9 +131,9 @@ DNSD_SRC := src/lib/sindex.c src/lib/nftnl.c src/lib/ctnl.c \
             src/dnsd/doq.c src/dnsd/doh2.c src/dnsd/doh3.c src/dnsd/dprobe.c src/dnsd/resolve.c
 
 # Виды выхода ядра (src/kinds, docs/architecture.md, раздел 2, правило 1): вид — это файл. Протоколов
-# среди них нет: виды протоколов (tunnel:vless и соседи, xsteer, warp) приходят только из манифестов
+# среди них нет: виды протоколов (tunnel:vless и соседи, xsteer) приходят только из манифестов
 # плагинов (kinds/plugin.c) — без плагина такой выход недоступен (unavail), остальное работает
-# (plugin-sdk/docs/steer-api.md, 3.5). Мост Telegram (tgws) — тоже вид плагина (plugins/tgws).
+# (plugin-sdk/docs/steer-api.md, 3.5).
 # Состав проверяет tests/buildmatch.sh.
 KINDS_BASE_SRC := src/kinds/kind.c src/kinds/direct.c src/kinds/block.c src/kinds/group.c src/kinds/grpurl.c src/kinds/interface.c \
                   src/kinds/awg.c src/lib/awgconf.c src/lib/awgparams.c src/kinds/awgdev.c src/kinds/plugin.c src/kinds/plugalloc.c
@@ -150,8 +150,7 @@ KINDS_BASE_SRC := src/kinds/kind.c src/kinds/direct.c src/kinds/block.c src/kind
 #                     идентификатор роутера. Уходит в libsteer.so (LIBSTEER_SRC ниже);
 # Статические сборки (телефон, стенды, хаб) по-прежнему берут CORE_SRC целиком:
 # один бинарник без разделяемых библиотек, и снимок генератора, стенды и телефон проверяют ровно
-# ту логику, что едет в пакет; отличается только компоновка. Обфускатор (`steer obfs`,
-# `obfs-server`) — программа плагина obfs (OBFS_MOD_SRC), в ядре его подкоманд нет.
+# ту логику, что едет в пакет; отличается только компоновка.
 # cli/modcmd.c — команды модулей (заглушки steerd и настоящие ветки модулей) и main модуля;
 # входит и в steerd, и в каждый бинарник модуля.
 MODCMD_SRC := src/cli/modcmd.c
@@ -165,7 +164,6 @@ DAEMON_SRC := src/compile/groups.c src/compile/generate.c src/compile/balance.c 
               src/daemon/folat.c src/daemon/plugso.c $(MODCMD_SRC)
 LIBSTEER_BASE_SRC := src/lib/run.c src/lib/jsonw.c src/lib/evline.c $(MODEL_SRC) \
                      src/cli/cli.c src/cli/azimport.c src/lib/amnezia.c src/tools/hwid.c src/lib/ctlcall.c $(KINDS_BASE_SRC)
-OBFS_MOD_SRC := src/proto/obfs/obfsmain.c
 CORE_SRC := $(DAEMON_SRC) $(LIBSTEER_BASE_SRC)
 
 # Слой криптографических примитивов (src/lib/scrypto.h, docs/architecture.md, «Криптография»):
@@ -181,7 +179,7 @@ CRYPTO_SRC := src/lib/scrypto.c
 # Общее для обеих ролей: формат кадра, конфигурация, маршрутизация, рукопожатие, соединение
 # и то, на чём они стоят (TLS-записи, примитивы Reality, TUN). Расходиться на проводе этим
 # половинам негде — кода формата ровно один экземпляр, и это ровно та гарантия, которая
-# заменила прежнюю «один бинарник на две стороны» (см. server/README.md).
+# заменила прежнюю «один бинарник на две стороны».
 # xsstream.c и xsepoch.c лежат в ОБЩЕЙ половине, а не в клиентской: рамка записей по
 # настоящему TCP и ратчет эпох нужны обеим сторонам звезды, и держать их у одной значило бы,
 # что вторую придётся писать заново — то есть двумя способами ошибиться в формате, который
@@ -189,7 +187,7 @@ CRYPTO_SRC := src/lib/scrypto.c
 # certverify.c лежит в ОБЩЕЙ половине, хотя проверка цепочки нужна только клиенту: её зовёт
 # tls13.c, и зовёт безусловно, а не под #ifdef. Значит файл обязан быть везде, где
 # компилируется tls13.c, — то есть во всех трёх ролях. Внесённый только в EXT_ROUTER_SRC, он
-# оставил роли server и прежнюю tgws с неопределёнными ссылками на cert_verify_server: сборка
+# оставил роль server с неопределёнными ссылками на cert_verify_server: сборка
 # роутерного пакета при этом шла как обычно, и заметить это было нечем, кроме релиза.
 XS_COMMON_SRC := src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c \
                  src/proto/tls/chello.c src/proto/xsteer/xshake.c src/proto/xsteer/xsconn.c \
@@ -213,7 +211,7 @@ XS_COMMON_SRC := src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c src/proto/x
 #                  (trojan://, vmess://), — в libsteer, как и сам транспорт.
 SUBLINK_SRC := src/proto/vless/sublink.c
 STACK_SRC := src/tunnel/stack.c src/tunnel/rtx.c src/tunnel/pool.c src/tunnel/geo.c \
-             src/proto/warp/wbhttps.c src/proto/warp/wbjson.c src/proto/tls/httpc.c src/proto/tls/plughttp.c
+             src/proto/tls/wbhttps.c src/proto/tls/wbjson.c src/proto/tls/httpc.c src/proto/tls/plughttp.c
 TRANSPORT_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c \
                  src/proto/transport/trsec.c src/proto/tls/ech.c src/proto/transport/trgrpc.c \
                  src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trupgrade.c \
@@ -229,7 +227,7 @@ VLESS_MOD_SRC := src/proto/vless/vlmain.c src/proto/vless/vldial.c \
                  src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c
 AWG_WIRE_SRC := src/proto/awg/awgnoise.c src/proto/awg/awgwire.c src/proto/awg/awgsession.c src/proto/awg/awgfd.c
 EXT_ROUTER_SRC := $(AWG_WIRE_SRC) src/proto/awg/awgworker.c src/proto/vless/sub.c $(SUBLINK_SRC) $(VLESS_MOD_SRC) $(STACK_SRC) $(TRANSPORT_SRC) $(PLUGIN_PRIM_SRC) \
-                  src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/proto/xsteer/xsbootstrap.c src/proto/vless/subfetch.c src/proto/tgws/tgws.c src/proto/tgws/tghook.c src/proto/tls/tlsprobe.c \
+                  src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/proto/xsteer/xsbootstrap.c src/proto/vless/subfetch.c src/proto/tls/tlsprobe.c \
                   src/proto/tls/urltls.c
 EXT_SERVER_SRC := src/proto/xsteer/xshub.c
 
@@ -241,9 +239,8 @@ PLUGKIT_SRC := src/plugkit/plugkit.c src/plugkit/pkjson.c src/plugkit/pktun.c
 PKMAIN_SRC := src/plugkit/pkmain.c
 # PLUGINS_EMBED — плагины, вкомпилированные в бинарник телефона вместе с манифестами (PKEMBED_SRC — его
 # пишет build/pkembed.sh из plugins/<id>/): реестр ядра видит их и без каталога плагинов (О-13).
-PLUGINS_EMBED := vless xsteer obfs tgws
-PK_STATIC_SRC := $(PLUGKIT_SRC) src/modules/main_vless.c src/modules/main_xsteer.c src/proto/xsteer/xsremote.c src/proto/xsteer/xsrnoise.c src/proto/xsteer/xshook.c $(OBFS_MOD_SRC) src/modules/main_obfs.c \
-                 src/modules/main_tgws.c
+PLUGINS_EMBED := vless xsteer
+PK_STATIC_SRC := $(PLUGKIT_SRC) src/modules/main_vless.c src/modules/main_xsteer.c src/proto/xsteer/xsremote.c src/proto/xsteer/xsrnoise.c src/proto/xsteer/xshook.c
 
 PROFILE_base     := $(CORE_SRC)
 # Полный статический профиль (телефон): протоколы vless и xsteer вкомпилированы программами плагинов
@@ -278,8 +275,6 @@ PROFILE_android  := $(PROFILE_extended_quic) $(PKEMBED_SRC)
 #                       подписки, скачивание подписки, проба TLS. Свой main — modmain.c.
 #   steer-xsteer        клиент звезды xsteer: рукопожатие, конфигурация, маршрутизация, поток,
 #                       служебные команды (ключ, проверка, ссылка).
-#   steer-obfs          помощник обфускатора; сам код obfs.c — в libsteer (его зовёт и xsteer).
-#   steer-tgws          мост Telegram (с 2.1 — программа плагина tgws, PROFILE_plug_tgws).
 #
 # modcmd.c входит и в steerd (заглушки команд модулей), и в каждый модуль (настоящие ветки): один
 # разбор команд, тот же вывод и код выхода, `steer vless-nodes` для splify2 не меняется.
@@ -320,18 +315,8 @@ HY2_MOD_SRC := src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c src/pr
 # pxmain.c.
 PROXY_MOD_SRC := src/proto/proxy/pxwire.c src/proto/proxy/pxsub.c src/proto/proxy/pxdial.c src/proto/proxy/pxtrojan.c \
                  src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c src/proto/proxy/pxhttp.c \
-                 src/proto/proxy/pxvmess.c src/proto/proxy/pxmain.c
-# WARP (плагин warpbox, docs/warp.md): регистрация, подбор точек и замена для выхода `kind: warp`.
-# Вид warp — из манифеста плагина, его хук expand разворачивает выход в группу и членов awg; не в
-# статических профилях: телефону — позже, вместе с MASQUE.
-# HTTPS — wbhttps.c (TLS 1.3 libsteer) и JSON по пути — wbjson.c живут в libsteer (STACK_SRC): их же зовёт
-# проверка страны выхода туннелей (src/tunnel/geo.c); модуль берёт их оттуда. Регистрация — wbreg.c, файл туннеля и
-# маски I1 — wbconf.c, пространство сети подбора — wbns.c, эхо-запросы — wbping.c, подбор — wbscan.c,
-# сертификат клиента MASQUE и ключ сервера — wbx509.c, туннель MASQUE (QUIC, HTTP/3 CONNECT-IP, TUN) —
-# wbmq.c, команды и сторож — wbmain.c.
-WARP_MOD_SRC := src/proto/warp/wbfix.c src/proto/warp/wbslot.c src/proto/warp/wbclient.c src/proto/warp/wbreport.c src/proto/warp/wbcandidate.c src/proto/warp/wbregpolicy.c src/proto/warp/wbbudget.c src/proto/warp/wbreg.c src/proto/warp/wbregnet.c src/proto/warp/wbconf.c \
-                src/proto/warp/wbns.c src/proto/warp/wbping.c src/proto/warp/wbscan.c src/proto/warp/wbx509.c \
-                src/proto/warp/wbmq.c src/proto/warp/wbmain.c src/proto/warp/wbexpand.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c
+                 src/proto/proxy/pxvmess.c src/proto/proxy/pxmain.c \
+                 src/proto/proxy/pxmasque.c src/proto/proxy/pxmqx509.c src/proto/proxy/pxmqrun.c
 # Менеджер плагинов: команда `steer plugin …` в steerd (src/pluginmgr/pm.h). Стоит на libsteer: HTTP-клиент
 # (httpc.c), подпись (sigverify.c), распаковка (untar.c), хеши (scrypto.c), разбор JSON (ynode.c).
 PLUGMGR_SRC := src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/pluginmgr/pmstate.c src/pluginmgr/pmindex.c \
@@ -343,15 +328,8 @@ XSTEER_MODULE_SRC := src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/pr
                      src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c src/proto/xsteer/xsconn.c \
                      src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsremote.c src/proto/xsteer/xsrnoise.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xshake.c \
                      src/proto/xsteer/xsinvite.c src/proto/xsteer/xsbootstrap.c src/proto/xsteer/xsadmin.c src/proto/xsteer/xshook.c src/modules/main_xsteer.c
-OBFS_MODULE_SRC := $(OBFS_MOD_SRC) src/modules/main_obfs.c
-# Мост Telegram (плагин tgws): код моста, хук check и TLS 1.3/1.2 с обликом Chrome — своя копия TLS и
-# wolfSSL внутри программы (build/build-libs.sh, plug_tls): net1 не экспортирует TLS-соединение (tls13_*),
-# а тянуть стек туннелей ради одного веб-сокета мосту незачем.
-TGWS_MODULE_SRC := src/proto/tgws/tgws.c src/proto/tgws/tghook.c src/modules/main_tgws.c \
-                   src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c
 HY2_MODULE_SRC := $(HY2_MOD_SRC) src/modules/main_hysteria2.c
 PROXY_MODULE_SRC := $(PROXY_MOD_SRC) src/modules/main_proxy.c
-WARP_MODULE_SRC := $(WARP_MOD_SRC) src/modules/main_warpbox.c
 
 PROFILE_steerd     := $(STEERD_DYN_SRC)
 
@@ -376,7 +354,6 @@ PROFILE_steerd     := $(STEERD_DYN_SRC)
 #   plugins/<id>/bin/<id> протоколы: код протокола + сторона плагина в API ядра (PLUGKIT_SRC:
 #                         {conf}, точка входа, файл состояния) статически + DT_NEEDED libs2p-net.so.1
 #                         с RUNPATH $ORIGIN/../../net1/lib. Модели спеки ядра и libsteer в них нет.
-#                         obfs стека не берёт и собирается целиком статически.
 #
 # NET1_BASE_SRC — то немногое из основы, что нужно самому стеку: платформа (пути, устройство TUN,
 # каталоги корней), профиль, линия событий, запуск ip, JSON и отказ (err.c). Оно живёт в net1 в ОДНОМ экземпляре
@@ -391,7 +368,7 @@ TRANSPORT_ONLY_SRC := src/proto/transport/transport.c src/proto/transport/trdial
 # TLS и всё, на чём он стоит, — ДВАЖДЫ: в ядре (для себя) и в net1 (для протоколов). Исходник один.
 TLS_CORE_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
                 src/proto/tls/reality.c src/proto/tls/h2.c src/proto/tls/ech.c src/proto/tls/roots.c \
-                src/proto/tls/httpc.c src/proto/warp/wbhttps.c src/proto/warp/wbjson.c $(CRYPTO_SRC)
+                src/proto/tls/httpc.c src/proto/tls/wbhttps.c src/proto/tls/wbjson.c $(CRYPTO_SRC)
 NET1_QUIC_SRC := src/proto/quic/quic.c src/proto/quic/qcssl.c
 # Свой файл net1: версия ABI и отпечаток раскладки (src/net1/s2pnet.h).
 NET1_OWN_SRC := src/net1/s2pnet.c
@@ -406,23 +383,13 @@ PROFILE_plug_vless     := $(VLESS_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/t
 PROFILE_plug_hysteria2 := $(HY2_MODULE_SRC) $(LIBYAML_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) $(NET1_CHECK_SRC)
 PROFILE_plug_proxy     := $(PROXY_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) $(NET1_CHECK_SRC)
 PROFILE_plug_xsteer    := $(XSTEER_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/proto/obfs/obfs.c src/lib/ctlcall.c $(NET1_CHECK_SRC)
-# warpbox: устройства подбора — слой устройства AmneziaWG без модели спеки (src/kinds/awgdev.c, общий с видом
-# awg ядра) и его запросы ядру по netlink (nlbuf).
-PROFILE_plug_warpbox   := $(WARP_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/lib/ctlcall.c src/kinds/awgdev.c $(NET1_CHECK_SRC)
-# obfs: стек ему не нужен — статическая программа, основа net1 вкомпилирована своя.
-PROFILE_plug_obfs      := $(OBFS_MODULE_SRC) src/plugkit/plugkit.c src/plugkit/pkjson.c $(PKMAIN_SRC) src/proto/obfs/obfs.c \
-                          $(NET1_BASE_SRC)
-# tgws: без стека, со своим TLS и wolfSSL (TGWS_MODULE_SRC выше; слой примитивов — CRYPTO_SRC).
-PROFILE_plug_tgws      := $(TGWS_MODULE_SRC) src/plugkit/plugkit.c src/plugkit/pkjson.c $(PKMAIN_SRC) $(CRYPTO_SRC) \
-                          $(NET1_BASE_SRC)
-# Плагины протоколов на net1 и без него (build/build-libs.sh, build.sh, tests/buildmatch.sh). PLUGINS_TLS —
-# статические со своим TLS и wolfSSL. PLUGINS_EXTENDED — программы плагинов репозитория
-# splify2-extended-plugins, которые собирает это дерево (исходник плагина — plugins/<id>): в семя
-# steer-core они не входят, архив .s2p собирает и подписывает тот репозиторий.
-PLUGINS_NET1 := vless hysteria2 proxy xsteer warpbox
-PLUGINS_STATIC := obfs
-PLUGINS_TLS := tgws
-PLUGINS_EXTENDED := tgws
+# Плагины протоколов на net1 (build/build-libs.sh, build.sh, tests/buildmatch.sh). Статических плагинов
+# (PLUGINS_STATIC, PLUGINS_TLS — со своим TLS и wolfSSL) и программ splify2-extended-plugins
+# (PLUGINS_EXTENDED) с 2.8 нет: obfs, tgws, warpbox и recheck убраны, MASQUE — вид tunnel:masque плагина proxy.
+PLUGINS_NET1 := vless hysteria2 proxy xsteer
+PLUGINS_STATIC :=
+PLUGINS_TLS :=
+PLUGINS_EXTENDED :=
 
 # Горячий путь пакета роутера (build/build-libs.sh, 2.1.4): эти файлы собираются -O2, остальное — -Os. Горячий —
 # то, через что идёт каждый байт или каждый пакет: шифры и слой примитивов, TLS 1.3, REALITY и HTTP/2 (запись
@@ -438,12 +405,12 @@ HOT_SRC := $(AWG_WIRE_SRC) $(CRYPTO_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPORT_O
            src/proto/proxy/pxsocks.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c \
            src/proto/xsteer/xsclient.c src/proto/xsteer/xsconn.c src/proto/xsteer/xsstream.c src/proto/xsteer/xswire.c \
            src/proto/xsteer/xsepoch.c src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c \
-           src/proto/obfs/obfs.c src/proto/tgws/tgws.c src/proto/warp/wbmq.c \
+           src/proto/obfs/obfs.c src/proto/proxy/pxmasque.c \
            $(DNSD_SRC)
 
 # steer-box-connector (sing-box для podkop и forkop) живёт в своём репозитории
 # (github.com/splify2/steer-box-connector) и собирается build/ext-build.sh. С 2.1 он — плагин ядра
-# `box-connector` (plugin-sdk/docs/migration-2.1.md, раздел 6): программа статическая, как tgws, со своей
+# `box-connector` (plugin-sdk/docs/migration-2.1.md, раздел 6): программа статическая, со своей
 # копией TLS 1.3, REALITY, HTTP/2, корней, разбора .srs и wolfSSL, — плагину нельзя быть связанным с
 # libsteer.so.<версия>: тег «=версия ядра» снят (решение В10). EXT_TLS_SRC — то из дерева steer, что
 # вкомпилировано в такую программу (ext-build.sh --static); отдельного экспорта libsteer для него нет.

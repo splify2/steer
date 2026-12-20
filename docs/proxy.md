@@ -1,8 +1,8 @@
-# Trojan, Shadowsocks, SOCKS, HTTP и VMess
+# Trojan, Shadowsocks, SOCKS, HTTP, VMess и MASQUE
 
 Эти протоколы даёт плагин `proxy`. Проверьте `steer plugin status proxy`, установите при необходимости: `steer plugin install proxy`. Вместе с ним ставится библиотека `net1`.
 
-Выход — `kind: tunnel` с `protocol: trojan`, `shadowsocks`, `socks`, `http` или `vmess`. Клиент работает через TUN, нужен `kmod-tun` (зависимость `steer-core`).
+Выход — `kind: tunnel` с `protocol: trojan`, `shadowsocks`, `socks`, `http`, `vmess` или `masque` ([MASQUE](#masque) — без подписки, ключи в спеке). Клиент работает через TUN, нужен `kmod-tun` (зависимость `steer-core`).
 
 ## Что поддерживается
 
@@ -103,6 +103,39 @@ outputs:
 - `pick`, `tolerance`, `active`, `by`, `interval`, `silence` — пул узлов: сколько работают одновременно, как делятся соединения, как часто проверяются.
 
 Ключа `transport` нет: транспорт берётся из ссылки. `insecure` есть только у протоколов с TLS (trojan, vmess, http). Без плагина `proxy` `steer apply` откажет: «нужен плагин proxy — поставить».
+
+## UDP по источнику
+
+У trojan, shadowsocks и socks5 адрес назначения едет в каждой датаграмме, поэтому одна сессия UDP обслуживает все назначения одного порта клиента (NAT по источнику, endpoint-independent, как у mihomo). Узел видит один исходный порт на все назначения: STUN, игры и WebRTC получают тот же внешний порт к любому собеседнику, а ответ может прийти и не от того, кому слали. DNS (порт 53) идёт по-прежнему отдельной короткой сессией на вопрос. Прежнее поведение (сессия на назначение) — переменная окружения `STEER_TUN_NOCONE=1` у клиента.
+
+## MASQUE
+
+`protocol: masque` — туннель MASQUE: connect-ip поверх HTTP/3 (RFC 9484), как у Cloudflare WARP. В отличие от остальных протоколов здесь нет подписки и узлов: ключи и точка пишутся прямо в выходе, как `type: masque` у mihomo. Регистрацию устройства (ключи и адреса) делает сторонняя утилита — например, usque; Steer её не выполняет.
+
+```yaml
+outputs:
+  warp:
+    kind: tunnel
+    protocol: masque
+    private_key: "MHcCAQEEI…"          # ключ клиента P-256
+    public_key: "MFkwEwYHKoZ…"          # ключ сервера (endpoint)
+    address: 172.16.0.2                 # адрес туннеля, выданный при регистрации
+    address6: "2606:4700:110:8a…"       # необязателен
+    server: 162.159.198.1               # по умолчанию; можно имя
+    port: 443
+```
+
+| Ключ | Что | Формат |
+|---|---|---|
+| `private_key` | ключ клиента P-256 | base64 сырых 32 байт, SEC1 (`EC PRIVATE KEY`) или PKCS#8; можно PEM целиком |
+| `public_key` | ключ сервера, сверяется вместо цепочки сертификатов | base64 SubjectPublicKeyInfo (DER или PEM) или 65 байт точки |
+| `address`, `address6` | адреса туннеля | IPv4 обязателен, IPv6 по желанию |
+| `server`, `port` | точка | адрес или имя; по умолчанию `162.159.198.1:443` |
+| `sni` | имя в ClientHello | по умолчанию `consumer-masque.cloudflareclient.com` |
+
+Клиент поднимает TUN с именем устройства выхода и MTU 1280, подключается по QUIC с клиентским сертификатом из `private_key` и шлёт IP-пакеты датаграммами QUIC. При обрыве переподключается сам (пауза от 1 до 30 с). Демону сообщает `up`, когда CONNECT принят, и `down` с причиной — когда нет. Разбор ключей проверяет хук `check`: `steer check` откажет с причиной, не запуская туннель.
+
+До 2.8 MASQUE был частью плагина `warpbox` вместе с регистрацией WARP и подбором точек. Этот плагин, а также `tgws`, `obfs` и `recheck`, в 2.8 убраны: спека с `kind: warp`, `tgws` или `recheck` загружается, но такой выход недоступен.
 
 ## Как выбирается узел
 

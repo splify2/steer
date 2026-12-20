@@ -29,9 +29,9 @@ def run(binpath, tmp):
     ctl = [str(binpath), 'ctl', '--socket', str(tmp/'ctl')]
     subprocess.run(['sh', 'tests/plugroot.sh', tmp/'plugins', binpath.parent], check=True)
     (tmp/'state').mkdir()
-    (tmp/'spec').write_text(json.dumps({'schema': 2, 'from_default': ['127.0.0.0/8'], 'channels': [],
-        'outputs': {'b': {'kind': 'interface', 'device': 'wgb', 'obfs': {'mode': 'wg-over-tcp',
-            'server': '127.0.0.1:4443', 'listen': '127.0.0.1:5103'}}}}))
+    (tmp/'etc').mkdir()
+    (tmp/'etc'/'b.sub').write_text('socks5://127.0.0.1:1080#b\n')
+    (tmp/'spec').write_text(f"version: 2\noutputs:\n  b: {{ kind: tunnel, protocol: socks, subscription: {tmp/'etc'/'b.sub'} }}\n")
     (tmp/'child').write_text(CHILD)
     (tmp/'child').chmod(0o755)
     env = dict(os.environ, STEER_SUPERVISE_EXE=str(tmp/'child'), STEER_PLUGINS_ROOT=str(tmp/'plugins'),

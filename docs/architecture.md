@@ -363,13 +363,11 @@ src/
               subfetch, subjson.h — общий разбор JSON конфигураций и extra,
               sublink.c — ссылка узла и поля транспорта, общие с плагином proxy)
               proxy/ (trojan, shadowsocks, socks, http, vmess: pxwire, pxsub, pxdial, pxtrojan,
-              pxss, pxsocks, pxhttp, pxvmess, pxmain — плагин proxy, docs/proxy.md)
+              pxss, pxsocks, pxhttp, pxvmess, pxmain, MASQUE — pxmasque, pxmqx509, pxmqrun — плагин proxy, docs/proxy.md)
               hysteria2/ (клиент hysteria2 на QUIC — плагин hysteria2, docs/hysteria2.md)
               quic/ (quic.c, qcssl.c — обёртка над ngtcp2; qcdoq.c — шов DoQ резолвера)
-              warp/ (регистрация, подбор точек, MASQUE — плагин warpbox, docs/warp.md; wbhttps.c и
-              wbjson.c — HTTPS и JSON, общие с ядром)
               xsteer/ (xswire, xshake, xsepoch, xsconf, xslink, xsconn, xsroute, xsstream,
-              xsclient, xshook, xshub, xsadmin)   tgws/   obfs/ (WG поверх поддельного TCP:
+              xsclient, xshook, xshub, xsadmin)   obfs/ (WG поверх поддельного TCP:
               obfs.c — обфускатор, obfsmain.c — помощник и obfs-server)
   third_party/libyaml (разбор YAML; файлы не правятся — суммы в UPSTREAM сверяет buildmatch)
 ```

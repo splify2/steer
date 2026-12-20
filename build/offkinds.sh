@@ -22,12 +22,17 @@ for f in sys.argv[1:]:
         if k.get("impl") == "core":
             continue
         rows.append((k["name"], d["id"]))
+# Виды плагинов, убранных в 2.8 (warpbox, tgws, recheck): манифестов в дереве нет, но спека с таким выходом
+# по-прежнему должна загружаться — выход недоступен «нужен плагин <id>», остальное работает.
+for k, p in (("recheck", "recheck"), ("tgws", "tgws"), ("warp", "warpbox")):
+    if not any(r[0] == k for r in rows):
+        rows.append((k, p))
 rows.sort()
 print("""/* ПОРОЖДЁН build/offkinds.sh из plugins/<id>/plugin.json — не править руками (tests/buildmatch.sh сверяет).
  *
  * Виды официальных плагинов и их id (plugin.c, plugin_kind_why; pmkind.c, pm_spec_plugins): вид из
  * таблицы без плагина — недоступный выход «нужен плагин <id>», а не «неизвестный kind», даже если
- * плагина нет в семени (tgws — из репозитория splify2-extended-plugins). */
+ * плагина нет в семени, и у видов убранных в 2.8 плагинов (warp, tgws, recheck). */
 #ifndef STEER_OFFKINDS_H
 #define STEER_OFFKINDS_H
 
