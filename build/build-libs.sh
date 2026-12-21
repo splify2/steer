@@ -316,9 +316,9 @@ ln -sf ../../../libs2p-net.so.1 "$OUT/plugins/net1/lib/libs2p-net.so.1"
 
 SO="$OUT/libsteer.so.$VERSION"
 # shellcheck disable=SC2086
-# --as-needed: libsteer берёт криптографию через net1; без ключа lld (zig) оставляет DT_NEEDED и на
-# libsteer-wolfssl/ngtcp2 (gcc дистрибутива ставит его по умолчанию — локально этого не видно).
-$CC -shared -o "$SO" "$OBJ"/lib/*.o $MEMOPS -Wl,--as-needed "$N1SO" "$NGSO" "$WSO" -Wl,--no-as-needed $RPL \
+# Только net1: криптографию libsteer берёт через неё. libsteer-wolfssl/ngtcp2 в строке компоновки драйвер
+# zig записал бы в DT_NEEDED и с --as-needed (.so, переданную путём, он считает нужной всегда).
+$CC -shared -o "$SO" "$OBJ"/lib/*.o $MEMOPS "$N1SO" $RPL \
     -Wl,-soname,"libsteer.so.$VERSION" -Wl,--version-script="$LIB_MAP" \
     -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
 
