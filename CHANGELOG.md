@@ -3,7 +3,7 @@
 Раздел версии отсюда попадает в текст выпуска на GitHub и в
 [splify2/releases](https://github.com/splify2/releases) (`release.yml`, шаг «Текст выпуска»).
 
-## 2.8.0 (экспериментальная ветка)
+## 2.8.0
 
 ### Убраны плагины warpbox, obfs, tgws и recheck
 
