@@ -37,8 +37,8 @@
 # архив .s2p — тот репозиторий.
 #
 # net1 в раскладке лежит по-прежнему в plugins/net1/lib (стенды и тесты), на роутере — в /usr/lib рядом с
-# libsteer (пакет steer-core, build.sh). Плагины RUNPATH не несут: SONAME libs2p-net.so.1 находится в /usr/lib,
-# и забытый каталог плагина net1 прежних версий подложить им старую библиотеку не может. Прежней раскладки 2.0 (модули steer-<m> на
+# libsteer (пакет steer-core, build.sh). RUNPATH плагинов $ORIGIN/../../net1/lib остался ради ядер 2.1–2.7 (s2p
+# его требует); на ядре 2.8 каталога нет, и SONAME libs2p-net.so.1 находится в /usr/lib. Прежней раскладки 2.0 (модули steer-<m> на
 # libsteer со стеком) больше нет: виды и подкоманды протоколов ядро берёт только у плагинов.
 set -eu
 
@@ -386,7 +386,9 @@ fi
 if [ -z "${STEER_EXT_ONLY:-}" ]; then
 
     # plug ИМЯ — плагин протокола: код протокола и разбор спеки статически, стек — из net1.
-    # RUNPATH нет: net1 — в /usr/lib, вместе с ядром (2.8).
+    # RUNPATH $ORIGIN/../../net1/lib — его требует s2p (plugin-sdk, «libs»): тот же архив ставят и ядра 2.1–2.7,
+    # у которых net1 — плагин. На ядре 2.8 этого каталога нет (migrate снимает прежнюю net1), и загрузчик
+    # берёт libs2p-net.so.1 из /usr/lib.
     _ldi=""
     [ -z "$INTERP" ] || _ldi="-Wl,--dynamic-linker=$INTERP"
     # Вид: 1 — на net1; 0 — статически без TLS; tls — свой TLS статически, wolfSSL — общая библиотека ядра
@@ -410,7 +412,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
             link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$WSO" $_ldi $RPL -Wl,--gc-sections -Wl,--as-needed
         elif [ "$_net" = 1 ]; then
             # shellcheck disable=SC2086
-            link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$N1SO" $_ldi $RPL \
+            link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$N1SO" '-Wl,-rpath,$ORIGIN/../../net1/lib' $_ldi $RPL \
                 -Wl,--gc-sections -Wl,--as-needed
         else
             # shellcheck disable=SC2086

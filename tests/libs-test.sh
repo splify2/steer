@@ -116,8 +116,8 @@ if command -v readelf >/dev/null 2>&1; then
     check "  net1 из нашего связана только с библиотеками криптографии ядра (ось steer-crypto)" \
         "$(basename "$NGSO") libsteer-wolfssl.so.$WVER" "$(ours "$N1SO")"
     for m in vless hysteria2 proxy xsteer; do
-        check "плагин $m: из нашего только libs2p-net.so.1, без RUNPATH (net1 — в /usr/lib ядра)" \
-            'libs2p-net.so.1|' \
+        check "плагин $m: из нашего только libs2p-net.so.1, RUNPATH \$ORIGIN/../../net1/lib (его требует s2p)" \
+            'libs2p-net.so.1|$ORIGIN/../../net1/lib' \
             "$(ours "$L/plugins/$m/bin/$m")|$(readelf -d "$L/plugins/$m/bin/$m" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\]/\1/p')"
     done
 fi

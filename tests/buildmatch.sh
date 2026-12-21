@@ -979,8 +979,8 @@ check "  и добавляет только точки входа програм
 bl="$(grep -v '^[[:space:]]*#' build/build-libs.sh)"
 check "build-libs.sh: net1 линкуется без libsteer, с картой, SONAME libs2p-net.so.1 и -z defs" "0 1 1 1" \
     "$(printf '%s\n' "$bl" | sed -n '/-o "\$N1SO"/,/\$LIBS$/p' | grep -c '"\$SO"\|libsteer') $(printf '%s\n' "$bl" | grep -c 'version-script="\$N1MAP"') $(printf '%s\n' "$bl" | grep -c -- '-soname,libs2p-net.so.1') $(printf '%s\n' "$bl" | sed -n '/-o "\$N1SO"/,/\$LIBS$/p' | grep -c 'ZDEFS')"
-check "build-libs.sh: плагины линкуются с net1 без RUNPATH и без libsteer" "1 0" \
-    "$(printf '%s\n' "$bl" | grep -c '"\$_od"/\*.o \$MEMOPS "\$N1SO" \$_ldi \$RPL') $(printf '%s\n' "$bl" | sed -n '/^    plug() {/,/^    }/p' | grep -c '"\$SO"')"
+check "build-libs.sh: плагины линкуются с net1 и RUNPATH \$ORIGIN/../../net1/lib (s2p), без libsteer" "1 0" \
+    "$(printf '%s\n' "$bl" | grep -c "\"\$N1SO\" '-Wl,-rpath,\$ORIGIN/../../net1/lib'") $(printf '%s\n' "$bl" | sed -n '/^    plug() {/,/^    }/p' | grep -c '"\$SO"')"
 check "build-libs.sh: заголовок переименования — к net1, к ядру на ней (libsteer, steerd) и к плагинам" "3" \
     "$(printf '%s\n' "$bl" | grep -c -- '-include \$N1H')"
 rm -rf "$sd"

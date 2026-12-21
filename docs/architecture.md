@@ -61,7 +61,7 @@ TLS, QUIC, платформы и основы стека). Раскладка 2.
 | `libsteer-wolfssl.so.<версия wolfSSL>` | `build/wolfssl/build.sh` | wolfSSL с нашими опциями и отпечаток сборки `steer_wolfssl_abi`; одна на ядро, net1 и мост tgws |
 | `libsteer-ngtcp2.so.<версия>-<серия>` | `build/ngtcp2/build.sh` | ngtcp2 с патчами Brutal и криптобэкендом wolfSSL (2.1.4); одна на резолвер ядра и net1 |
 | `plugins/net1/lib/libs2p-net.so.1` (в пакете — `/usr/lib`) | `PROFILE_net1` | стек TUN, пул узлов, гео, транспорты, разбор ссылок, TLS/REALITY/HTTP/2, QUIC, основа стека (платформа, профиль, линия событий, `run`, JSON, `err`); wolfSSL и ngtcp2 — общие библиотеки ядра (`DT_NEEDED`, ось `compat.steer-crypto`, ниже) |
-| `plugins/<id>/bin/<id>` | `PROFILE_plug_<id>` | `vless`, `hysteria2`, `proxy`, `xsteer` — код протокола на `src/plugkit` (сторона плагина в API: {conf}, точка входа, файл состояния; модели спеки ядра нет) и `DT_NEEDED libs2p-net.so.1` без RUNPATH (с 2.8 net1 — в `/usr/lib`) |
+| `plugins/<id>/bin/<id>` | `PROFILE_plug_<id>` | `vless`, `hysteria2`, `proxy`, `xsteer` — код протокола на `src/plugkit` (сторона плагина в API: {conf}, точка входа, файл состояния; модели спеки ядра нет) и `DT_NEEDED libs2p-net.so.1` с `RUNPATH $ORIGIN/../../net1/lib` (для ядер 2.1–2.7; на 2.8 каталога нет, net1 — в `/usr/lib`) |
 | `steerd` | `PROFILE_steerd` | демон, компилятор, резолвер, менеджер плагинов на `libsteer` |
 | `sing-box` плагина `box-connector` | `EXT_TLS_SRC` + исходники коннектора (`build/ext-build.sh --static`) | sing-box для podkop и forkop (репозиторий `steer-box-connector`): статически со своей копией TLS 1.3, REALITY, HTTP/2, корней, разбора `.srs` и wolfSSL, без `libsteer.so.<версия>` — плагину нельзя быть привязанным к версии ядра |
 
