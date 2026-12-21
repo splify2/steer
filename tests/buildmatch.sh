@@ -390,6 +390,10 @@ check "steer.postinst зовёт steer plugin migrate до перезапуск�
     "$(awk '/plugin migrate/ { if (!m) m = NR } /init.d\/steer enable/ { if (!r) r = NR } END { print (m && r && m < r) ? "yes" : "no" }' build.sh)"
 check "pack передаёт pre-install и pre-upgrade, если есть preinst" "1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c -- '--script pre-install:build/scripts/\$_sk.preinst --script pre-upgrade:')"
+# #40: rustls шлёт nonce билета в 32 байта, а статическое поле wolfSSL — 8: без флага клиент QUIC рвёт
+# соединение с alert 47 сразу после рукопожатия.
+check "wolfSSL: nonce билета TLS 1.3 до 255 байт (WOLFSSL_TICKET_NONCE_MALLOC)" "1" \
+    "$(grep -c '^#define WOLFSSL_TICKET_NONCE_MALLOC$' build/wolfssl/user_settings.h)"
 check "pack-s2p кладёт в семя awg (плагин без файлов)" "1" \
     "$(grep -c 'awg-\$VERSION-all.s2p' build/pack-s2p.sh)"
 check "pack пишет конфликты как !имя (apk) и Conflicts (opkg)" "1 1" \

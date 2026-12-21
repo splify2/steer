@@ -104,6 +104,11 @@
 #define HAVE_SNI
 #define HAVE_ALPN
 #define HAVE_SESSION_TICKET
+/* Nonce билета TLS 1.3 — до 255 байт (RFC 8446, 4.6.1). Без этого wolfSSL держит его в 8-байтовом поле и на
+ * длинном nonce шлёт illegal_parameter: rustls (quinn) кладёт 32 байта, и клиент QUIC рвал соединение сразу
+ * после рукопожатия — «ERR_CRYPTO, TLS alert 47» у hysteria2 (splify2/steer#40), DoQ и DoH3 к таким серверам.
+ * Меняет только внутреннюю WOLFSSL_SESSION; структур слоя (abi.c) флаг не касается — ось steer-crypto 2.4. */
+#define WOLFSSL_TICKET_NONCE_MALLOC
 /* 0-RTT (early data) у клиента QUIC: DoQ отправляет первый вопрос в пакетах 0-RTT по билету прошлой
  * сессии (RFC 9250 разрешает — вопрос DNS идемпотентен), см. src/proto/quic/quic.c. Без этого
  * определения wolfSSL_set_quic_early_data_enabled и max_early_data билета в библиотеке нет. Цена —
