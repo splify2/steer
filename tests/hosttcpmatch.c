@@ -504,7 +504,11 @@ int main(void) {
             start(CLIENT + 2, 0);
             put(TCP_RST, NULL, 0);
             put(TCP_ACK, NULL, 0);
-            assert(!get(&k) && (k.tcp_flags & TCP_RST));
+            /* До RST стек может успеть отправить голый ACK с открытием окна (поток к узлу готов позже
+             * SYN-ACK): на одном ядре так бывает примерно раз в 60 прогонов. Его пропускаем. */
+            size_t rn;
+            while (!(rn = get(&k)) && k.tcp_flags == TCP_ACK) {}
+            assert(!rn && (k.tcp_flags & TCP_RST));
             transfer();
             lossy();
             start(CLIENT + 3, 0);
