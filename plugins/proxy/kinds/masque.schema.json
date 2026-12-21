@@ -4,17 +4,20 @@
     "private_key": {
       "type": "string",
       "minLength": 40,
-      "description": "Ключ клиента P-256: base64 (сырые 32 байта, SEC1 или PKCS#8) или PEM."
+      "description": "Ключ клиента P-256: base64 (сырые 32 байта, SEC1 или PKCS#8) или PEM.",
+      "x-example": "OcU8DwcwG1IHxdIOD46+/Tm0pzjKHMv3NvTmv+/mXV0="
     },
     "public_key": {
       "type": "string",
       "minLength": 40,
-      "description": "Ключ сервера: base64 SubjectPublicKeyInfo (DER или PEM) или точки P-256."
+      "description": "Ключ сервера: base64 SubjectPublicKeyInfo (DER или PEM) или точки P-256.",
+      "x-example": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeGp1Aya4WsG6sSRN46ESKwvK3Yk/n/c1B4krjLKdlg61WBmRgxnGehkBQCf+VPsOaoY6xg8cH9IwcPojOUFzzA=="
     },
     "address": {
       "type": "string",
       "minLength": 7,
-      "description": "Адрес туннеля IPv4, выданный при регистрации."
+      "description": "Адрес туннеля IPv4, выданный при регистрации.",
+      "x-example": "172.16.0.2"
     },
     "address6": {
       "type": "string",
