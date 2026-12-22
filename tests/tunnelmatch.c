@@ -5744,6 +5744,85 @@ static void t_worker_start(void) {
     pthread_mutex_destroy(&rw.mail.mu);
 }
 
+/* ---- splice: слоты pipe кончаются раньше байтов (#49) -----------------------------------------------
+ *
+ * splice() из сокета отвечает EAGAIN и пустому сокету, и pipe без свободных слотов. Мелкие сегменты занимают
+ * по слоту, и pipe заполняется задолго до cap байт. Принять это за пустой сокет нельзя: фронт EPOLLET потрачен,
+ * и остаток лежал бы в сокете до конца соединения. Стенд будит стек ровно тем, чем его разбудил бы цикл. */
+#define SPT_SEG 700
+#define SPT_N   150
+static void t_splice_slots_dir(int up, int fin) {
+    static unsigned char want[SPT_SEG * SPT_N], got[SPT_SEG * SPT_N + 1];
+    int cl[2], nd[2], ot[2], one = 1, small = 4096;
+    char name[160];
+    if (cli_pair_tcp(cl) || cli_pair_tcp(nd) || cli_pair_tcp(ot)) { check(0, "splice: сокеты стенда"); return; }
+    struct conn *sc = g_conns;
+    unsigned char *ss = g_sess;
+    size_t st = g_sess_stride, so = g_sp_off;
+    struct conn *c = calloc(1, sizeof *c);
+    struct spl *slot[1] = { calloc(1, sizeof(struct spl)) }, *p = slot[0];
+    if (!c || !p || pipe2(p->pu, O_NONBLOCK) || pipe2(p->pd, O_NONBLOCK)) { check(0, "splice: pipe стенда"); return; }
+    /* Указатель на struct spl лежит в шаге сессии со смещением g_sp_off (0 — «нет»). */
+    unsigned char *sess = calloc(1, 64);
+    memcpy(sess + 8, slot, sizeof slot);
+    g_conns = c; g_sess = sess; g_sess_stride = 64; g_sp_off = 8;
+    p->cap = (uint32_t)fcntl(p->pu[1], F_GETPIPE_SZ);
+    c->used = 1;
+    c->cfd1 = cl[0] + 1;
+    c->fd = nd[0];
+    fcntl(cl[0], F_SETFL, O_NONBLOCK); fcntl(nd[0], F_SETFL, O_NONBLOCK);
+
+    int src = up ? cl[1] : nd[1], in = up ? cl[0] : nd[0], out = up ? nd[0] : cl[0], dst = up ? nd[1] : cl[1];
+    setsockopt(src, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(ot[0], IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(out, SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    up_fill(want, sizeof want, 7);
+    for (int i = 0; i < SPT_N; i++) {
+        if (send(src, want + i * SPT_SEG, SPT_SEG, MSG_NOSIGNAL) != SPT_SEG) check(0, "splice: запись стенда");
+        (void)!send(ot[0], want, 64, MSG_NOSIGNAL | MSG_DONTWAIT);   /* соседние сегменты — не подряд в странице */
+    }
+    net_wait_pending(in, sizeof want);
+    if (fin) { shutdown(src, SHUT_WR); usleep(50000); }
+
+    c->carmed = CRD | CWR;                      /* фронт — один, больше не будет */
+    c->rx_ready = 1;
+    if (up) spl_up(c); else spl_down(c);
+    uint32_t held = up ? p->un : p->dn;
+    snprintf(name, sizeof name, "splice %s: слоты pipe кончились раньше байтов", up ? "вверх" : "вниз");
+    check(held > 0 && held < p->cap && cli_pending(in) > 0, name);
+    snprintf(name, sizeof name, "splice %s: приёмник занят — цикл не вращается вхолостую", up ? "вверх" : "вниз");
+    check(up ? !sock_want_read(c) : !(c->rx_ready && client_can_take_record(c)), name);
+
+    size_t n = 0;
+    for (int i = 0; i < 20000; i++) {
+        ssize_t r = recv(dst, got + n, sizeof got - n, MSG_DONTWAIT);
+        if (r > 0) n += (size_t)r;
+        int wr = net_wait(out, POLLOUT, 0);
+        int go = up ? (wr && p->un) || sock_want_read(c)
+                    : (wr && p->dn) || (c->rx_ready && !c->srv_closed && client_can_take_record(c));
+        if (go) {
+            if (wr) c->carmed |= CWR;
+            if (up) spl_up(c); else spl_down(c);
+        } else if (r <= 0 && !net_wait(dst, POLLIN, 20) && !(up ? p->un : p->dn)) break;
+    }
+    snprintf(name, sizeof name, "splice %s: дошло всё, байт в байт%s", up ? "вверх" : "вниз", fin ? " (с FIN)" : "");
+    check(n == sizeof want && !memcmp(got, want, n), name);
+    if (fin) {
+        snprintf(name, sizeof name, "splice %s: FIN за полным pipe замечен", up ? "вверх" : "вниз");
+        check(up ? c->client_fin : c->srv_closed, name);
+    } else {
+        snprintf(name, sizeof name, "splice %s: сокет вычитан — готовность снята", up ? "вверх" : "вниз");
+        check(up ? !(c->carmed & CRD) : !c->rx_ready, name);
+    }
+    spl_free(c);
+    g_conns = sc; g_sess = ss; g_sess_stride = st; g_sp_off = so;
+    free(sess); free(c);
+    for (int i = 0; i < 2; i++) { close(cl[i]); close(nd[i]); close(ot[i]); }
+}
+static void t_splice_slots(void) {
+    for (int up = 0; up < 2; up++) for (int fin = 0; fin < 2; fin++) t_splice_slots_dir(up, fin);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--host-bounds")) return t_host_bounds();
     if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
@@ -5826,6 +5905,7 @@ int main(int argc, char **argv) {
     t_ring_idle();
     t_empty_read();
     t_sock_chunks();
+    t_splice_slots();
     t_udp_early_bounds();
     t_udp_defrag();
     t_owner();

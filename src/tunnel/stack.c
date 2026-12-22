@@ -644,6 +644,7 @@ struct spl {
     uint32_t un, dn;           /* сколько лежит в pipe */
     uint32_t cap;              /* ёмкость каждого pipe (F_SETPIPE_SZ) */
     int off;                   /* pipe не дались: больше не пробовать */
+    uint8_t ufull, dfull;      /* в pipe кончились слоты, хотя байт меньше cap: место даст только слив (#49) */
 };
 static size_t g_sp_off;        /* смещение указателя в шаге сессии; 0 — дайлер без DC_RAW_FD */
 /* NAT UDP по источнику (DC_UDP_CONE): сессия UDP — на адрес и порт клиента, назначение — в каждой датаграмме.
@@ -668,8 +669,8 @@ static inline struct spl *conn_spl(const struct conn *c) {
 static inline uint32_t spl_un(const struct conn *c) { struct spl *p = conn_spl(c); return p ? p->un : 0; }
 static inline uint32_t spl_dn(const struct conn *c) { struct spl *p = conn_spl(c); return p ? p->dn : 0; }
 /* pipe полон: у источника не читать, пока приёмник не заберёт. */
-static inline int spl_up_full(const struct conn *c) { struct spl *p = conn_spl(c); return p && p->un >= p->cap; }
-static inline int spl_dn_full(const struct conn *c) { struct spl *p = conn_spl(c); return p && p->dn >= p->cap; }
+static inline int spl_up_full(const struct conn *c) { struct spl *p = conn_spl(c); return p && (p->ufull || p->un >= p->cap); }
+static inline int spl_dn_full(const struct conn *c) { struct spl *p = conn_spl(c); return p && (p->dfull || p->dn >= p->cap); }
 static void spl_free(struct conn *c) {
     if (!g_sp_off) return;
     struct spl *p = *spl_slot(c);
@@ -4063,6 +4064,15 @@ static void spl_try(struct conn *c) {
     TR("conn#%ld: splice\n", (long)(c - g_conns));
 }
 
+/* splice(сокет → pipe) ответил EAGAIN: сокет пуст или в pipe кончились слоты? Слот — страница, и мелкие сегменты
+ * занимают их все задолго до cap байт. Ответ у обоих случаев один, а фронт EPOLLET уже потрачен: принять полный pipe
+ * за пустой сокет — значит не проснуться больше никогда (#49). Пустой pipe полным не бывает; иначе спрашиваем сам
+ * сокет — poll, а не FIONREAD: тот не видит FIN. */
+static int spl_slots_out(int fd, uint32_t held) {
+    struct pollfd pf = { .fd = fd, .events = POLLIN | POLLRDHUP };
+    return held && poll(&pf, 1, 0) > 0;
+}
+
 /* Узел → клиент. Узел читаем, пока в pipe есть место, — и тогда, когда клиент занят: иначе приём шёл бы рывками,
  * а окно TCP узла схлопывалось бы на каждом полном сокете клиента. */
 static void spl_down(struct conn *c) {
@@ -4075,6 +4085,7 @@ static void spl_down(struct conn *c) {
             ssize_t w = splice(p->pd[0], NULL, conn_cfd(c), NULL, p->dn, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (w > 0) {
                 p->dn -= (uint32_t)w;
+                p->dfull = 0;
                 c->last = g_now_s;
                 if (c->srv_closed) c->closed_at = g_now_ns;
                 prog = 1;
@@ -4088,7 +4099,7 @@ static void spl_down(struct conn *c) {
                 return;
             }
         }
-        if (!c->srv_closed && !nempty && p->dn < p->cap) {
+        if (!c->srv_closed && !nempty && !spl_dn_full(c)) {
             if (moved >= SPL_BUDGET) { c->rx_ready = 1; return; }
             ssize_t r = splice(c->fd, NULL, p->pd[1], NULL, p->cap - p->dn, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (r > 0) {
@@ -4101,8 +4112,13 @@ static void spl_down(struct conn *c) {
             } else if (r < 0 && errno == EINTR) {
                 continue;
             } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                c->rx_ready = 0;
-                nempty = 1;
+                if (spl_slots_out(c->fd, p->dn)) {
+                    p->dfull = 1;
+                    c->rx_ready = 1;
+                } else {
+                    c->rx_ready = 0;
+                    nempty = 1;
+                }
             } else {
                 /* Конец потока узла (или обрыв): дальше — прежний путь закрытия после сервера. */
                 c->srv_closed = 1;
@@ -4110,7 +4126,7 @@ static void spl_down(struct conn *c) {
                 c->rx_ready = 0;
                 if (r < 0) { conn_node_lost(c); c->aborted = 1; }
             }
-        } else if (!c->srv_closed && p->dn >= p->cap) {
+        } else if (!c->srv_closed && spl_dn_full(c)) {
             c->rx_ready = 1;            /* pipe полон: дочитаем, когда клиент заберёт (EPOLLOUT) */
         }
         if (!prog) return;
@@ -4128,6 +4144,7 @@ static void spl_up(struct conn *c) {
             ssize_t w = splice(p->pu[0], NULL, c->fd, NULL, p->un, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (w > 0) {
                 p->un -= (uint32_t)w;
+                p->ufull = 0;
                 c->path_ms = g_path_ms;
                 c->sent_any = 1;
                 prog = 1;
@@ -4143,7 +4160,7 @@ static void spl_up(struct conn *c) {
                 return;
             }
         }
-        if ((c->carmed & CRD) && !c->client_fin && p->un < p->cap && moved < SPL_BUDGET) {
+        if ((c->carmed & CRD) && !c->client_fin && !spl_up_full(c) && moved < SPL_BUDGET) {
             ssize_t r = splice(conn_cfd(c), NULL, p->pu[1], NULL, p->cap - p->un, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (r > 0) {
                 p->un += (uint32_t)r;
@@ -4153,7 +4170,8 @@ static void spl_up(struct conn *c) {
             } else if (r < 0 && errno == EINTR) {
                 continue;
             } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                c->carmed &= (uint8_t)~CRD;
+                if (spl_slots_out(conn_cfd(c), p->un)) p->ufull = 1;
+                else c->carmed &= (uint8_t)~CRD;
             } else {
                 c->last = g_now_s;
                 c->carmed &= (uint8_t)~CRD;
