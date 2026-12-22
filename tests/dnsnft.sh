@@ -269,6 +269,8 @@ while True:
     else:
         ip = bytes(int(x) for x in open(sys.argv[2]).read().split("."))
         ans = b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + ip
+    if data[12:qend-4] == b'\x05short\x02r6\x02io\x00':
+        ans = ans[:6] + (15).to_bytes(4, 'big') + ans[10:]
     s.sendto(hdr + data[12:qend] + ans, addr)
 PY
 cat > "$tmp/client6.py" <<'PY'
@@ -381,6 +383,25 @@ echo 2001:db8:77::7 > "$tmp/ip6"
 r4="$(python3 "$tmp/client.py" "$LPORT6" r6.io)"
 r6="$(ask6 r6.io)"
 check "g. real-ip: клиенту — настоящие адреса обоих семейств" "203.0.113.71 2001:db8:77::7" "$r4 $r6"
+# g.1. Повтор ответа с тем же TTL должен сдвинуть срок в ядре. Затем другое имя
+# того же набора получает те же адреса на 15 с: первый ответ всё ещё действует.
+remaining() {
+    nft list set inet steer "$1" | awk -v ip="$2" '
+        { for (i=1; i<=NF-4; i++) if ($i==ip && $(i+3)=="expires") print ($(i+4) ~ /^1m/ ? 60 : int($(i+4))) }'
+}
+sleep 3
+python3 "$tmp/client.py" "$LPORT6" r6.io >/dev/null
+ask6 r6.io >/dev/null
+check "g. повтор A с тем же TTL продлевает срок в ядре" yes \
+    "$([ "$(remaining "$set_r6" "$r4")" -ge 58 ] && echo yes || echo no)"
+check "g. повтор AAAA с тем же TTL продлевает срок в ядре" yes \
+    "$([ "$(remaining "${set_r6}6" "$r6")" -ge 58 ] && echo yes || echo no)"
+check "g. другое имя с коротким TTL — тот же IPv4" "$r4" "$(python3 "$tmp/client.py" "$LPORT6" short.r6.io)"
+check "g. другое имя с коротким TTL — тот же IPv6" "$r6" "$(ask6 short.r6.io)"
+check "g. второе имя не сокращает срок общего IPv4" yes \
+    "$([ "$(remaining "$set_r6" "$r4")" -gt 30 ] && echo yes || echo no)"
+check "g. второе имя не сокращает срок общего IPv6" yes \
+    "$([ "$(remaining "${set_r6}6" "$r6")" -gt 30 ] && echo yes || echo no)"
 sleep 2
 nft flush set inet steer "$set_r6"
 nft flush set inet steer "${set_r6}6"
@@ -393,6 +414,18 @@ check "g. после HUP адрес IPv4 снова в наборе, срок о
     "$(left_of "$set_r6" 203.0.113.71 | grep -qx '[1-5]\{0,1\}[0-9]s' && echo yes || echo "no:$(left_of "$set_r6" 203.0.113.71)")"
 check "g. и адрес IPv6 — в наборе «<канал>6», срок оставшийся" "yes" \
     "$(left_of "${set_r6}6" 2001:db8:77::7 | grep -qx '[1-5]\{0,1\}[0-9]s' && echo yes || echo "no:$(left_of "${set_r6}6" 2001:db8:77::7)")"
+check "g. после HUP короткий ответ не вытесняет длинный" yes \
+    "$([ "$(remaining "$set_r6" "$r4")" -gt 30 ] && echo yes || echo no)"
+check "g. после HUP сохраняется и длинный срок IPv6" yes \
+    "$([ "$(remaining "${set_r6}6" "$r6")" -gt 30 ] && echo yes || echo no)"
+
+# Постоянный диапазон из списка должен остаться целым, даже если его начало
+# совпадает с адресом ответа.
+nft add element inet steer "$set_r6" '{ 203.0.113.80-203.0.113.83 }'
+echo 203.0.113.80 > "$tmp/ip4"
+check "g. адрес из постоянного диапазона" 203.0.113.80 "$(python3 "$tmp/client.py" "$LPORT6" range.r6.io)"
+check "g. диапазон не заменён одиночным адресом со сроком" 1 \
+    "$(nft list set inet steer "$set_r6" | grep -Fc '203.0.113.80/30')"
 
 # --- 8. Привязка поддельного адреса к настоящему ---------------------------------------------
 # Свой резолвер: срок «адреса нет в ответах» — по умолчанию (полчаса), срок простоя имени — 2 с

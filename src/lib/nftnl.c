@@ -433,11 +433,14 @@ uint32_t set_ttl_clamp(uint32_t ttl) {
 /* Общее тело nft_add_element и nft_add_element6: ключ в порядке сети, alen — 4 или 16. */
 int nft_last_add_rc;
 
+static int timed_element(const char *set, const uint8_t *key, size_t alen, uint64_t timeout_ms);
+
 static int add_element(const char *set_name, const void *key_net, size_t alen, uint32_t ttl) {
     /* 0 — постоянный элемент: без NFTA_SET_ELEM_TIMEOUT. */
     uint64_t timeout_ms = ttl ? (uint64_t)set_ttl_clamp(ttl) * 1000 : 0;
-    int rc = elem_msg(NFT_MSG_NEWSETELEM, g_nft_table, set_name,
-                      key_net, alen, 1, NULL, timeout_ms);
+    int rc = timeout_ms ? timed_element(set_name, key_net, alen, timeout_ms)
+                        : elem_msg(NFT_MSG_NEWSETELEM, g_nft_table, set_name,
+                                   key_net, alen, 1, NULL, 0);
     if (rc == -EINVAL)
         /* Имя splify-dnsd осталось от предыдущего проекта, и строка из-за него не
          * доезжала до интерфейса вовсе: журнал там собирается как `logread | grep steer`,
@@ -446,9 +449,6 @@ static int add_element(const char *set_name, const void *key_net, size_t alen, u
         fprintf(stderr, "steer[warn] dnsd: %s не принял элемент-интервал (-EINVAL) — "
                         "набор объявлен без `flags interval`?\n", set_name);
     nft_last_add_rc = rc;
-    /* Already there = already in the desired state. (A refreshed timeout would be
-     * nicer, but the element only has to outlive the client's cached answer, and
-     * a re-resolve after expiry re-adds it.) */
     return (rc == 0 || rc == -EEXIST) ? 0 : -1;
 }
 
@@ -602,38 +602,42 @@ int nft_concat_element6(int add, const char *set_name, const uint8_t addr[16],
  * common case — same backend as last time — costs one add that the kernel
  * answers EEXIST to, and the uncommon case costs a delete plus an add.
  * Both addrs are HOST order here. */
-/* Общее тело карт fakeip и fakeip6: k, d — ключ и значение в порядке сети, alen — 4 или 16;
- * changed — известное установленное значение есть и отличается от d. */
-static int map_set(const char *table, const char *map_name, const void *k, const void *d,
-                   size_t alen, int changed) {
-    if (changed) {
+/* Общая транзакция для замены значения карты fake-IP и срока адреса real-IP.
+ * k, d — ключ и значение в порядке сети, alen — 4 или 16. У набора d == NULL. */
+static int put_element(const char *table, const char *name, const void *k, const void *d,
+                       size_t alen, int interval, uint64_t timeout_ms, int replace) {
+    if (replace) {
         if (g_nlk_fd < 0) return -ENOTCONN;
         uint8_t del[NFTLK_MSG_CAP], add[NFTLK_MSG_CAP];
         uint32_t seq = nftlk_seq_reserve(2);
         size_t lens[2];
         lens[0] = nftlk_elem_build(del, sizeof(del), seq, NFT_MSG_DELSETELEM, table,
-                                   map_name, k, alen, 0, NULL, 0);
+                                   name, k, alen, interval, NULL, 0);
         lens[1] = nftlk_elem_build(add, sizeof(add), seq + 1, NFT_MSG_NEWSETELEM,
-                                   table, map_name, k, alen, 0, d, 0);
+                                   table, name, k, alen, interval, d, timeout_ms);
         uint8_t *msgs[2] = { del, add };
         int errs[2] = { 0, 0 };
         if (nftlk_txn(msgs, lens, 2, seq, errs) != 0) return -ETIMEDOUT;
         if (errs[0] == 0 && errs[1] == 0) return 0;   /* committed: new value in place */
         if (dbg())
-            fprintf(stderr, "nftlk: map update rolled back del=%d add=%d\n",
+            fprintf(stderr, "nftlk: element update rolled back del=%d add=%d\n",
                     errs[0], errs[1]);
         /* Rolled back. Only a missing old element is worth a retry (see above);
          * anything else leaves the old mapping in place and fails the update. */
         if (errs[0] != -ENOENT) return errs[0] ? errs[0] : errs[1];
     }
-    int rc = elem_msg(NFT_MSG_NEWSETELEM, table, map_name,
-                      k, alen, 0 /* plain map, not interval */, d, 0);
-    if (rc == -EEXIST) {
+    int rc = elem_msg(NFT_MSG_NEWSETELEM, table, name, k, alen, interval, d, timeout_ms);
+    if (d && rc == -EEXIST) {
         /* Present with the value we wanted (known_real told us so, or a restart
          * lost our bookkeeping and the kernel kept the mapping) — desired state. */
         return 0;
     }
     return rc;
+}
+
+static int map_set(const char *table, const char *map_name, const void *k, const void *d,
+                   size_t alen, int changed) {
+    return put_element(table, map_name, k, d, alen, 0, 0, changed);
 }
 
 int nft_map_set_element(const char *map_name, uint32_t fake_host,
@@ -692,9 +696,11 @@ static const struct nlattr *nla_find(const uint8_t *p, size_t len, uint16_t type
  * начало, 1 — его маркер конца, исключающий), у карты без интервалов — сам элемент. 0 — найдено,
  * ключ в out, *timed — у элемента есть срок, и если data не NULL — значение элемента карты в data
  * (alen байт), *has_data — оно было в ответе; -ENOENT — такого ключа нет; иное — отказ ядра или ответа нет
- * (-ETIMEDOUT). Обычный запрос, не транзакция: GET в пакет не входит. */
+ * (-ETIMEDOUT). left_ms — остаток срока в миллисекундах, если нужен.
+ * Обычный запрос, не транзакция: GET в пакет не входит. */
 static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key, size_t alen,
-                          int end, uint8_t *out, int *timed, uint8_t *data, int *has_data) {
+                          int end, uint8_t *out, int *timed, uint8_t *data, int *has_data,
+                          uint64_t *left_ms) {
     if (has_data) *has_data = 0;
     if (g_nlk_fd < 0) return -ENOTCONN;
     const char *fam_str, *tbl_str;
@@ -756,6 +762,12 @@ static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key
             if (!kv || NLA_PLEN(kv) != alen) continue;
             memcpy(out, NLA_PAY(kv), alen);
             *timed = nla_find(NLA_PAY(e1), NLA_PLEN(e1), NFTA_SET_ELEM_TIMEOUT) != NULL;
+            if (left_ms) {
+                const struct nlattr *ex = nla_find(NLA_PAY(e1), NLA_PLEN(e1), NFTA_SET_ELEM_EXPIRATION);
+                *left_ms = 0;
+                if (ex && NLA_PLEN(ex) == 8)
+                    for (int j = 0; j < 8; j++) *left_ms = (*left_ms << 8) | NLA_PAY(ex)[j];
+            }
             /* Флаг вида границы у найденного — тот, что спрашивали (ядро отдаёт границу нужного
              * вида или ничего), но проверить дёшево. */
             const struct nlattr *fl = nla_find(NLA_PAY(e1), NLA_PLEN(e1), NFTA_SET_ELEM_FLAGS);
@@ -781,7 +793,7 @@ static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key
 
 static int nftlk_get_bound(const char *table, const char *set, const uint8_t *key, size_t alen,
                            int end, uint8_t *out, int *timed) {
-    return nftlk_get_elem(table, set, key, alen, end, out, timed, NULL, NULL);
+    return nftlk_get_elem(table, set, key, alen, end, out, timed, NULL, NULL, NULL);
 }
 
 /* ---- элемент карты подмены — по тому, что стоит в ядре ------------------------------------------
@@ -809,7 +821,7 @@ static int map_ensure(const char *table, const char *map_name, const void *k, co
                       size_t alen) {
     uint8_t got_k[16], cur[16];
     int timed = 0, has = 0;
-    int rc = nftlk_get_elem(table, map_name, k, alen, 0, got_k, &timed, cur, &has);
+    int rc = nftlk_get_elem(table, map_name, k, alen, 0, got_k, &timed, cur, &has, NULL);
     if (rc == 0 && has) {
         if (!memcmp(cur, d, alen)) return 0;
         rc = map_set(table, map_name, k, d, alen, 1);
@@ -827,6 +839,21 @@ int nft_set_has(const char *set_name, const void *key_net, size_t alen) {
     uint8_t got[16];
     int timed = 0;
     return nftlk_get_bound(g_nft_table, set_name, key_net, alen, 0, got, &timed) == 0;
+}
+
+/* В real-ip несколько имён делят один ключ набора. Повторный NEW с тем же timeout
+ * на Linux 6.12 не сдвигает expiration, а с меньшим — сокращает срок для всех имён.
+ * Сверяем остаток в ядре, в том числе при восстановлении после смены таблицы.
+ * Постоянные префиксы не трогаем. Удаление запрашивает обе границы [key, key+1)
+ * одной транзакцией с добавлением: нет точной пары — ядро откатит удаление. */
+static int timed_element(const char *set, const uint8_t *key, size_t alen, uint64_t timeout_ms) {
+    uint8_t start[16];
+    uint64_t left = 0;
+    int timed = 0;
+    int rc = nftlk_get_elem(g_nft_table, set, key, alen, 0, start, &timed, NULL, NULL, &left);
+    if (rc && rc != -ENOENT) return rc;
+    if (!rc && (!timed || left >= timeout_ms || memcmp(start, key, alen))) return 0;
+    return put_element(g_nft_table, set, key, NULL, alen, 1, timeout_ms, rc == 0);
 }
 
 int nft_map_ensure_element(const char *map_name, uint32_t fake_host, uint32_t real_host) {
