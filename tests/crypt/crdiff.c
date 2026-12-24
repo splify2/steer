@@ -176,7 +176,7 @@ static void t_stream(void) {
     OK(EVP_EncryptUpdate(c, z, &l, x, 16));
     cr_aes_enc(&k, x, y);
     SAME("AES блок", 16, y, z, 16);
-    cr_aes_dec(&k, y, y);
+    cr_aes_dec(key, kn, y, y);
     SAME("AES обратный блок", 16, y, x, 16);
     size_t n = len_pick(MAXN) & ~(size_t)15;
     fill(A, n);

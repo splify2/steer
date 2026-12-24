@@ -155,6 +155,16 @@ static void chacha_xor(uint32_t st[16], const unsigned char *in, unsigned char *
         for (int i = 0; i < 16; i++) x[i] += st[i];
         st[12]++;
         if (n >= 64) {
+#if defined(__mips__)
+            if (!(((uintptr_t)in | (uintptr_t)out) & 3))        /* lw и sw вместо пар lwl/lwr и swl/swr */
+                for (int i = 0; i < 16; i++) {
+                    uint32_t w;
+                    memcpy(&w, __builtin_assume_aligned(in + 4 * i, 4), 4);
+                    w ^= cr_le32(x[i]);
+                    memcpy(__builtin_assume_aligned(out + 4 * i, 4), &w, 4);
+                }
+            else
+#endif
             for (int i = 0; i < 16; i++) cr_st32(out + 4 * i, cr_ld32(in + 4 * i) ^ x[i]);
             in += 64; out += 64; n -= 64;
         } else {

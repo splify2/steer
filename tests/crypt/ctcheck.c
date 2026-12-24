@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
         cr_hchacha20(o, k, iv);
         unsigned char c[16] = { 0 };
         cr_aes_ctr32(&g.aes, c, m, o, n / 16);
-        cr_aes_enc(&g.aes, m, o); cr_aes_dec(&g.aes, m, o);
+        cr_aes_enc(&g.aes, m, o); cr_aes_dec(k, (size_t)l, m, o);
         cr_ct_public(m, n);
     }
     cr_x25519_base(o, k);

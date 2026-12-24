@@ -79,15 +79,41 @@ CR_INLINE p128 clmul(uint64_t x, uint64_t y) {
     return o;
 }
 #else
-CR_INLINE uint64_t clmul32(uint32_t a, uint32_t b) {
-    const uint32_t m = 0x11111111u;
-    const uint32_t a0 = a & m, a1 = a & m << 1, a2 = a & m << 2, a3 = a & m << 3;
-    const uint32_t b0 = b & m, b1 = b & m << 1, b2 = b & m << 2, b3 = b & m << 3;
-    const uint64_t M = 0x1111111111111111ull;
+/* Здесь маски стоят через пять позиций: единиц в позиции копится до 31, и пять произведений складываются в
+ * накопителе умножителя (maddu у MIPS, umlal у ARM) без выгрузки. Перенос возможен только у класса 1 — там в
+ * худшем случае 32 единицы, поэтому он разбит на две суммы. Бит 32 приходится на класс 2, отсюда сдвиг масок
+ * старшей половины. */
+#if defined(__mips__) && __mips_isa_rev >= 1
+#define MF(lo, hi) "\n\tmflo %0\n\tmfhi %1" : "=&r"(lo), "=&r"(hi)
+#define ACC5(lo, hi, a, b, c, d, e, f, g, h, i, j) __asm__("multu %2, %3\n\tmaddu %4, %5\n\tmaddu %6, %7\n\t" \
+    "maddu %8, %9\n\tmaddu %10, %11" MF(lo, hi) : "r"(a), "r"(b), "r"(c), "r"(d), "r"(e), "r"(f), "r"(g), "r"(h), "r"(i), "r"(j) : "hi", "lo")
+#define ACC3(lo, hi, a, b, c, d, e, f) __asm__("multu %2, %3\n\tmaddu %4, %5\n\tmaddu %6, %7" \
+    MF(lo, hi) : "r"(a), "r"(b), "r"(c), "r"(d), "r"(e), "r"(f) : "hi", "lo")
+#define ACC2(lo, hi, a, b, c, d) __asm__("multu %2, %3\n\tmaddu %4, %5" MF(lo, hi) : "r"(a), "r"(b), "r"(c), "r"(d) : "hi", "lo")
+#else
 #define U(p, q) ((uint64_t)(p) * (q))
-    return ((U(a0, b0) ^ U(a1, b3) ^ U(a2, b2) ^ U(a3, b1)) & M) | ((U(a0, b1) ^ U(a1, b0) ^ U(a2, b3) ^ U(a3, b2)) & M << 1) |
-           ((U(a0, b2) ^ U(a1, b1) ^ U(a2, b0) ^ U(a3, b3)) & M << 2) | ((U(a0, b3) ^ U(a1, b2) ^ U(a2, b1) ^ U(a3, b0)) & M << 3);
-#undef U
+#define SPLIT(lo, hi, v) do { const uint64_t v_ = v; lo = (uint32_t)v_; hi = (uint32_t)(v_ >> 32); } while (0)
+#define ACC5(lo, hi, a, b, c, d, e, f, g, h, i, j) SPLIT(lo, hi, U(a, b) + U(c, d) + U(e, f) + U(g, h) + U(i, j))
+#define ACC3(lo, hi, a, b, c, d, e, f) SPLIT(lo, hi, U(a, b) + U(c, d) + U(e, f))
+#define ACC2(lo, hi, a, b, c, d) SPLIT(lo, hi, U(a, b) + U(c, d))
+#endif
+CR_INLINE uint64_t clmul32(uint32_t a, uint32_t b) {
+    const uint32_t m0 = 0x42108421u, m1 = 0x84210842u, m2 = 0x08421084u, m3 = 0x10842108u, m4 = 0x21084210u;
+    const uint32_t a0 = a & m0, a1 = a & m1, a2 = a & m2, a3 = a & m3, a4 = a & m4;
+    const uint32_t b0 = b & m0, b1 = b & m1, b2 = b & m2, b3 = b & m3, b4 = b & m4;
+    uint32_t lo, hi, l, h, l2, h2;
+    ACC5(l, h, a0, b0, a1, b4, a2, b3, a3, b2, a4, b1);
+    lo = l & m0; hi = h & m3;
+    ACC3(l, h, a0, b1, a1, b0, a2, b4);
+    ACC2(l2, h2, a3, b3, a4, b2);
+    lo |= (l ^ l2) & m1; hi |= (h ^ h2) & m4;
+    ACC5(l, h, a0, b2, a1, b1, a2, b0, a3, b4, a4, b3);
+    lo |= l & m2; hi |= h & m0;
+    ACC5(l, h, a0, b3, a1, b2, a2, b1, a3, b0, a4, b4);
+    lo |= l & m3; hi |= h & m1;
+    ACC5(l, h, a0, b4, a1, b3, a2, b2, a3, b1, a4, b0);
+    lo |= l & m4; hi |= h & m2;
+    return (uint64_t)hi << 32 | lo;
 }
 CR_INLINE p128 clmul(uint64_t x, uint64_t y) {
     const uint32_t xl = (uint32_t)x, xh = (uint32_t)(x >> 32), yl = (uint32_t)y, yh = (uint32_t)(y >> 32);

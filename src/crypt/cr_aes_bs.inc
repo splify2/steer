@@ -1,12 +1,19 @@
 /* AES битовыми плоскостями: один текст на три ширины слова. Включается в cr_aes.c; снаружи задано:
  *
- *   W          тип плоскости (uint32_t, uint64_t или вектор NEON из 16 байт)
- *   BS_N       блоков за раз (2, 4 или 8)
- *   BS_(имя)   имя функции этой ширины
+ *   W              тип плоскости (uint32_t, вектор SSE2 или NEON)
+ *   BS_(имя)       имя функции этой ширины
+ *   BS_R1(x, i)    сдвиг строк на одну вверх вместе со сдвигом столбцов на i; BS_R2(x, i) — на две и на 2i
+ *   BS_(key)       плоскости ключа раунда
  *
  * Состояние — восемь слов q[0..7], q[b] — все биты b всех байт. Таблиц нет вовсе, поэтому время не зависит ни
  * от ключа, ни от данных. S-бокс — схема Бояра — Перальты (113 вентилей, «A depth-16 circuit for the AES
- * S-box», eprint 2011/332); стенд сверяет её со всеми 256 значениями через векторы FIPS 197. */
+ * S-box», eprint 2011/332); стенд сверяет её со всеми 256 значениями через векторы FIPS 197. Четыре отрицания
+ * в её конце (константа 0x63) внесены в ключи раундов: и ShiftRows, и MixColumns эту константу не меняют.
+ *
+ * ShiftRows не выполняется (fixslicing: Adomnicai, Peyrin, «Fixslicing AES-like Ciphers», eprint 2020/1123).
+ * После r раундов состояние хранится сдвинутым на r шагов ShiftRows; S-боксу это безразлично, а MixColumns со
+ * сдвигом i = r mod 4 берёт соседнюю строку из столбца c+i вместо c — на битовых плоскостях это поворот. Ключи
+ * сдвинуты заранее. Раундов 10 или 14, и в конце остаётся сдвиг на два шага. */
 
 #define BS_SWAP(a, b, m, s) do { W t_ = ((a >> s) ^ b) & BS_MASK(m); b ^= t_; a ^= t_ << s; } while (0)
 
@@ -17,6 +24,7 @@ CR_INLINE void BS_(ortho)(W q[8]) {
     for (int i = 0; i < 4; i++) BS_SWAP(q[i], q[i + 4], 0x0f, 4);
 }
 
+/* Выход — S(x) ^ 0x63. */
 CR_INLINE void BS_(sbox)(W q[8]) {
     const W x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
     const W y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5, t0 = x1 ^ x2, y1 = t0 ^ x7, y4 = y1 ^ x3;
@@ -39,40 +47,44 @@ CR_INLINE void BS_(sbox)(W q[8]) {
     const W t58 = z4 ^ t46, t59 = z3 ^ t54, t60 = t46 ^ t57, t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
     const W t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63, s3 = t53 ^ t66, t67 = t64 ^ t65;
     q[7] = t59 ^ t63;
-    q[6] = t64 ^ ~s3;
-    q[5] = t55 ^ ~t67;
+    q[6] = t64 ^ s3;
+    q[5] = t55 ^ t67;
     q[4] = s3;
     q[3] = t51 ^ t66;
     q[2] = t47 ^ t65;
-    q[1] = t56 ^ ~t62;
-    q[0] = t48 ^ ~t60;
+    q[1] = t56 ^ t62;
+    q[0] = t48 ^ t60;
 }
 
-CR_INLINE void BS_(enc)(const struct cr_aes *k, W q[8]) {
-    W rk[8];
+/* MixColumns: a*2 ^ r1(a*3) ^ r2(a) ^ r3(a) = xtime(d) ^ r1(a) ^ r2(d), где d = a ^ r1(a). */
+#define BS_MIX(i) do { \
+        W d0 = q[0], d1 = q[1], d2 = q[2], d3 = q[3], d4 = q[4], d5 = q[5], d6 = q[6], d7 = q[7]; \
+        const W u0 = BS_R1(d0, i), u1 = BS_R1(d1, i), u2 = BS_R1(d2, i), u3 = BS_R1(d3, i); \
+        const W u4 = BS_R1(d4, i), u5 = BS_R1(d5, i), u6 = BS_R1(d6, i), u7 = BS_R1(d7, i); \
+        d0 ^= u0; d1 ^= u1; d2 ^= u2; d3 ^= u3; d4 ^= u4; d5 ^= u5; d6 ^= u6; d7 ^= u7; \
+        q[0] = d7 ^ u0 ^ BS_R2(d0, i); \
+        q[1] = d0 ^ d7 ^ u1 ^ BS_R2(d1, i); \
+        q[2] = d1 ^ u2 ^ BS_R2(d2, i); \
+        q[3] = d2 ^ d7 ^ u3 ^ BS_R2(d3, i); \
+        q[4] = d3 ^ d7 ^ u4 ^ BS_R2(d4, i); \
+        q[5] = d4 ^ u5 ^ BS_R2(d5, i); \
+        q[6] = d5 ^ u6 ^ BS_R2(d6, i); \
+        q[7] = d6 ^ u7 ^ BS_R2(d7, i); \
+    } while (0)
+
+CR_INLINE void BS_(rounds)(const struct cr_aes *k, W q[8]) {
     BS_(ortho)(q);
-    BS_(key)(rk, k->rk);
-    for (int i = 0; i < 8; i++) q[i] ^= rk[i];
-    for (unsigned r = 1;; r++) {
+    BS_(key)(q, k, 0);
+    for (unsigned r = 1;; r += 4) {
+        BS_(sbox)(q); BS_MIX(1); BS_(key)(q, k, r);
         BS_(sbox)(q);
-        BS_(key)(rk, k->rk + 16 * r);
-        if (r == k->nr) break;
-        /* ShiftRows и MixColumns: b = a*2 ^ rot1(a*3) ^ rot2(a) ^ rot3(a) = xtime(d) ^ rot1(a) ^ rot2(d), d = a ^ rot1(a) */
-        W d[8], u[8];
-        for (int i = 0; i < 8; i++) {
-            const W a = BS_SR(q[i]);
-            u[i] = BS_ROT1(a);
-            d[i] = a ^ u[i];
-        }
-        q[0] = d[7] ^ u[0] ^ BS_ROT2(d[0]) ^ rk[0];
-        q[1] = d[0] ^ d[7] ^ u[1] ^ BS_ROT2(d[1]) ^ rk[1];
-        q[2] = d[1] ^ u[2] ^ BS_ROT2(d[2]) ^ rk[2];
-        q[3] = d[2] ^ d[7] ^ u[3] ^ BS_ROT2(d[3]) ^ rk[3];
-        q[4] = d[3] ^ d[7] ^ u[4] ^ BS_ROT2(d[4]) ^ rk[4];
-        q[5] = d[4] ^ u[5] ^ BS_ROT2(d[5]) ^ rk[5];
-        q[6] = d[5] ^ u[6] ^ BS_ROT2(d[6]) ^ rk[6];
-        q[7] = d[6] ^ u[7] ^ BS_ROT2(d[7]) ^ rk[7];
+        if (r + 1 == k->nr) break;
+        BS_MIX(2); BS_(key)(q, k, r + 1);
+        BS_(sbox)(q); BS_MIX(3); BS_(key)(q, k, r + 2);
+        BS_(sbox)(q); BS_MIX(0); BS_(key)(q, k, r + 3);
     }
-    for (int i = 0; i < 8; i++) q[i] = BS_SR(q[i]) ^ rk[i];
+    BS_(key)(q, k, k->nr);
+    for (int i = 0; i < 8; i++) q[i] = BS_SR2(q[i]);
     BS_(ortho)(q);
 }
+#undef BS_MIX

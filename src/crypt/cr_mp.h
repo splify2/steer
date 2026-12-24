@@ -5,7 +5,7 @@
 #ifndef STEER_CR_MP_H
 #define STEER_CR_MP_H
 #include "cr.h"
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(CR_64)
 #include <immintrin.h>
 #endif
 
@@ -36,7 +36,7 @@ CR_INLINE mpw mp_zmask(mpw v) { return mp_hide((mpw)((~v & (v - 1)) >> (MPW_BITS
 
 /* Сложение и вычитание с переносом. Флаг переноса процессора компилятор узнаёт только в этой записи: из
  * двойного слова он собирает его сравнениями, и сложение по модулю выходит вчетверо длиннее. */
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(CR_64)
 CR_INLINE mpw mp_addc(mpw a, mpw b, mpw *c) { unsigned long long r; *c = _addcarry_u64((unsigned char)*c, a, b, &r); return r; }
 CR_INLINE mpw mp_subb(mpw a, mpw b, mpw *c) { unsigned long long r; *c = _subborrow_u64((unsigned char)*c, a, b, &r); return r; }
 #elif defined(__clang__) && defined(CR_64)

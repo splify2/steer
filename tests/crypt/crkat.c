@@ -94,7 +94,7 @@ static void k_stream(void) {
         fill(key, 32); fill(iv, 16);
         cr_aes_init(&k, key, i & 1 ? 16 : 32);
         cr_aes_enc(&k, iv, x); out(x, 16);
-        cr_aes_dec(&k, iv, x); out(x, 16);
+        cr_aes_dec(key, i & 1 ? 16 : 32, iv, x); out(x, 16);
         const size_t b = rnd() % 40;
         fill(A, 16 * b + 40);
         cr_aes_ctr32(&k, iv, A, B + 1, b);

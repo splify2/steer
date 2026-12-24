@@ -19,7 +19,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__aarch64__))
+/* CR_FORCE32 — стенды гоняют на хосте 32-битные пути (tests/ext-test.sh, scryptomatch-own). */
+#if defined(__SIZEOF_INT128__) && !defined(CR_FORCE32) && (defined(__x86_64__) || defined(__aarch64__))
 #define CR_64 1
 typedef unsigned __int128 cr_u128;
 #endif
@@ -31,6 +32,12 @@ typedef unsigned __int128 cr_u128;
 #define CR_INLINE static inline __attribute__((always_inline, unused))
 #define CR_HIDDEN __attribute__((visibility("hidden")))
 #define CR_NOINLINE __attribute__((noinline))
+/* Вычислительные циклы над массивами: GCC при -O2 их не векторизует, clang — сам. */
+#if defined(__clang__)
+#define CR_LOOPS
+#else
+#define CR_LOOPS __attribute__((optimize("O3")))
+#endif
 /* Код, который зовут раз на рукопожатие или реже: размер важнее скорости. */
 #if defined(__clang__)
 #define CR_SMALL __attribute__((noinline, cold, minsize))
@@ -146,18 +153,28 @@ void cr_keccak_init(struct cr_keccak *k, unsigned rate);
 void cr_keccak_absorb(struct cr_keccak *k, const void *d, size_t n);
 void cr_keccak_pad(struct cr_keccak *k, unsigned char domain);     /* 0x1f — SHAKE, 0x06 — SHA-3 */
 void cr_keccak_squeeze(struct cr_keccak *k, unsigned char *out, size_t n);
+#if defined(__x86_64__)
+void cr_keccak_x4(uint64_t q[100]);         /* четыре состояния, слово за словом вперемежку; только при CR_CPU_AVX2 */
+#endif
 void cr_shake256(unsigned char *out, size_t out_n, const void *a, size_t an, const void *b, size_t bn);
 void cr_sha3(unsigned rate, unsigned char *out, size_t out_n, const void *a, size_t an, const void *b, size_t bn);
 
 /* ---- AES (cr_aes.c) и AEAD ------------------------------------------------------------------- */
 
+/* Плоскости ключа на 32-битных словах лежат развёрнутыми (32 байта на раунд), прочим хватает 16. */
+#if defined(__ARM_NEON) || (defined(__x86_64__) && !defined(CR_FORCE32))
+#define CR_AES_RK 240
+#else
+#define CR_AES_RK 480
+#endif
 struct cr_aes {
-    _Alignas(16) unsigned char rk[15 * 16];     /* ключи раундов прямого хода, обычный порядок байт */
+    _Alignas(16) unsigned char rk[CR_AES_RK];   /* ключи раундов прямого хода в виде, нужном выбранному пути */
     uint8_t nr, hw;                             /* 10 или 14; 1 — команды процессора */
 };
 int  cr_aes_init(struct cr_aes *k, const unsigned char *key, size_t key_n);     /* 16 или 32 байта */
 void cr_aes_enc(const struct cr_aes *k, const unsigned char in[16], unsigned char out[16]);
-void cr_aes_dec(const struct cr_aes *k, const unsigned char in[16], unsigned char out[16]);
+/* Обратный блок — со своей развёрткой: он редок, а прямому ходу обычные ключи не нужны. */
+int  cr_aes_dec(const unsigned char *key, size_t key_n, const unsigned char in[16], unsigned char out[16]);
 /* Гамма CTR с 32-битным (GCM) или 128-битным счётчиком big-endian; ctr продвигается. blocks целых блоков. */
 void cr_aes_ctr32(const struct cr_aes *k, unsigned char ctr[16], const unsigned char *in, unsigned char *out, size_t blocks);
 

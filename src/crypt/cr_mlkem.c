@@ -2,7 +2,7 @@
  *
  * Коэффициенты — знаковые 16-битные в форме Монтгомери по 2^16, как в эталонной реализации. Деления на q нет
  * нигде: сжатие считает частное умножением — у деления время зависит от делимого, а делимое секретно
- * (KyberSlash). Матрица A не хранится, а порождается по клетке: стек — единицы килобайт. */
+ * (KyberSlash). Матрица A не хранится, а порождается по строке: стек — пять-шесть килобайт. */
 #include "cr.h"
 
 #define Q 3329
@@ -35,7 +35,7 @@ CR_INLINE uint16_t canon(int16_t a) {                        /* |a| < q -> [0, q
     return (uint16_t)(a + (int16_t)((a >> 15) & Q));
 }
 
-CR_NOINLINE static void ntt(poly *p) {
+CR_NOINLINE CR_LOOPS static void ntt(poly *p) {
     int16_t *r = p->c;
     unsigned k = 1;
     for (unsigned len = 128; len >= 2; len >>= 1)
@@ -50,7 +50,7 @@ CR_NOINLINE static void ntt(poly *p) {
     for (unsigned j = 0; j < N; j++) r[j] = bred(r[j]);
 }
 /* Обратное преобразование; множитель 2^16 от basemul снимается здесь же. */
-CR_NOINLINE static void intt(poly *p) {
+CR_NOINLINE CR_LOOPS static void intt(poly *p) {
     int16_t *r = p->c;
     unsigned k = 127;
     for (unsigned len = 2; len <= 128; len <<= 1)
@@ -65,7 +65,7 @@ CR_NOINLINE static void intt(poly *p) {
     for (unsigned j = 0; j < N; j++) r[j] = fqmul(r[j], 1441);      /* 2^32/128 mod q */
 }
 /* r += a*b в области NTT; |r| остаётся меньше 2^15 при трёх слагаемых. */
-CR_NOINLINE static void mulacc(poly *r, const poly *a, const poly *b) {
+CR_NOINLINE CR_LOOPS static void mulacc(poly *r, const poly *a, const poly *b) {
     for (unsigned i = 0; i < N / 4; i++) {
         const int16_t z = ZETA[64 + i], *x = a->c + 4 * i, *y = b->c + 4 * i;
         int16_t *o = r->c + 4 * i;
@@ -77,7 +77,16 @@ CR_NOINLINE static void mulacc(poly *r, const poly *a, const poly *b) {
     }
 }
 
-/* Клетка матрицы: SHAKE128(rho || x || y), отбор 12-битных чисел меньше q (rho открытое). */
+/* Отбор 12-битных чисел меньше q из блока; n — сколько уже набрано. */
+static unsigned take(poly *p, unsigned n, const unsigned char b[CR_SHAKE128_RATE]) {
+    for (unsigned i = 0; i < CR_SHAKE128_RATE && n < N; i += 3) {
+        const unsigned u = b[i] | (b[i + 1] & 15u) << 8, v = b[i + 1] >> 4 | (unsigned)b[i + 2] << 4;
+        if (u < Q) p->c[n++] = (int16_t)u;
+        if (v < Q && n < N) p->c[n++] = (int16_t)v;
+    }
+    return n;
+}
+/* Клетка матрицы: SHAKE128(rho || x || y) (rho открытое). */
 CR_NOINLINE static void sample(poly *p, const unsigned char rho[32], unsigned char x, unsigned char y) {
     struct cr_keccak k;
     unsigned char b[CR_SHAKE128_RATE];
@@ -88,21 +97,67 @@ CR_NOINLINE static void sample(poly *p, const unsigned char rho[32], unsigned ch
     cr_keccak_pad(&k, 0x1f);
     for (unsigned n = 0; n < N;) {
         cr_keccak_squeeze(&k, b, sizeof b);
-        for (unsigned i = 0; i < sizeof b && n < N; i += 3) {
-            const unsigned u = b[i] | (b[i + 1] & 15u) << 8, v = b[i + 1] >> 4 | (unsigned)b[i + 2] << 4;
-            if (u < Q) p->c[n++] = (int16_t)u;
-            if (v < Q && n < N) p->c[n++] = (int16_t)v;
-        }
+        n = take(p, n, b);
     }
 }
-/* Шум eta = 2: разность двух сумм по два бита. */
-CR_NOINLINE static void noise(poly *p, const unsigned char seed[32], unsigned char nonce) {
-    unsigned char b[128];
-    cr_shake256(b, sizeof b, seed, 32, &nonce, 1);
+/* Шум eta = 2 из 128 байт: разность двух сумм по два бита. */
+CR_NOINLINE static void cbd2(poly *p, const unsigned char b[128]) {
     for (unsigned i = 0; i < 32; i++) {
         const uint32_t t = cr_ld32(b + 4 * i), d = (t & 0x55555555u) + (t >> 1 & 0x55555555u);
         for (unsigned j = 0; j < 8; j++)
             p->c[8 * i + j] = (int16_t)((int)(d >> (4 * j) & 3) - (int)(d >> (4 * j + 2) & 3));
+    }
+}
+#if defined(__x86_64__)
+/* Четыре губки с общим 32-байтным началом и своим хвостом tail[i] (tail_n байт). */
+static void x4_init(uint64_t q[100], const unsigned char seed[32], const uint32_t tail[4], unsigned tail_n, unsigned rate) {
+    memset(q, 0, 100 * sizeof *q);
+    for (unsigned l = 0; l < 4; l++) {
+        for (unsigned i = 0; i < 4; i++) q[4 * i + l] = cr_ld64(seed + 8 * i);
+        q[16 + l] = tail[l] | (uint64_t)0x1f << (8 * tail_n);
+        q[4 * (rate / 8 - 1) + l] ^= 0x8000000000000000ull;
+    }
+}
+static void x4_get(unsigned char *b, const uint64_t q[100], unsigned lane, unsigned n) {
+    for (unsigned i = 0; i < n / 8; i++) cr_st64(b + 8 * i, q[4 * i + lane]);
+}
+#endif
+/* Строка матрицы (при by_col — столбец): K клеток. */
+static void sample_row(poly p[K], const unsigned char rho[32], unsigned i, int by_col) {
+#if defined(__x86_64__)
+    if (cr_cpu() & CR_CPU_AVX2) {
+        uint64_t q[100];
+        unsigned char b[CR_SHAKE128_RATE];
+        uint32_t tail[4] = { 0 };
+        unsigned n[K] = { 0 };
+        for (unsigned j = 0; j < K; j++) tail[j] = by_col ? i | j << 8 : j | i << 8;
+        x4_init(q, rho, tail, 2, CR_SHAKE128_RATE);
+        while (n[0] < N || n[1] < N || n[2] < N) {
+            cr_keccak_x4(q);
+            for (unsigned j = 0; j < K; j++) { x4_get(b, q, j, sizeof b); n[j] = take(&p[j], n[j], b); }
+        }
+        return;
+    }
+#endif
+    for (unsigned j = 0; j < K; j++) sample(&p[j], rho, (unsigned char)(by_col ? i : j), (unsigned char)(by_col ? j : i));
+}
+/* cnt (не больше четырёх) многочленов шума с номерами от nonce. */
+static void noise(poly *p, unsigned cnt, const unsigned char seed[32], unsigned nonce) {
+    unsigned char b[128];
+#if defined(__x86_64__)
+    if (cr_cpu() & CR_CPU_AVX2) {
+        uint64_t q[100];
+        const uint32_t tail[4] = { nonce, nonce + 1, nonce + 2, nonce + 3 };
+        x4_init(q, seed, tail, 1, CR_SHAKE256_RATE);
+        cr_keccak_x4(q);
+        for (unsigned j = 0; j < cnt; j++) { x4_get(b, q, j, sizeof b); cbd2(&p[j], b); }
+        cr_wipe(q, sizeof q);
+    } else
+#endif
+    for (unsigned j = 0; j < cnt; j++) {
+        const unsigned char at = (unsigned char)(nonce + j);
+        cr_shake256(b, sizeof b, seed, 32, &at, 1);
+        cbd2(&p[j], b);
     }
     cr_wipe(b, sizeof b);
 }
@@ -141,42 +196,44 @@ static void pack4(unsigned char *o, const poly *p) {
 /* K-PKE.Encrypt; ek уже проверен. */
 CR_NOINLINE static void pke_enc(unsigned char ct[1088], const unsigned char ek[1184], const unsigned char m[32],
                                 const unsigned char r[32]) {
-    struct { poly y[K], a, u, v; } w;
+    struct { poly y[K], a[K], e[K + 1], u, v; } w;
     const unsigned char *rho = ek + 384 * K;
-    for (unsigned i = 0; i < K; i++) { noise(&w.y[i], r, (unsigned char)i); ntt(&w.y[i]); }
+    noise(w.y, K, r, 0);
+    noise(w.e, K + 1, r, K);                                /* e1 — три, e2 — последний */
+    for (unsigned i = 0; i < K; i++) ntt(&w.y[i]);
     memset(&w.v, 0, sizeof w.v);
     for (unsigned i = 0; i < K; i++) {
         memset(&w.u, 0, sizeof w.u);
-        for (unsigned j = 0; j < K; j++) { sample(&w.a, rho, (unsigned char)i, (unsigned char)j); mulacc(&w.u, &w.a, &w.y[j]); }
+        sample_row(w.a, rho, i, 1);
+        for (unsigned j = 0; j < K; j++) mulacc(&w.u, &w.a[j], &w.y[j]);
         intt(&w.u);
-        noise(&w.a, r, (unsigned char)(K + i));
-        for (unsigned j = 0; j < N; j++) w.u.c[j] = bred((int16_t)(w.u.c[j] + w.a.c[j]));
+        for (unsigned j = 0; j < N; j++) w.u.c[j] = bred((int16_t)(w.u.c[j] + w.e[i].c[j]));
         pack10(ct + 320 * i, &w.u);
-        unpack12(&w.a, ek + 384 * i);
-        mulacc(&w.v, &w.a, &w.y[i]);
+        unpack12(w.a, ek + 384 * i);
+        mulacc(&w.v, w.a, &w.y[i]);
     }
     intt(&w.v);
-    noise(&w.a, r, 2 * K);
     for (unsigned j = 0; j < N; j++) {
         const int16_t bit = (int16_t)-(int16_t)cr_hide32(m[j / 8] >> (j & 7) & 1u);
-        w.v.c[j] = bred((int16_t)(w.v.c[j] + w.a.c[j] + (bit & ((Q + 1) / 2))));
+        w.v.c[j] = bred((int16_t)(w.v.c[j] + w.e[K].c[j] + (bit & ((Q + 1) / 2))));
     }
     pack4(ct + 320 * K, &w.v);
     cr_wipe(&w, sizeof w);
 }
 
 int cr_mlkem768_keygen(unsigned char ek[1184], unsigned char dk[2400], const unsigned char seed[64]) {
-    struct { poly s[K], t, a; unsigned char g[64]; } w;
+    struct { poly s[K], e[K], a[K], t; unsigned char g[64]; } w;
     const unsigned char k = K;
     cr_sha3(CR_SHA3_512_RATE, w.g, 64, seed, 32, &k, 1);
     CR_PUBLIC(w.g, 32);                                     /* rho уходит в открытый ключ */
-    for (unsigned i = 0; i < K; i++) { noise(&w.s[i], w.g + 32, (unsigned char)i); ntt(&w.s[i]); }
+    noise(w.s, K, w.g + 32, 0);
+    noise(w.e, K, w.g + 32, K);
+    for (unsigned i = 0; i < K; i++) { ntt(&w.s[i]); ntt(&w.e[i]); }
     for (unsigned i = 0; i < K; i++) {
         memset(&w.t, 0, sizeof w.t);
-        for (unsigned j = 0; j < K; j++) { sample(&w.a, w.g, (unsigned char)j, (unsigned char)i); mulacc(&w.t, &w.a, &w.s[j]); }
-        noise(&w.a, w.g + 32, (unsigned char)(K + i));
-        ntt(&w.a);
-        for (unsigned j = 0; j < N; j++) w.t.c[j] = bred((int16_t)(fqmul(bred(w.t.c[j]), 1353) + w.a.c[j]));  /* 2^32 mod q */
+        sample_row(w.a, w.g, i, 0);
+        for (unsigned j = 0; j < K; j++) mulacc(&w.t, &w.a[j], &w.s[j]);
+        for (unsigned j = 0; j < N; j++) w.t.c[j] = bred((int16_t)(fqmul(bred(w.t.c[j]), 1353) + w.e[i].c[j]));  /* 2^32 mod q */
         pack12(ek + 384 * i, &w.t);
         pack12(dk + 384 * i, &w.s[i]);
     }

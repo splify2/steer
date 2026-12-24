@@ -3,11 +3,11 @@
  * ДВА ПУТИ, ОБА ПОСТОЯННОГО ВРЕМЕНИ.
  *   Аппаратный — AES-NI + PCLMULQDQ (x86_64) и расширение Crypto (aarch64): cr_gcm_hw.inc, выбор по cr_cpu.
  *   Программный — битовые плоскости (cr_aes_bs.inc): два блока за раз на 32-битных словах (mips, armv7 без NEON),
- *   четыре на 64-битных, восемь на NEON (armv7 с NEON и aarch64 без Crypto — Raspberry Pi 4). Табличного AES
+ *   восемь на SSE2 и NEON (x86_64 без AES-NI, armv7 с NEON, aarch64 без Crypto — Raspberry Pi 4). Табличного AES
  *   здесь нет: выборка по секрету видна соседу по кэшу, а на роутере общий кэш у сетевого стека и всего прочего.
  *
- * В контексте лежат только обычные ключи раундов; плоскости ключа считаются по ходу. Развёрнутые плоскости
- * не влезли бы в отведённое под контекст место (SC_AEAD_CTX_SIZE) и стоили бы памяти каждому соединению. */
+ * Ключи раундов в контексте лежат в том виде, какой нужен пути: аппаратному — обычные, программному — сдвинутые
+ * и сложенные в плоскости (soft_keys). */
 #include "cr.h"
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -21,29 +21,39 @@
 #define BS_CAT(a, b) BS_CAT_(a, b)
 #define BS_(name) BS_CAT(BS_PRE, name)
 
-/* 32 бита, два блока. Байт r слова — строка r; в байте биты 2c и 2c+1 — столбец c первого и второго блока. */
+/* 32 бита, два блока. Байт r слова — строка r; в байте биты 2c и 2c+1 — столбец c первого и второго блока.
+ * Одиночные операции (развёртка ключа, обратный блок) идут этой же шириной на всех целях. */
 #define W uint32_t
 #define BS_PRE bs32_
 #define BS_MASK(m) (0x01010101u * (m))
-#define BS_ROT1(x) cr_ror32(x, 8)
-#define BS_ROT2(x) cr_ror32(x, 16)
+CR_INLINE uint32_t bs32_col(uint32_t x, unsigned i) {               /* столбец c <- c+i в каждой строке */
+    const uint32_t m = 0x01010101u * (0xffu >> 2 * i);
+    return i ? (x >> 2 * i & m) | (x << (8 - 2 * i) & ~m) : x;
+}
+#define BS_R1(x, i) bs32_col(cr_ror32(x, 8), i)
+#define BS_R2(x, i) bs32_col(cr_ror32(x, 16), 2 * (i) & 3)
 CR_INLINE uint32_t bs32_sr(uint32_t x) {
     return (x & 0x000000ffu) | ((x >> 2) & 0x00003f00u) | ((x << 6) & 0x0000c000u) |
            ((x >> 4) & 0x000f0000u) | ((x << 4) & 0x00f00000u) | ((x >> 6) & 0x03000000u) | ((x << 2) & 0xfc000000u);
 }
-#define BS_SR bs32_sr
-CR_INLINE void bs32_ortho(uint32_t q[8]);
-CR_INLINE void bs32_key(uint32_t q[8], const unsigned char *rk) {
-    for (int c = 0; c < 4; c++) q[2 * c] = q[2 * c + 1] = cr_ld32(rk + 4 * c);
-    bs32_ortho(q);
+CR_INLINE uint32_t bs32_sr2(uint32_t x) { const uint32_t t = (x ^ x >> 4) & 0x0f000f00u; return x ^ t ^ t << 4; }
+#define BS_SR2(x) bs32_sr2(x)
+#if CR_AES_RK == 480
+CR_INLINE void bs32_key(uint32_t q[8], const struct cr_aes *k, unsigned r) {
+    uint32_t w[8];
+    memcpy(w, __builtin_assume_aligned(k->rk + 32 * r, 16), 32);        /* rk выровнен типом: на MIPS это lw, а не lwl и lwr */
+    for (int i = 0; i < 8; i++) q[i] ^= w[i];
 }
+#else
+CR_INLINE void bs32_key(uint32_t q[8], const struct cr_aes *k, unsigned r) { (void)q; (void)k; (void)r; }
+#endif
 #include "cr_aes_bs.inc"
 #undef W
 #undef BS_PRE
 #undef BS_MASK
-#undef BS_ROT1
-#undef BS_ROT2
-#undef BS_SR
+#undef BS_R1
+#undef BS_R2
+#undef BS_SR2
 
 #if defined(__ARM_NEON)
 #define BS_BLOCKS 8
@@ -60,85 +70,120 @@ CR_INLINE uint8x16_t bsv_tbl(uint8x16_t t, uint8x16_t i) {
     return vcombine_u8(vtbl2_u8(p, vget_low_u8(i)), vtbl2_u8(p, vget_high_u8(i)));
 #endif
 }
-#define BS_ROT2(x) vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(x)))
-#define BS_ROT1(x) bsv_tbl(x, v_rot1)
-#define BS_SR(x) bsv_tbl(x, v_sr)
-static const uint8_t bsv_i_sr[16] = { 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 };
-static const uint8_t bsv_i_rot1[16] = { 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12 };
-CR_INLINE void bsv_key(uint8x16_t q[8], const unsigned char *rk) {
-    const uint8x16_t k = vld1q_u8(rk);
-    for (int i = 0; i < 8; i++) q[i] = vtstq_u8(k, vdupq_n_u8((uint8_t)(1u << i)));
+static const uint8_t bsv_i_r1[4][16] = {
+    { 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12 }, { 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12, 1, 2, 3, 0 },
+    { 9, 10, 11, 8, 13, 14, 15, 12, 1, 2, 3, 0, 5, 6, 7, 4 }, { 13, 14, 15, 12, 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8 } };
+static const uint8_t bsv_i_sr2[16] = { 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 5, 14, 7 };
+CR_INLINE uint8x16_t bsv_r2(uint8x16_t x, unsigned i) {
+    x = vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(x)));
+    return i & 1 ? vextq_u8(x, x, 8) : x;
 }
-#define v_sr vld1q_u8(bsv_i_sr)
-#define v_rot1 vld1q_u8(bsv_i_rot1)
+#define BS_R1(x, i) bsv_tbl(x, vld1q_u8(bsv_i_r1[i]))
+#define BS_R2(x, i) bsv_r2(x, i)
+#define BS_SR2(x) bsv_tbl(x, vld1q_u8(bsv_i_sr2))
+CR_INLINE void bsv_key(uint8x16_t q[8], const struct cr_aes *k, unsigned r) {
+    const uint8x16_t w = vld1q_u8(k->rk + 16 * r);
+    for (int i = 0; i < 8; i++) q[i] = veorq_u8(q[i], vtstq_u8(w, vdupq_n_u8((uint8_t)(1u << i))));
+}
 #include "cr_aes_bs.inc"
-static void soft_blocks(const struct cr_aes *k, unsigned char *b) {     /* восемь блоков на месте */
+CR_NOINLINE static void soft_blocks(const struct cr_aes *k, unsigned char *b) {     /* восемь блоков на месте */
     uint8x16_t q[8];
     for (int i = 0; i < 8; i++) q[i] = vld1q_u8(b + 16 * i);
-    bsv_enc(k, q);
+    bsv_rounds(k, q);
     for (int i = 0; i < 8; i++) vst1q_u8(b + 16 * i, q[i]);
 }
-#elif defined(CR_64)
-#define BS_BLOCKS 4
-/* 64 бита, четыре блока: 16 бит слова — строка, в ней 4 бита на столбец, по биту на блок. */
-#define W uint64_t
-#define BS_PRE bs64_
-#define BS_MASK(m) (0x0101010101010101ull * (m))
-#define BS_ROT1(x) cr_ror64(x, 16)
-#define BS_ROT2(x) cr_ror64(x, 32)
-CR_INLINE uint64_t bs64_sr(uint64_t x) {
-    return (x & 0x000000000000ffffull) | ((x >> 4) & 0x000000000fff0000ull) | ((x << 12) & 0x00000000f0000000ull) |
-           ((x >> 8) & 0x000000ff00000000ull) | ((x << 8) & 0x0000ff0000000000ull) |
-           ((x >> 12) & 0x000f000000000000ull) | ((x << 4) & 0xfff0000000000000ull);
+/* Байты ключа раунда r, сдвинутые на -r шагов ShiftRows. */
+static void soft_key(struct cr_aes *k, unsigned r, const unsigned char *raw, unsigned shift, unsigned char x) {
+    for (unsigned i = 0; i < 16; i++) k->rk[16 * r + i] = raw[(i - 4 * shift * (i & 3)) & 15] ^ x;
 }
-#define BS_SR bs64_sr
-CR_INLINE uint64_t spread(uint32_t x) {
-    uint64_t v = (x | (uint64_t)x << 16) & 0x0000ffff0000ffffull;
-    return (v | v << 8) & 0x00ff00ff00ff00ffull;
+#elif defined(__x86_64__) && !defined(CR_FORCE32)
+#define BS_BLOCKS 8
+/* Две половины по 64 бита, в каждой четыре блока: 16 бит — строка, в ней 4 бита на столбец, по биту на блок. */
+typedef uint64_t cr_bsv __attribute__((vector_size(16)));
+typedef uint16_t cr_bsh __attribute__((vector_size(16)));
+#define W cr_bsv
+#define BS_PRE bsv_
+#define V64(x) ((cr_bsv){ x, x })
+#define BS_MASK(m) V64(0x0101010101010101ull * (m))
+CR_INLINE cr_bsv bsv_col(cr_bsv x, unsigned i) {
+    const cr_bsh h = (cr_bsh)x;
+    return i ? (cr_bsv)(h >> 4 * i | h << (16 - 4 * i)) : x;
 }
-CR_INLINE uint32_t gather(uint64_t v) {
-    v &= 0x00ff00ff00ff00ffull;
-    v = (v | v >> 8) & 0x0000ffff0000ffffull;
-    return (uint32_t)(v | v >> 16);
-}
-CR_INLINE void bs64_ortho(uint64_t q[8]);
-CR_INLINE void bs64_key(uint64_t q[8], const unsigned char *rk) {
-    const uint64_t e = spread(cr_ld32(rk)) | spread(cr_ld32(rk + 8)) << 8;
-    const uint64_t o = spread(cr_ld32(rk + 4)) | spread(cr_ld32(rk + 12)) << 8;
-    for (int i = 0; i < 4; i++) { q[i] = e; q[i + 4] = o; }
-    bs64_ortho(q);
+#define BS_R1(x, i) bsv_col((x) >> 16 | (x) << 48, i)
+#define BS_R2(x, i) bsv_col((x) >> 32 | (x) << 32, 2 * (i) & 3)
+CR_INLINE cr_bsv bsv_sr2(cr_bsv x) { const cr_bsv t = (x ^ x >> 8) & V64(0x00ff000000ff0000ull); return x ^ t ^ t << 8; }
+#define BS_SR2(x) bsv_sr2(x)
+/* Ключ раунда — те же 16 байт: по четыре плоскости в слове, бит на байт ключа. */
+CR_INLINE void bsv_key(cr_bsv q[8], const struct cr_aes *k, unsigned r) {
+    for (unsigned h = 0; h < 2; h++) {
+        const cr_bsv w = V64(cr_ld64(k->rk + 16 * r + 8 * h));
+        for (unsigned i = 0; i < 4; i++) {
+            const cr_bsv b = w >> i & V64(0x1111111111111111ull);
+            q[4 * h + i] ^= (b << 4) - b;
+        }
+    }
 }
 #include "cr_aes_bs.inc"
-static void soft_blocks(const struct cr_aes *k, unsigned char *b) {
-    uint64_t q[8];
-    for (int i = 0; i < 4; i++) {
-        const unsigned char *p = b + 16 * i;
-        q[i] = spread(cr_ld32(p)) | spread(cr_ld32(p + 8)) << 8;
-        q[i + 4] = spread(cr_ld32(p + 4)) | spread(cr_ld32(p + 12)) << 8;
+CR_NOINLINE static void soft_blocks(const struct cr_aes *k, unsigned char *b) {
+    __m128i z[8];
+    cr_bsv q[8];
+    for (int i = 0; i < 8; i++) {
+        const __m128i x = _mm_loadu_si128((const __m128i *)(b + 16 * i));
+        z[i] = _mm_unpacklo_epi8(x, _mm_srli_si128(x, 8));
     }
-    bs64_enc(k, q);
     for (int i = 0; i < 4; i++) {
-        unsigned char *p = b + 16 * i;
-        cr_st32(p, gather(q[i]));
-        cr_st32(p + 8, gather(q[i] >> 8));
-        cr_st32(p + 4, gather(q[i + 4]));
-        cr_st32(p + 12, gather(q[i + 4] >> 8));
+        q[i] = (cr_bsv)_mm_unpacklo_epi64(z[i], z[i + 4]);
+        q[i + 4] = (cr_bsv)_mm_unpackhi_epi64(z[i], z[i + 4]);
     }
+    bsv_rounds(k, q);
+    for (int i = 0; i < 4; i++) {
+        z[i] = _mm_unpacklo_epi64((__m128i)q[i], (__m128i)q[i + 4]);
+        z[i + 4] = _mm_unpackhi_epi64((__m128i)q[i], (__m128i)q[i + 4]);
+    }
+    for (int i = 0; i < 8; i++)
+        _mm_storeu_si128((__m128i *)(b + 16 * i), _mm_packus_epi16(_mm_and_si128(z[i], _mm_set1_epi16(0xff)), _mm_srli_epi16(z[i], 8)));
+}
+static void soft_key(struct cr_aes *k, unsigned r, const unsigned char *raw, unsigned shift, unsigned char x) {
+    unsigned char p[16];
+    for (unsigned i = 0; i < 16; i++) p[i] = raw[(i - 4 * shift * (i & 3)) & 15] ^ x;
+    const __m128i v = _mm_loadu_si128((const __m128i *)p), z = _mm_unpacklo_epi8(v, _mm_srli_si128(v, 8));
+    cr_bsv q[8] = { (cr_bsv)z };
+    q[4] = (cr_bsv)_mm_srli_si128(z, 8);
+    bsv_ortho(q);
+    for (unsigned h = 0; h < 2; h++) {
+        const cr_bsv w = q[4 * h] | q[4 * h + 1] << 1 | q[4 * h + 2] << 2 | q[4 * h + 3] << 3;
+        cr_st64(k->rk + 16 * r + 8 * h, w[0]);
+    }
+    cr_wipe(p, sizeof p);
 }
 #else
 #define BS_BLOCKS 2
-static void soft_blocks(const struct cr_aes *k, unsigned char *b) {
+CR_NOINLINE static void soft_blocks(const struct cr_aes *k, unsigned char *b) {
     uint32_t q[8];
     for (int c = 0; c < 4; c++) { q[2 * c] = cr_ld32(b + 4 * c); q[2 * c + 1] = cr_ld32(b + 16 + 4 * c); }
-    bs32_enc(k, q);
+    bs32_rounds(k, q);
     for (int c = 0; c < 4; c++) { cr_st32(b + 4 * c, q[2 * c]); cr_st32(b + 16 + 4 * c, q[2 * c + 1]); }
+}
+static void soft_key(struct cr_aes *k, unsigned r, const unsigned char *raw, unsigned shift, unsigned char x) {
+    uint32_t q[8];
+    for (int c = 0; c < 4; c++) q[2 * c] = q[2 * c + 1] = cr_ld32(raw + 4 * c) ^ 0x01010101u * x;
+    bs32_ortho(q);
+    for (; shift & 3; shift++) for (int i = 0; i < 8; i++) q[i] = bs32_sr(q[i]);
+    memcpy(k->rk + 32 * r, q, 32);
 }
 #endif
 
-static uint32_t soft_subword(uint32_t x) {
+/* Ключ раунда r стоит после r-го сдвига; последний — перед SR^2, то есть сдвинут на те же два шага. */
+static void soft_keys(struct cr_aes *k, const unsigned char *raw) {
+    for (unsigned r = 0; r <= k->nr; r++) soft_key(k, r, raw + 16 * r, r & 3, r ? 0x63 : 0);
+}
+
+CR_INLINE void bs32_sbox63(uint32_t q[8]) { bs32_sbox(q); q[0] = ~q[0]; q[1] = ~q[1]; q[5] = ~q[5]; q[6] = ~q[6]; }
+
+CR_NOINLINE static uint32_t soft_subword(uint32_t x) {
     uint32_t q[8] = { x };
     bs32_ortho(q);
-    bs32_sbox(q);
+    bs32_sbox63(q);
     bs32_ortho(q);
     return q[0];
 }
@@ -151,36 +196,33 @@ static void inv_affine(uint32_t q[8]) {
     q[3] = f ^ a ^ c; q[2] = e ^ h ^ b; q[1] = d ^ g ^ a; q[0] = c ^ f ^ h;
 }
 
-static uint32_t inv_sr(uint32_t x) {
-    return (x & 0x000000ffu) | ((x & 0x00003f00u) << 2) | ((x & 0x0000c000u) >> 6) | ((x & 0x000f0000u) << 4) |
-           ((x & 0x00f00000u) >> 4) | ((x & 0x03000000u) << 6) | ((x & 0xfc000000u) >> 2);
-}
-
-static void soft_dec(const struct cr_aes *k, const unsigned char in[16], unsigned char out[16]) {
+/* raw — обычные ключи раундов. */
+CR_SMALL static void soft_dec(const unsigned char *raw, unsigned nr, const unsigned char in[16], unsigned char out[16]) {
     uint32_t q[8], rk[8];
     for (int c = 0; c < 4; c++) { q[2 * c] = cr_ld32(in + 4 * c); q[2 * c + 1] = 0; }
     bs32_ortho(q);
-    bs32_key(rk, k->rk + 16 * k->nr);
-    for (int i = 0; i < 8; i++) q[i] ^= rk[i];
-    for (unsigned r = k->nr; r-- > 0;) {
-        for (int i = 0; i < 8; i++) q[i] = inv_sr(q[i]);
-        inv_affine(q);
-        bs32_sbox(q);
-        inv_affine(q);
-        bs32_key(rk, k->rk + 16 * r);
+    for (unsigned r = nr;; r--) {
+        for (int c = 0; c < 4; c++) rk[2 * c] = rk[2 * c + 1] = cr_ld32(raw + 16 * r + 4 * c);
+        bs32_ortho(rk);
         for (int i = 0; i < 8; i++) q[i] ^= rk[i];
         if (!r) break;
-        /* InvMixColumns = MixColumns . (x -> x ^ 4*(x ^ rot2(x))) */
-        uint32_t d[8], u[8];
-        for (int i = 0; i < 8; i++) d[i] = q[i] ^ cr_ror32(q[i], 16);
-        q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
-        q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
-        for (int i = 0; i < 8; i++) { u[i] = cr_ror32(q[i], 8); d[i] = q[i] ^ u[i]; }
-        for (int i = 7; i >= 0; i--) {
-            uint32_t x = i ? d[i - 1] : d[7];
-            if (i == 1 || i == 3 || i == 4) x ^= d[7];
-            q[i] = x ^ u[i] ^ cr_ror32(d[i], 16);
+        if (r != nr) {
+            /* InvMixColumns = MixColumns . (x -> x ^ 4*(x ^ rot2(x))) */
+            uint32_t d[8], u[8];
+            for (int i = 0; i < 8; i++) d[i] = q[i] ^ cr_ror32(q[i], 16);
+            q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
+            q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
+            for (int i = 0; i < 8; i++) { u[i] = cr_ror32(q[i], 8); d[i] = q[i] ^ u[i]; }
+            for (int i = 7; i >= 0; i--) {
+                uint32_t x = i ? d[i - 1] : d[7];
+                if (i == 1 || i == 3 || i == 4) x ^= d[7];
+                q[i] = x ^ u[i] ^ cr_ror32(d[i], 16);
+            }
         }
+        for (int i = 0; i < 8; i++) q[i] = bs32_sr(bs32_sr(bs32_sr(q[i])));     /* InvShiftRows */
+        inv_affine(q);
+        bs32_sbox63(q);
+        inv_affine(q);
     }
     bs32_ortho(q);
     for (int c = 0; c < 4; c++) cr_st32(out + 4 * c, q[2 * c]);
@@ -248,21 +290,17 @@ typedef uint8x16_t hv;
 
 /* ---- ключ и отдельный блок -------------------------------------------------------------------- */
 
-int cr_aes_init(struct cr_aes *k, const unsigned char *key, size_t key_n) {
-    if (key_n != 16 && key_n != 32) return -1;
-    const unsigned nk = (unsigned)key_n / 4;
-    k->nr = (uint8_t)(nk + 6);
-    k->hw = 0;
-#ifdef CR_HW
-    k->hw = !!(cr_cpu() & CR_CPU_AES);
-#endif
-    memcpy(k->rk, key, key_n);
-    uint32_t w = cr_ld32(k->rk + key_n - 4), rcon = 1;
-    for (unsigned i = nk; i < 4u * (k->nr + 1); i++) {
+/* Обычная развёртка ключа (FIPS 197, 5.2). Возвращает число раундов. */
+static unsigned expand(unsigned char raw[15 * 16], const unsigned char *key, size_t key_n, int hw) {
+    const unsigned nk = (unsigned)key_n / 4, nr = nk + 6;
+    memcpy(raw, key, key_n);
+    uint32_t w = cr_ld32(raw + key_n - 4), rcon = 1;
+    for (unsigned i = nk; i < 4u * (nr + 1); i++) {
         if (i % nk == 0 || (nk == 8 && i % nk == 4)) {
 #ifdef CR_HW
-            w = k->hw ? hw_subword(w) : soft_subword(w);
+            w = hw ? hw_subword(w) : soft_subword(w);
 #else
+            (void)hw;
             w = soft_subword(w);
 #endif
             if (i % nk == 0) {
@@ -270,9 +308,23 @@ int cr_aes_init(struct cr_aes *k, const unsigned char *key, size_t key_n) {
                 rcon = (rcon << 1) ^ (0x11bu & (0u - (rcon >> 7)));
             }
         }
-        w ^= cr_ld32(k->rk + 4 * (i - nk));
-        cr_st32(k->rk + 4 * i, w);
+        w ^= cr_ld32(raw + 4 * (i - nk));
+        cr_st32(raw + 4 * i, w);
     }
+    return nr;
+}
+
+int cr_aes_init(struct cr_aes *k, const unsigned char *key, size_t key_n) {
+    if (key_n != 16 && key_n != 32) return -1;
+    k->hw = 0;
+#ifdef CR_HW
+    k->hw = !!(cr_cpu() & CR_CPU_AES);
+    if (k->hw) { k->nr = (uint8_t)expand(k->rk, key, key_n, 1); return 0; }
+#endif
+    unsigned char raw[15 * 16];
+    k->nr = (uint8_t)expand(raw, key, key_n, 0);
+    soft_keys(k, raw);
+    cr_wipe(raw, sizeof raw);
     return 0;
 }
 
@@ -280,13 +332,22 @@ void cr_aes_enc(const struct cr_aes *k, const unsigned char in[16], unsigned cha
 #ifdef CR_HW
     if (k->hw) { hw_enc1(k, in, out); return; }
 #endif
-    uint32_t q[8];
-    for (int c = 0; c < 4; c++) { q[2 * c] = cr_ld32(in + 4 * c); q[2 * c + 1] = 0; }
-    bs32_enc(k, q);
-    for (int c = 0; c < 4; c++) cr_st32(out + 4 * c, q[2 * c]);
+    unsigned char b[16 * BS_BLOCKS] __attribute__((aligned(16)));
+    memset(b, 0, sizeof b);
+    memcpy(b, in, 16);
+    soft_blocks(k, b);
+    memcpy(out, b, 16);
+    cr_wipe(b, sizeof b);
 }
 
-void cr_aes_dec(const struct cr_aes *k, const unsigned char in[16], unsigned char out[16]) { soft_dec(k, in, out); }
+int cr_aes_dec(const unsigned char *key, size_t key_n, const unsigned char in[16], unsigned char out[16]) {
+    unsigned char raw[15 * 16];
+    if (key_n != 16 && key_n != 32) return -1;
+    const unsigned nr = expand(raw, key, key_n, 0);
+    soft_dec(raw, nr, in, out);
+    cr_wipe(raw, sizeof raw);
+    return 0;
+}
 
 /* ---- CTR и GCM -------------------------------------------------------------------------------- */
 
