@@ -19,6 +19,7 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include "log.h"
 
 /* Пороги очереди (аудит 2.1.0, F9).
  *
@@ -65,9 +66,9 @@ static inline int outq_add(struct outq *q, const unsigned char *d, size_t n) {
         if ((!last || now - last >= 10) &&
             atomic_compare_exchange_strong_explicit(&said, &last, now, memory_order_relaxed,
                                                     memory_order_relaxed)) {
-            fprintf(stderr, "steer[warn] связь с узлом: в очереди отправки было бы %zu байт при пределе %d — узел "
-                            "заказывает ответы (PING, SETTINGS, ping), не читая их; связь закрыта\n",
-                    n > SIZE_MAX - outq_pending(q) ? SIZE_MAX : outq_pending(q) + n, (int)OUTQ_MAX);
+            log_write(LOG_AT(LC_TUNNEL, LL_WARN), "peer connection closed: %zu bytes would be queued, limit %d; "
+                      "the peer asks for replies (PING, SETTINGS) without reading them",
+                      n > SIZE_MAX - outq_pending(q) ? SIZE_MAX : outq_pending(q) + n, (int)OUTQ_MAX);
         }
         errno = ENOBUFS;
         return -1;

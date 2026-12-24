@@ -4,6 +4,9 @@
 #include "jsonw.h"
 #include "monotime.h"
 #include <poll.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 /* ---- журнал имён: `steer dns-log` (команда dns-log управляющего сокета) ----------------
  *
@@ -265,7 +268,7 @@ void dnsd_local_listen(struct dnsd_local_sock *s, const char *name, int type) {
     a->sun_family = AF_UNIX;
     if ((size_t)snprintf(a->sun_path, sizeof(a->sun_path), "%s/%s", steer_state_dir(), name) >=
             sizeof(a->sun_path)) {
-        fprintf(stderr, "steer[warn] dnsd: путь сокета %s слишком длинный\n", name);
+        log_warn("path of socket %s is too long", name);
         return;
     }
     int fd = socket(AF_UNIX, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -275,7 +278,7 @@ void dnsd_local_listen(struct dnsd_local_sock *s, const char *name, int type) {
     int rc = bind(fd, (struct sockaddr *)a, sizeof(*a));
     umask(old);
     if (rc != 0 || listen(fd, 4) != 0) {
-        fprintf(stderr, "steer[warn] dnsd: сокет %s: %s\n", a->sun_path, strerror(errno));
+        log_warn("socket %s: %s", a->sun_path, strerror(errno));
         close(fd);
         return;
     }

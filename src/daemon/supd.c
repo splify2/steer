@@ -125,8 +125,10 @@
 #include "table_ack.h"
 #include "ownergate.h"
 #include "xsipc.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SUPERVISE
 
-#define LOG_SW "steer[warn] supervise: "
 /* Таблицы, не забранные резолвером: резолвер, у которого в очереди лежит больше восьми таблиц
  * сразу (и не меньше мегабайта), трубу не читает вовсе, и она закрывается (он выйдет и
  * поднимется заново). Предел считается в таблицах, а не в байтах: таблица спеки с большими
@@ -274,14 +276,13 @@ static void route_up(struct supd *s, struct helper *h, const char *dev) {
     struct output *o = out_by_name(s->d->sp, h->name);
     if (!o || !out_engine_managed(o) || !o->mark || !o->table) return;
     if (strcmp(dev, o->device) != 0) {
-        fprintf(stderr, LOG_SW "%s %s сообщил устройство %.15s, а у выхода — %s: маршрут не "
-                        "привязан\n", h->cmd, h->name, dev, o->device);
+        log_warn("%s %s: helper reports device %.15s, but the output uses %s; route not set", h->cmd, h->name,
+                 dev, o->device);
         return;
     }
     if (bind_device(o, dev)) return;
     snprintf(st->bound, sizeof(st->bound), "%s", dev);
-    fprintf(stderr, "steer[info] supervise: %s %s — %s поднят, маршрут выхода привязан "
-                    "(таблица %d)\n", h->cmd, h->name, dev, o->table);
+    log_info("%s %s: %s is up, output route set (table %d)", h->cmd, h->name, dev, o->table);
 }
 
 /* health (мост tgws): путь до ДЦ отставлен — оценка пути, а не помощника целиком, поэтому
@@ -331,7 +332,7 @@ static void mod_reject(struct supd *s, struct helper *h, const char *why, const 
     struct helper_state *st = &h->st;
     char reason[240];
     snprintf(reason, sizeof(reason), "плагин %s %s", h->plugin, why);
-    fprintf(stderr, LOG_SW "%s %s — %s: отвергнут\n", h->cmd, h->name, reason);
+    log_error("%s %s: plugin %s rejected: %s %s", h->cmd, h->name, h->plugin, code, args ? args : "");
     h->rejected = 1;
     st->up = 0;
     st->known = 1;
@@ -387,7 +388,7 @@ static void ev_awg(struct supd *s, struct helper *h, const struct evline *e) {
     if (!h->hello || h->gone || h->restart || h->rejected || !name || !s->d->have) return;
     const struct output *o = out_by_name(s->d->sp, name);
     if (!o || !out_owned_by(o, NULL, h->name)) {
-        fprintf(stderr, LOG_SW "%s %s просит перенастроить %s — это не член его группы\n", h->cmd, h->name, name);
+        log_warn("%s %s: asked to reconfigure %s, which is not a member of its group", h->cmd, h->name, name);
         return;
     }
     for (size_t i=0;i<s->mv_n;i++) if(s->mv[i].job[0] && !strcmp(s->mv[i].out,name)) return;
@@ -447,8 +448,7 @@ static void mverdict_set(struct supd *s, const char *grp, const char *who, const
     m->v = (signed char)v;
     if (m->expires && s->verdict_tm) verdict_timer(s->l, s->verdict_tm, s);
     if (!changed) return;
-    if (v == 0) fprintf(stderr, "steer[info] supervise: %s: член %s не отвечает — увожу группу с него\n",
-                        who, name);
+    if (v == 0) log_info("%s: member %s is not responding, moving the group off it", who, name);
     if (s->d->watch) watchd_helper_changed(s->d->watch);
 }
 
@@ -581,6 +581,7 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
     const struct evline e = *ep;
     struct helper_state *st = &h->st;
     long v, t;
+    log_debug("%s %s: event %s", h->cmd, h->name, e.ev);
     /* Шов стенда (STEER_SUPERVISE_EXE) подменяет программу заглушкой движка: она про hello не знает. */
     if (h->plugin[0] && !s->seam) {
         if (h->rejected) return;         /* процесс уже приговорён, его словам не верим */
@@ -906,8 +907,7 @@ static void tab_result(void *user,uint64_t seq,int result) {
     }
     s->tab_result_seq=seq;
     s->tab_result=result;
-    fprintf(stderr,"steer[info] supervise: dnsd table result seq=%llu %s\n",
-            (unsigned long long)seq,result==1?"accepted":"rejected");
+    log_debug("dnsd: table #%llu %s", (unsigned long long)seq, result == 1 ? "accepted" : "rejected");
 }
 static int tab_send(struct supd *s, int force, int *changed);
 static void tab_out_cb(struct loop *l, int fd, uint32_t events, void *arg) {
@@ -1014,8 +1014,8 @@ static int tab_send(struct supd *s, int force, int *changed) {
     }
     size_t qmax = n > SUPD_TABQ_MIN / SUPD_TABQ_TABS ? n * SUPD_TABQ_TABS : SUPD_TABQ_MIN;
     if (s->qn > 0 && s->qn + n > qmax) {
-        fprintf(stderr, LOG_SW "резолвер не забирает таблицу: в очереди %zu байт, ещё %zu, предел %zu — "
-                "закрываю трубу\n", s->qn, n, qmax);
+        log_warn("dnsd does not read its table: %zu bytes queued, %zu more, limit %zu; closing the pipe", s->qn,
+                 n, qmax);
         free(p);
         tab_close(s);
         return 0;
@@ -1176,8 +1176,8 @@ static int orphan_check(pid_t pid, char *what, size_t wn, char **envp, char **cl
  * секунда. Ждёт выхода: устройство TUN и порт освобождаются с выходом процесса, а запустить
  * своего раньше — значит получить тот самый Resource busy. Не свои дети, поэтому выход узнаётся
  * по /proc (proc_start), а не waitpid, и по той же паре «pid и время старта» SIGKILL не уйдёт
- * процессу, занявшему pid заново. who — начало строки журнала. Возврат — сколько найдено. */
-static int orphans_stop(const char *who) {
+ * процессу, занявшему pid заново. Возврат — сколько найдено. */
+static int orphans_stop(void) {
     DIR *d = opendir("/proc");
     if (!d) return 0;
     pid_t *pid = NULL;
@@ -1214,8 +1214,7 @@ static int orphans_stop(const char *who) {
         st[n] = started;
         pid[n++] = (pid_t)p;
         kill((pid_t)p, SIGTERM);
-        fprintf(stderr, "steer[info] %s: помощник прежнего демона (pid %ld, %s) остался без него — "
-                        "гашу\n", who, p, what);
+        log_info("stopping a helper left by the previous daemon (pid %ld, %s)", p, what);
     }
     closedir(d);
     int64_t due = helpers_now_ms() + 3000;
@@ -1236,8 +1235,8 @@ static int orphans_stop(const char *who) {
             for (size_t i = 0; i < n; i++)
                 if (pid[i]) {
                     kill(pid[i], SIGKILL);
-                    fprintf(stderr, "steer[warn] %s: помощник прежнего демона (pid %d) не вышел "
-                                    "по SIGTERM за 3 с — SIGKILL\n", who, (int)pid[i]);
+                    log_warn("helper of the previous daemon (pid %d) ignored SIGTERM for 3 s, sending SIGKILL",
+                             (int)pid[i]);
                 }
             hard = 1;
             due = helpers_now_ms() + 1000;
@@ -1389,19 +1388,17 @@ int dnsd_retire_orphan(pid_t expected) {
 static void orphan_stop(void) {
     pid_t pid;
     if (!dnsd_down(&pid)) return;
-    fprintf(stderr, "steer[info] supervise: резолвер прежнего демона (pid %d) погашен — "
-                    "резолвер не нужен\n", (int)pid);
+    log_info("previous dnsd (pid %d) stopped: no longer needed", (int)pid);
 }
 
 int supd_orphan_down(void) {
     /* Помощники упавшего демона — тоже (шапка, признак 3): сами они по PDEATHSIG уже гаснут, а
      * этот проход дожидается их выхода и добивает не вышедших. Помощников живого демона не
      * трогает: их демон с той же меткой жив. */
-    orphans_stop("down");
+    orphans_stop();
     pid_t pid;
     if (!dnsd_down(&pid)) return 0;
-    fprintf(stderr, "steer[info] down: резолвер, оставшийся без демона (pid %d), погашен\n",
-            (int)pid);
+    log_info("orphaned dnsd (pid %d) stopped", (int)pid);
     return 1;
 }
 
@@ -1457,6 +1454,25 @@ static void dn_conn_close(struct supd *s) {
     s->dn_conn = -1;
 }
 
+/* Забранному резолверу — страница уровней журнала этого демона («log», src/dnsd/adopt.c); ответа не ждём. */
+static void dnsd_send_log_page(void) {
+    pid_t pid;
+    int page = log_shm_fd(), fd = page < 0 ? -1 : dnsd_connect(&pid);
+    if (fd < 0) return;
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cm;
+    memset(&cm, 0, sizeof(cm));
+    struct iovec io = { "log\n", 4 };
+    struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = cm.b, .msg_controllen = sizeof(cm.b) };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &page, sizeof(int));
+    ssize_t w = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    (void)w;
+    close(fd);
+}
+
 static int dnsd_spawn(struct supd *s, struct helper *h);
 static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy);
 
@@ -1485,7 +1501,7 @@ static void ad_spawn_own(struct supd *s) {
 /* Погасить резолвер, не ответивший на «adopt»: SIGTERM, три секунды на выход, дальше SIGKILL и ещё
  * секунда. Выход — закрытие соединения (ad_conn_cb) или срок (ad_timer). */
 static void ad_kill_begin(struct supd *s) {
-    fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) не отдался — гашу\n", (int)s->ad_pid);
+    log_warn("previous dnsd (pid %d) refused the handover, stopping it", (int)s->ad_pid);
     kill(s->ad_pid, SIGTERM);
     s->ad_ph = 2;
     loop_timer_set(s->ad_tm, 3000);
@@ -1545,12 +1561,12 @@ static void ad_conn_cb(struct supd *s) {
             return;
         }
         if (s->ad_legacy) s->dn_fd = fd;
-        fprintf(stderr, "steer[info] supervise: dnsd подхвачен (pid %d) — резолвер пережил прежний "
-                        "демон\n", (int)s->ad_pid);
+        log_info("took over running dnsd (pid %d)", (int)s->ad_pid);
+        dnsd_send_log_page();
         if (!tab_send(s, 1, NULL)) {
             /* При заборе резолвер не ждёт в read: он обслуживает старую таблицу.
              * Отдать его обратно и повторить забор, а не оставить на старых правилах. */
-            fprintf(stderr, LOG_SW "не удалось передать таблицу подхваченному dnsd — повторю забор\n");
+            log_warn("cannot send the table to the adopted dnsd, will retry");
             child_cb(s->l, s->ad_pid, -1, s);
         }
         return;
@@ -1558,7 +1574,7 @@ static void ad_conn_cb(struct supd *s) {
     if (!strcmp(s->ad_ans, "busy\n")) {
         /* Труба у резолвера открыта — у него живой хозяин, второй демон на том же каталоге
          * состояния. Не наш случай, и гасить чужой резолвер этот демон не берётся. */
-        fprintf(stderr, LOG_SW "у резолвера (pid %d) живой демон — поднимаю свой\n", (int)s->ad_pid);
+        log_warn("dnsd (pid %d) belongs to another live daemon, starting our own", (int)s->ad_pid);
         ad_spawn_own(s);
         return;
     }
@@ -1599,7 +1615,7 @@ static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy) {
     snprintf(pe, sizeof(pe), "/proc/%d/exe", (int)pid);
     if (stat("/proc/self/exe", &me) == 0 &&
         (stat(pe, &it) != 0 || it.st_dev != me.st_dev || it.st_ino != me.st_ino)) {
-        fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) — другой сборки: готовлю замену\n", (int)pid);
+        log_info("running dnsd (pid %d) is from another build, preparing a replacement", (int)pid);
         s->replace_pid = pid;
         close(c);
         return 0;
@@ -1628,7 +1644,7 @@ static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy) {
     ssize_t w = sendmsg(c, &mh, MSG_NOSIGNAL);
     close(p[0]);
     if (w != 6 || !s->ad_tm) {
-        fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) не отдался — гашу\n", (int)pid);
+        log_warn("previous dnsd (pid %d) refused the handover, stopping it", (int)pid);
         close(p[1]);
         dnsd_kill(c, pid);
         return 0;
@@ -1691,6 +1707,7 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
         child_fd3(p[0]);
         /* apk может заменить путь раньше, чем перезапустит этот демон. */
         execv("/proc/self/exe", (char *const *)av);
+        log_error("dnsd: cannot start: %s", strerror(errno));
         _exit(127);
     }
     free(av);
@@ -1701,7 +1718,7 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
         close(p[1]);
         kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-        fprintf(stderr, LOG_SW "не удалось поставить dnsd под надзор — повторю запуск\n");
+        log_warn("cannot supervise dnsd, will retry");
         return -1;
     }
     helper_started(h, pid);
@@ -1709,7 +1726,7 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     if (!tab_send(s, 1, NULL)) {
         /* Без первой таблицы ребёнок блокируется в read, не открыв DNS-порт.
          * EOF даёт ему выйти и запускает штатный повтор через SIGCHLD. */
-        fprintf(stderr, LOG_SW "не удалось передать первую таблицу dnsd — повторю запуск\n");
+        log_warn("cannot send the first table to dnsd, will retry");
         tab_close(s);
     }
     return 0;
@@ -1738,8 +1755,8 @@ static int start_one(struct helper *h, void *arg) {
             h->st.known = 1;
             h->st.said_down = 1;
             if (!h->nomod_logged) {
-                fprintf(stderr, LOG_SW "%s %s — нет программы плагина %s (%s): переставить плагин\n", h->cmd,
-                        h->name, h->plugin, h->prog);
+                log_error("%s %s: plugin %s has no program (%s), reinstall the plugin", h->cmd, h->name,
+                          h->plugin, h->prog);
                 h->nomod_logged = 1;
             }
             return -1;
@@ -1776,6 +1793,7 @@ static int start_one(struct helper *h, void *arg) {
             helper_putenv(h);
             if (duplex) setenv("STEER_OWNER_RUN",h->owner_run,1);
             execv(path, (char *const *)av);
+            log_error("%s %s: cannot start %s: %s", h->cmd, h->name, path, strerror(errno));
             _exit(127);
         }
         free(av);
@@ -1789,8 +1807,7 @@ static int start_one(struct helper *h, void *arg) {
             close(p[0]);
             kill(pid, SIGKILL);
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-            fprintf(stderr, LOG_SW "%s %s: не удалось поставить процесс под надзор — повторю запуск\n",
-                    h->cmd, h->name);
+            log_warn("%s %s: cannot supervise the process, will retry", h->cmd, h->name);
             return -1;
         }
         h->evfd = p[0];
@@ -2005,14 +2022,14 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
              proc_start(s->me), steer_state_dir());
     /* Раньше первого запуска своих: сирота прежнего демона держит устройство или порт, и свой
      * помощник на них не встал бы (шапка, «Помощники демона не переживают»). */
-    orphans_stop("supervise");
+    orphans_stop();
     d->sup = s;
     /* status демона отвечает в процессе — ход перебора узлов берёт отсюда (probe.h). */
     g_probe_sup = s;
     probe_source(probe_mem);
     status_extra_source(status_fields);
     if (d->have && fn == (size_t)(dnsd_wanted() && (!s->enabled || s->enabled())))
-        fprintf(stderr, "steer[info] supervise: выходов со своим процессом в спеке нет\n");
+        log_debug("no outputs need a helper process");
     int dn = 0;
     for (size_t i = 0; i < fn; i++) dn |= s->set.h[i].table;
     if (!dn) orphan_stop();
@@ -2075,7 +2092,7 @@ void supd_spec_changed(struct supd *s, struct supd_changes *ch, int replaced) {
     if (!s || s->stopping) return;
     size_t fn = supd_plan(s);
     if (fn == SIZE_MAX) {
-        fprintf(stderr, "steer[warn] supervise: нет памяти для плана — состав прежний\n");
+        log_error("out of memory for the helper plan, keeping current helpers");
         return;
     }
     if (ch) changes_of(s, fn, ch);

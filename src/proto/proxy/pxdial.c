@@ -12,6 +12,9 @@
 #include "sublink.h"
 #include "stack.h"
 #include "pool.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
 const struct dialer_ops *px_dialer_for(enum px_proto p) {
     switch (p) {
@@ -124,8 +127,7 @@ int px_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
                   void (*ready)(void *arg, const char *dev), void *arg) {
     const struct px_node *node = (const struct px_node *)pc->nodes + pc->first;
     if (!pc->proto->ops) {
-        fprintf(stderr, "steer[warn]: proxy: протокол узла %s не поддержан — туннель %s не поднят\n",
-                node->name, o->device);
+        log_error("protocol of node %s is not supported, tunnel %s is not started", node->name, o->device);
         return 1;
     }
     return pool_run(o, pc, ready, arg);

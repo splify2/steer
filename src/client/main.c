@@ -95,6 +95,8 @@ struct call {
     const char *pos;          /* explain; select — группа */
     const char *pos2;         /* select — член */
     int fast, dry_run;
+    int level, save;          /* log-level: уровни собраны в levels через «;» */
+    char levels[400];
     struct dmap_query map;
 };
 
@@ -127,6 +129,9 @@ static int parse_call(int argc, char **argv, struct call *c) {
     else if (!strcmp(c->cmd, "reload") || !strcmp(c->cmd, "subscribe")) {
         st = sd = 1;
         c->kind = K_DAEMON;
+    } else if (!strcmp(c->cmd, "log-level")) {
+        st = sd = c->level = 1;
+        c->kind = K_DAEMON;
     } else return K_LOCAL;
 
     for (int k = i + 1; k < argc; k++) {
@@ -142,6 +147,13 @@ static int parse_call(int argc, char **argv, struct call *c) {
         }
         if (fa && !strcmp(a, "--fast")) { c->fast = 1; continue; }
         if (dr && !strcmp(a, "--dry-run")) { c->dry_run = 1; continue; }
+        if (c->level && !strcmp(a, "--save")) { c->save = 1; continue; }
+        if (c->level && a[0] && a[0] != '-' && !strpbrk(a, " \t\r\n")) {
+            size_t n = strlen(c->levels);
+            if (n + strlen(a) + 2 > sizeof(c->levels)) return K_LOCAL;
+            snprintf(c->levels + n, sizeof(c->levels) - n, "%s%s", n ? ";" : "", a);
+            continue;
+        }
         if (!strcmp(c->cmd, "dns-map") && k + 1 < argc && strncmp(argv[k + 1], "--", 2) &&
             dmap_query_add(&c->map, a, argv[k + 1]) == 0) { k++; continue; }
         if (pos && (a[0] != '-' || (!strcmp(c->cmd, "select") && npos == 1 && !strcmp(a, "--auto"))) && a[0] && npos < pos) {
@@ -154,6 +166,7 @@ static int parse_call(int argc, char **argv, struct call *c) {
     if (pos && npos < pos) return K_LOCAL;
     /* Проверка без применения — работа компилятора, демону в ней делать нечего. */
     if (c->dry_run) return K_LOCAL;
+    if (c->save && !c->levels[0]) return K_LOCAL;
     /* Слово идёт в строку запроса, где разделитель — пробел, а конец — перевод строки. Слово с
      * ними исказило бы запрос, а не просто получило бы отказ; такое — движку (он и откажет). */
     if (c->pos && strpbrk(c->pos, " \t\r\n")) return K_LOCAL;
@@ -285,6 +298,9 @@ int main(int argc, char **argv) {
         if (strlen(c.pos) > 64 || strlen(c.pos2) > 64) run_engine();
         snprintf(line, sizeof(line), "select %.64s %.64s\n", c.pos, c.pos2);
         readonly = 0;
+    } else if (c.level) {
+        snprintf(line, sizeof(line), "log-level%s%s%s\n", c.levels[0] ? " " : "", c.levels, c.save ? " save" : "");
+        readonly = 0;
     } else if (!strcmp(c.cmd, "apply")) {
         /* Спеку демону — телом, как её присылает приложение: он проверит её, положит на место
          * (это тот же файл — сверено выше) и применит только изменившееся. */
@@ -315,7 +331,7 @@ int main(int argc, char **argv) {
                 return EXIT_UNKNOWN;
             }
             if (readonly || kind == K_ROUTE) {
-                if (!readonly) fprintf(stderr, "steer[warn] демон не ответил на %s — "
+                if (!readonly) fprintf(stderr, "steer: демон не ответил на %s — "
                                                "исполняю ядром\n", c.cmd);
                 free(body);
                 run_engine();

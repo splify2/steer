@@ -1,5 +1,8 @@
 #include "dnsd_int.h"
 #include "srs.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 /* ---------------------------------------------------------------------- */
 /* rule matching                                                          */
@@ -155,7 +158,7 @@ static int load_srs_all(const char *path, struct ruleset *rs) {
     const struct srs_set *s;
     struct err e = {0};
     if (srs_open(path, &s, &e) != 0) {
-        fprintf(stderr, "steer[warn] dnsd: %s\n", e.msg);
+        log_warn("%s: %s", path, srs_why());
         return -1;
     }
     size_t n = srs_clause_n(s);
@@ -169,7 +172,7 @@ static int load_srs_all(const char *path, struct ruleset *rs) {
     }
     struct srs_to t = { dst, excl };
     int rc = srs_walk(s, SRS_EL_DOMAIN, NULL, srs_to_rules, &t, &e);
-    if (rc != 0) fprintf(stderr, "steer[warn] dnsd: %s\n", e.msg);
+    if (rc != 0) log_warn("%s: %s", path, srs_why());
     free(dst);
     free(excl);
     srs_release(s);
@@ -272,7 +275,7 @@ static int load_srs_sel(const char *sel, size_t sel_len, const char *path, struc
     const struct srs_set *s;
     struct err e = {0};
     if (srs_open(path, &s, &e) != 0) {
-        fprintf(stderr, "steer[warn] dnsd: %s\n", e.msg);
+        log_warn("%s: %s", path, srs_why());
         return -1;
     }
     size_t n = srs_clause_n(s);
@@ -283,8 +286,7 @@ static int load_srs_sel(const char *sel, size_t sel_len, const char *path, struc
     int annotated = 0, rc = -1;
     if (!bits || !eff || !dst || !excl) goto out;
     if (sel_parse(sel, sel_len, n, bits, eff, &annotated) != 0) {
-        fprintf(stderr, "steer[warn] dnsd: %s: испорченный выбор клауз «%.*s»\n", path,
-                (int)sel_len, sel);
+        log_error("%s: bad clause selection \"%.*s\"", path, (int)sel_len, sel);
         goto out;
     }
     if (annotated) *composite = 1;
@@ -315,7 +317,7 @@ static int load_srs_sel(const char *sel, size_t sel_len, const char *path, struc
     free(pi);
     struct srs_to t = { dst, excl };
     rc = srs_walk(s, SRS_EL_DOMAIN, bits, srs_to_rules, &t, &e);
-    if (rc != 0) fprintf(stderr, "steer[warn] dnsd: %s\n", e.msg);
+    if (rc != 0) log_warn("%s: %s", path, srs_why());
 out:
     free(bits); free(eff); free(dst); free(excl);
     srs_release(s);
@@ -352,8 +354,8 @@ int dch_rules_load(const struct dchan *d, struct ruleset *main, struct dpart **p
          * просто «не запущен», и неясно, какой файл скачать заново. */
         if (missing > reported) {
             const char *shown = !strncmp(src, "srs:", 4) || !strncmp(src, "cl:", 3) ? strchr(strchr(src, ':') + 1, ':') : NULL;
-            fprintf(stderr, "steer dnsd: канал %s: список %s не загрузился (нет файла или он испорчен)\n",
-                    d->chan[0] ? d->chan : d->set, shown ? shown + 1 : src);
+            log_error("channel %s: list %s not loaded (missing or broken)", d->chan[0] ? d->chan : d->set,
+                      shown ? shown + 1 : src);
             reported = missing;
         }
     }

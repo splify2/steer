@@ -49,6 +49,9 @@
 #include "latscore.h"
 #include "grpurl.h"
 #include "failover_int.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_FAILOVER
 
 static long mono_s(void) {
     struct timespec t;
@@ -172,7 +175,6 @@ struct folat_m {
  * в FOLAT_NOTE_S, а после удачного замера следующая неудача скажет снова. Только IPv4: по IPv6
  * у большинства туннелей ответа нет, и это не новость. */
 #define FOLAT_NOTE_S 600
-#define LOG_WL "steer[warn] latency: "
 struct fl_note {
     char grp[32], key[32], why[192];
     int64_t at;                       /* CLOCK_MONOTONIC, с; 0 — говорить, как только случится */
@@ -208,8 +210,7 @@ static void fm_note(const struct folat_m *fm, int fam, int ms) {
     }
     snprintf(n->why, sizeof(n->why), "%s", why);
     n->at = now;
-    fprintf(stderr, LOG_WL "группа %s, член %s: замер %s не удался — %s\n", fm->grp, fm->key,
-            fm->url, why);
+    log_warn("group %s: latency test of %s via %s failed: %s", fm->grp, fm->key, fm->url, why);
 }
 
 static void fm_done(struct folat_m *fm) {

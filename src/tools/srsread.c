@@ -26,6 +26,9 @@
 
 #include "srs.h"
 #include "srsread.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SPEC
 
 #define META_PORT_LEN  16
 
@@ -126,10 +129,9 @@ static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FI
     /* Уровень обязателен: разбор УДАЛСЯ, значит это строка журнала во время работы, а не
      * отказ вызывающему (контракт docs/contract-v1.md §5). */
     if (srs_skipped(s))
-        fprintf(stderr, "steer[warn] srs: %s: %s\n", path, srs_skipped(s));
+        log_warn("srs: %s: %s", path, srs_skipped(s));
     if (o.saw_v6)
-        fprintf(stderr, "steer[warn] srs: в наборе есть подсети IPv6 — они пропущены, "
-                        "правила работают по IPv4\n");
+        log_warn("srs: IPv6 subnets of the set are skipped, the rules work over IPv4");
     if (meta) {
         if (tcp && udp) fprintf(meta, "proto=both\n");
         else if (tcp)   fprintf(meta, "proto=tcp\n");

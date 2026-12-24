@@ -155,8 +155,10 @@
 #include "watchd.h"
 #include "exitwatch.h"
 #include "rtnl.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_FAILOVER
 
-#define LOG_WW "steer[warn] watch: "
 
 /* Проход дольше этого — зависание: каждое ожидание автомата имеет свой срок (пробы — секунды,
  * команда оживления — минута), так что сюда проход может прийти только очень длинным списком
@@ -297,7 +299,7 @@ static int hmem_xsdev(struct fo_hsrc *hs, const char *dev, int *up, int *fresh) 
 }
 
 static const struct fo_hsrc_ops hmem_ops = {
-    hmem_state, hmem_xsdev, "процесс туннеля поднимет заново демон",
+    hmem_state, hmem_xsdev, "waiting for the daemon to restart the tunnel process",
 };
 
 
@@ -770,7 +772,7 @@ static void watchd_kill(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
     struct watchd *w = arg;
     if (!w->run) return;
-    fprintf(stderr, LOG_WW "проход идёт дольше %ld с — прерываю\n", watchd_pass_max_s(w->sp));
+    log_warn("pass runs longer than %ld s, aborting it", watchd_pass_max_s(w->sp));
     fo_pass_abort(w->run);
     /* Выбор прерванного прохода не записан (active кладётся в конце) — и его события тоже не
      * уходят: следующий проход решит заново и скажет сам. */
@@ -860,8 +862,7 @@ static struct fo_hsrc *watchd_lat_hs(void *arg) {
 static void watchd_lat_kick(void *arg, const char *group) {
     struct watchd *w = arg;
     if (watchd_dormant(w)) return;
-    fprintf(stderr, "steer[info] watch: %s: по замеру быстрее другой член — внеочередной проход\n",
-            group);
+    log_info("group %s: another member is faster, starting an extra pass", group);
     watchd_helper_ready(w);
 }
 
@@ -872,16 +873,16 @@ static void watchd_pass_start(struct watchd *w) {
      * Копируются выходы и состояние групп; правила, списки и клиенты читаются из общей арены
      * по ссылке (spec_clone): раньше здесь был memcpy всей struct spec, под 250 КБ на проход. */
     if (!w->sp || spec_clone(w->sp, w->d->sp) != 0) {
-        fprintf(stderr, LOG_WW "нет памяти под проход\n");
+        log_error("out of memory for a pass");
         watchd_period(w);
         return;
     }
     wev_clear(w);
-    if (!w->passes++) fprintf(stderr, "steer[info] watch: первый проход\n");
+    if (!w->passes++) log_info("first pass");
     loop_timer_stop(w->tm);
-    w->run = fo_pass_start(w->l, w->sp, &w->mem.base, 0, watchd_ev, w, watchd_pass_done, w);
+    w->run = fo_pass_start(w->l, w->sp, &w->mem.base, watchd_ev, w, watchd_pass_done, w);
     if (!w->run) {
-        fprintf(stderr, LOG_WW "нет памяти под проход\n");
+        log_error("out of memory for a pass");
         watchd_period(w);
         return;
     }
@@ -911,7 +912,7 @@ static void watchd_nl_up(struct watchd *w) {
         w->nl = -1;
     }
     if (w->nl < 0)
-        fprintf(stderr, LOG_WW "события сети недоступны — проход только по периоду\n");
+        log_warn("network events unavailable, passes run on the timer only");
     else
         watchd_lan_seed(w);
 }

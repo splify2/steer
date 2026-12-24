@@ -148,6 +148,9 @@
 #include "recon.h"
 #include "failover_int.h"
 #include "rulewd.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_RULES
 
 /* Обычный порядок: пачка событий — одна проверка через RULEWD_FAST_MS после последнего события,
  * не позже RULEWD_FAST_MAX_MS после первого (см. шапку, «СРАЗУ, А НЕ ЧЕРЕЗ СЕКУНДУ»). */
@@ -519,9 +522,8 @@ static void rulewd_nl(struct loop *l, int fd, uint32_t ev, void *arg) {
     int storm = rulewd_storm(r, now);
     if (storm && (!r->storm_said || now - r->storm_said >= RULEWD_STORM_WIN_MS)) {
         r->storm_said = now;
-        fprintf(stderr, "steer[warn] rules: правила выходов снимают снаружи снова и снова (больше "
-                        "%d раз за %ld с) — возвращаю их через секунду после пачки, а не сразу\n",
-                RULEWD_STORM_N, RULEWD_STORM_WIN_MS / 1000);
+        log_warn("output rules are being removed again and again (over %d times in %ld s), restoring them one "
+                 "second after each burst", RULEWD_STORM_N, RULEWD_STORM_WIN_MS / 1000);
     }
     long quiet = storm ? RULEWD_QUIET_MS : RULEWD_FAST_MS;
     long most = storm ? RULEWD_MAX_MS : RULEWD_FAST_MAX_MS;
@@ -594,8 +596,7 @@ void rulewd_enable(struct rulewd *r, int on) {
             r->nl = -1;
         }
         if (r->nl < 0)
-            fprintf(stderr, "steer[warn] rules: события правил недоступны — снятые правила "
-                            "вернёт только проход сторожа\n");
+            log_warn("rule events unavailable, removed rules are restored by the watchdog pass only");
         return;
     }
     r->pending = 0;

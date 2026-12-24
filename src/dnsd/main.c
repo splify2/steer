@@ -55,6 +55,9 @@
 #include "table_ack.h"
 #include "nftnl.h"
 #include "tabfmt.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 static int cmd_match(const char *path, const char *host) {
     struct ruleset rs = {0};
@@ -286,9 +289,8 @@ int dnsd_main(int argc, char **argv, int (*retire)(pid_t)) {
          * резолвера неполная таблица лучше, чем никакой (tabfmt.c, g_loaded_once). */
         if (replace) tabfmt_require_complete();
         if (tabfmt_read_first(g_table_fd, &g_table_feed) != 0) {
-            fprintf(stderr, "steer dnsd: труба таблицы (--table-fd %d) закрылась или испортилась "
-                            "до первой таблицы — резолверу без демона отвечать не на что\n",
-                    g_table_fd);
+            log_error("the table pipe (--table-fd %d) closed or broke before the first table, exiting",
+                      g_table_fd);
             return 1;
         }
     } else {
@@ -332,23 +334,21 @@ int dnsd_main(int argc, char **argv, int (*retire)(pid_t)) {
      * туннель» — потому что доменных каналов нет вовсе), но это уведомление, а не отказ. */
     if (!g_dch_n) {
         if (g_table_fd >= 0)
-            fprintf(stderr, "steer dnsd: таблица от демона без доменных каналов — "
-                            "только пересылка, домены по правилам не разбираются\n");
+            log_warn("the daemon table has no domain channels, forwarding only");
         else
-            fprintf(stderr, "steer dnsd: в %s нет доменных каналов — "
-                            "только пересылка, домены по правилам не разбираются\n", spec);
+            log_warn("%s has no domain channels, forwarding only", spec);
     }
     if (!g_fakeip_state_path) {
         static char st[PATH_MAX];
         int need = snprintf(st, sizeof(st), "%s/fakeip.state", steer_state_dir());
         if (need < 0 || (size_t)need >= sizeof(st)) {
-            fprintf(stderr, "steer dnsd: путь --state-dir слишком длинный, fakeip.state не поместится\n");
+            log_error("--state-dir path is too long for fakeip.state");
             return 1;
         }
         g_fakeip_state_path = st;
     }
     if (replace && (g_table_fd < 0 || retire(replace) != 0)) {
-        fprintf(stderr, "steer[warn] dnsd: прежний резолвер не подтвердил освобождение порта — запуск отложен\n");
+        log_warn("the previous dnsd has not confirmed that the port is free, start postponed");
         return 1;
     }
     return run_proxy(listen_port, upstream_port);

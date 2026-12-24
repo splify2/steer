@@ -30,6 +30,10 @@
 #include "pxmqx509.h"
 #include "pxcmd.h"
 #include "scrypto.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
 #define MQ_DEF_SERVER "162.159.198.1"
 
@@ -147,13 +151,15 @@ int cmd_masque(const struct pk_out *po) {
     struct px_mq_cfg c;
     char err[200], host[256];
     if (mq_cfg_from(po, &c, host, sizeof host, err, sizeof err)) {
-        fprintf(stderr, "steer[warn]: outputs.%s: %s\n", po->tun.name, err);
+        log_error("outputs.%s: %s", po->tun.name, log_ascii(err, "bad settings, run 'steer apply --dry-run' for the "
+                  "reason"));
         evline_emit("down", "why", EVLINE_STR, err, (const char *)NULL);
         return 2;
     }
     if (server_literal(host, c.ep, sizeof c.ep)) {
         snprintf(err, sizeof err, "server: имя %.120s не разрешилось", host);
-        fprintf(stderr, "steer[warn]: outputs.%s: %s\n", po->tun.name, err);
+        log_error("outputs.%s: %s", po->tun.name, log_ascii(err, "bad settings, run 'steer apply --dry-run' for the "
+                  "reason"));
         evline_emit("down", "why", EVLINE_STR, err, (const char *)NULL);
         explicit_bzero(&c, sizeof c);
         return 1;
@@ -166,13 +172,13 @@ int cmd_masque(const struct pk_out *po) {
     struct px_mq *m = NULL;
     if (px_mq_start(&c, &m, err, sizeof err) != 0) {
         explicit_bzero(&c, sizeof c);
-        fprintf(stderr, "steer[warn]: выход %s: туннель MASQUE не поднят — %s\n", po->tun.name, err);
+        log_error("output %s: MASQUE tunnel not started: %s", po->tun.name, why_en(err));
         evline_emit("down", "why", EVLINE_STR, err, (const char *)NULL);
         return 1;
     }
     explicit_bzero(&c, sizeof c);
-    fprintf(stderr, "steer[info]: выход %s: MASQUE к %s:%u, устройство %s\n", po->tun.name, host,
-            (unsigned)pk_key_long(po, "port", 443), po->tun.device);
+    log_info("output %s: MASQUE to %s:%u, device %s", po->tun.name, host, (unsigned)pk_key_long(po, "port",
+             443), po->tun.device);
     int up = -1;                    /* -1 — ещё не знаем */
     char last[200] = "";
     while (!g_stop) {
@@ -180,12 +186,11 @@ int cmd_masque(const struct pk_out *po) {
         int now = px_mq_up(m, why, sizeof why);
         if (now && up != 1) {
             evline_emit("up", "dev", EVLINE_STR, po->tun.device, (const char *)NULL);
-            fprintf(stderr, "steer[info]: выход %s: MASQUE поднят\n", po->tun.name);
+            log_info("output %s: MASQUE is up", po->tun.name);
         } else if (!now && (up == 1 || (why[0] && strcmp(why, last)))) {
             /* Обрыв поднятого — сразу; пока поднимается — при каждой новой причине. */
             evline_emit("down", "why", EVLINE_STR, why[0] ? why : "нет ответа на CONNECT", (const char *)NULL);
-            fprintf(stderr, "steer[warn]: выход %s: MASQUE не работает — %s\n", po->tun.name,
-                    why[0] ? why : "нет ответа на CONNECT");
+            log_warn("output %s: MASQUE is down: %s", po->tun.name, why[0] ? why_en(why) : "no answer to CONNECT");
         }
         up = now;
         snprintf(last, sizeof last, "%s", why);

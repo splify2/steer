@@ -2,7 +2,9 @@
 #include "tabfmt.h"
 #include "table_ack.h"
 #include <poll.h>
-#include <syslog.h>             /* константы LOG_*; сам syslog(3) не зовётся (stderr_rescue) */
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 /* ---- управляющий сокет резолвера: новый демон забирает живой резолвер ------------------------
  *
@@ -55,6 +57,10 @@
  * перезапись по сроку отставала от памяти до минуты, и засев ставил в новую таблицу имена без
  * подмены и прежние адреса. Хозяина не требует, как и «reassert».
  *
+ * ПЯТАЯ ПРОСЬБА — «log\n» с одним дескриптором: страница уровней журнала нового демона (log_share в
+ * src/lib/log.c), сразу после удачного «adopt» и отдельным соединением — прежние версии её не знают и
+ * просто закрывают его. Ответа нет.
+ *
  * ДОСТУП — как у журнала: каталог состояния 0700, сокет 0600 с рождения, собеседник сверяется
  * по SO_PEERCRED — root или тот же uid, что у резолвера (на роутере и телефоне оба — root).
  *
@@ -79,8 +85,7 @@ void adopt_listen(void) {
     a.sun_family = AF_UNIX;
     if ((size_t)snprintf(g_adopt_path, sizeof(g_adopt_path), "%s/" DNSD_CTL_SOCK,
                          steer_state_dir()) >= sizeof(a.sun_path)) {
-        fprintf(stderr, "steer[warn] dnsd: путь управляющего сокета слишком длинный — "
-                        "новый демон резолвер не заберёт\n");
+        log_warn("control socket path is too long, a new daemon will not be able to take dnsd over");
         g_adopt_path[0] = '\0';
         return;
     }
@@ -93,8 +98,8 @@ void adopt_listen(void) {
     int rc = bind(fd, (struct sockaddr *)&a, sizeof(a));
     umask(old);
     if (rc != 0 || listen(fd, 2) != 0) {
-        fprintf(stderr, "steer[warn] dnsd: управляющий сокет %s: %s — новый демон резолвер не "
-                        "заберёт\n", g_adopt_path, strerror(errno));
+        log_warn("control socket %s: %s; a new daemon will not be able to take dnsd over", g_adopt_path,
+                 strerror(errno));
         close(fd);
         g_adopt_path[0] = '\0';
         return;
@@ -214,8 +219,7 @@ void adopt_conn_event(int *slot) {
          * здесь не ставятся: новый набор правил принёс их сам (засев, src/dnsd/fpseed.c). */
         size_t n = realip_reassert();
         if (n)
-            fprintf(stderr, "steer dnsd: real-ip: %zu element(s) re-asserted right after the "
-                            "ruleset load\n", n);
+            log_debug("real-ip: %zu elements restored right after the ruleset load", n);
         say(*slot, "ok\n");
         conn_drop(slot);
         return;
@@ -229,6 +233,13 @@ void adopt_conn_event(int *slot) {
         conn_drop(slot);
         return;
     }
+    if (m == 4 && !memcmp(buf, "log\n", 4)) {
+        /* Страница уровней журнала нового демона (log.h): `steer log-level` у него действует и здесь. */
+        if (nfd && log_shm_take(fds[0]) == 0) log_debug("log level page of the new daemon attached");
+        for (size_t i = 0; i < nfd; i++) close(fds[i]);
+        conn_drop(slot);
+        return;
+    }
     if (m == 5 && !memcmp(buf, "down\n", 5)) {
         for (size_t i = 0; i < nfd; i++) close(fds[i]);
         if (table_pipe_release() != 0) {
@@ -238,8 +249,7 @@ void adopt_conn_event(int *slot) {
         }
         g_adopt_leaving = 1;
         stderr_rescue();
-        fprintf(stderr, "steer[info] dnsd: служба остановлена без демона (steerd down) — "
-                        "выхожу\n");
+        log_info("service stopped without a daemon (steerd down), exiting");
         say(*slot, "ok\n");
         /* Соединение остаётся открытым до выхода: его закрытие спрашивающему и есть «вышел». */
         return;
@@ -262,16 +272,14 @@ void adopt_conn_event(int *slot) {
         return;
     }
     if (fds[1] >= 0) {
-        /* После stderr_rescue fd 2 — конец записи своей трубы в syslog: dup2 его закрывает,
-         * slog_stop дочитывает то, что в трубе осталось, и убирает её конец чтения из epoll.
-         * dup2 не удался — труба остаётся, и строка об этом уйдёт в syslog. */
+        /* После stderr_rescue fd 2 — /dev/null, а журнал идёт в syslog: оба возвращаются к демону. */
         if (dup2(fds[1], 2) < 0)
-            fprintf(stderr, "steer[warn] dnsd: stderr нового демона не взят: %s\n", strerror(errno));
+            log_warn("cannot take stderr of the new daemon: %s", strerror(errno));
         else
-            slog_stop();
+            log_to_syslog(0);
         close(fds[1]);
     }
-    fprintf(stderr, "steer[info] dnsd: новый демон забрал резолвер (без демона — %ld с)\n", waited);
+    log_info("taken over by a new daemon after %ld s without one", waited);
     say(*slot, "ok\n");
     /* Соединение — теперь хозяина: прежнего (умершего демона) закрыть, это перевести. */
     conn_drop(&g_adopt_owner);
@@ -288,222 +296,22 @@ void adopt_conn_event(int *slot) {
 
 /* ---- stderr резолвера без демона ----------------------------------------------------------------
  *
- * ЗАЧЕМ. stderr резолвера — унаследованный от демона конец трубы журнала procd (`procd_set_param
- * stderr 1`). Пережив демон, резолвер пишет в ту же трубу, и пока procd держит экземпляр, строки
- * доходят до logread. Остановили службу — procd закрывает свой конец, и всё, что резолвер скажет
- * потом («нового демона нет 60 с — выхожу», «служба остановлена без демона»), уходит в EPIPE
- * (SIGPIPE резолвер не слушает) — то есть ровно те строки, по которым видно, куда делся резолвер,
- * в журнал не попадали (проверка долгов на QEMU-роутере).
+ * stderr резолвера — унаследованный от демона конец трубы журнала procd (`procd_set_param stderr 1`). Пережив
+ * демон, резолвер держит ту же трубу; остановили службу — procd закрывает свой конец, и строки («нового демона
+ * нет 60 с», «служба остановлена без демона») уходили бы в EPIPE. Запись в трубу без читателя poll отмечает
+ * POLLERR — это и проверяется, без пробной записи, перед каждой строкой, которую резолвер может сказать уже
+ * без читателя (proxy.c: демон пропал, срок ожидания вышел; просьба «down» выше).
  *
- * ЧТО БЫЛО. Первая починка делала fd 2 датаграммным сокетом /dev/log прямо: строка stderr уходила
- * датаграммой как есть, без заголовка `<PRI>`. Комментарий обещал, что syslog даст ей user.notice,
- * но logd OpenWrt так не делает: приоритет без заголовка у него 0, и перепроверка на QEMU-роутере
- * (2026-09-28) показала в logread `kern.emerg steer[info] dnsd: служба остановлена без демона …` —
- * самый тяжёлый уровень у самой мирной строки. И второе, чего тогда не заметили: небуферизованный
- * stderr печатает fprintf не одним write. musl (OpenWrt) подменяет буфер своим, в 80 байт
- * (vfprintf, internal_buf), и длинный кусок формата пишет мимо него; glibc пишет кусками через свой
- * малый буфер. strace на строке «демон пропал … жду нового демона %d с»: musl 1.2.4 — два writev,
- * 179 и 6 байт (до %d и остаток), glibc 2.39 — два write, 128 и 57. У датаграмм граница записи и
- * есть граница сообщения, так что такая строка приходила бы в журнал двумя обрывками, и второй —
- * без «steer[…] dnsd:», по которому её ищут.
- *
- * КАК ТЕПЕРЬ. Запись в трубу без читателя poll отмечает POLLERR — это и проверяется, без записи
- * пробы, перед каждой строкой, которую резолвер может сказать уже без читателя stderr (proxy.c:
- * демон пропал, срок ожидания нового вышел; просьба «down» ниже); стоит один poll, строки редки.
- * Сломан — fd 2 становится концом записи СВОЕЙ трубы, неблокирующей, а конец чтения заводится в
- * epoll резолвера (g_slog_rd; обработчик — slog_pump, из цикла run_proxy). Обработчик режет
- * прочитанное на строки по '\n' и каждую шлёт одной датаграммой в /dev/log с заголовком, какой
- * ставит syslog(3): `<PRI>Mmm dd hh:mm:ss steer[pid]: текст`. Труба, а не socketpair SOCK_DGRAM:
- * у датаграмм обрывки одного fprintf стали бы отдельными сообщениями, а поток склеивает их обратно,
- * и граница строки — '\n', который fprintf ставит сам. Резолвер однопоточный, и все куски одного
- * fprintf лежат в трубе раньше, чем цикл событий до неё доберётся, — и разбор по '\n' строку не
- * разрежет. Перехват же нужен на ВСЕ строки stderr (их по коду резолвера сотни: после «демон
- * пропал» резолвер ещё до 60 с отвечает клиентам и может сказать что угодно), поэтому fd 2 и
- * подменяется целиком, а не обёртываются вызовы.
- *
- * Уровень — по началу строки, по тем же словам, что читает человек: `steer[warn]` — LOG_WARNING,
- * `steer[info]` — LOG_INFO, `steer[err]`/`steer[error]` — LOG_ERR, прочее («steer dnsd: …»,
- * «nftlk: …») — LOG_NOTICE, как выходит у logger(1) без -p. Facility — LOG_USER. Текст строки
- * остаётся целым, с тем же «steer[…] dnsd:» в начале: по нему строку ищут и в stderr демона, и в
- * logread. Метка времени — местная (как у glibc; syslog(3) musl 1.2.5 берёт gmtime_r, UTC — но
- * logd и journald метку клиента всё равно отбрасывают), месяц — английскими
- * буквами из своей таблицы, а не strftime %b: %b зависит от локали, а разбор logd и journald
- * проверяет буквы и разделители на местах. logd OpenWrt снимает метку по разделителям (buf[3] ' ',
- * [6] ' ', [9] ':', [12] ':', [15] ' ') и ставит своё время приёма; journald
- * (syslog_skip_timestamp) — по той же раскладке; syslogd busybox — так же, и без -t печатает её.
- * День — с пробелом-заполнителем (как %e), иначе смещения разделителей съехали бы у дней 1-9.
- * Проверено: tests/supdmatch.sh ловит датаграммы своим приёмником и разбирает их по правилам
- * logd и journald (строка «демон пропал» там же — та, что glibc пишет двумя write, — приходит
- * целой); syslogd busybox 1.36, поднятый на своём /dev/log в отдельном пространстве имён
- * монтирования, показал эти строки как user.warn, user.info и user.notice с тегом steer[pid] —
- * а строку прежнего вида, без заголовка, как user.notice: отсюда и ошибка прежнего комментария,
- * у logd OpenWrt умолчание другое.
- *
- * ГРАНИЦЫ. Запись в трубу неблокирующая: переполнится (64 КБ строк, а цикл их не вычитал) —
- * строка теряется, но резолвер не встаёт на записи в stderr. logd занят (EAGAIN) — строка тоже
- * теряется; logd перезапущен (ECONNREFUSED и прочие «соединения нет») — переподключиться и
- * повторить один раз, как делает syslog(3) musl. Строка длиннее буфера (1024 байта — столько же
- * syslog(3) musl отводит на всё сообщение) уходит кусками. Перед выходом резолвера (оба пути:
- * срок ожидания нового демона и «down») остаток трубы дочитывается и уходит в журнал —
- * slog_stop в конце run_proxy: последняя строка («… — выхожу») пишется прямо перед выходом из
- * цикла, и без слива терялась бы именно она. Новый демон забрал резолвер («adopt» ниже) — fd 2
- * заменён его stderr, труба дочитывается, конец чтения уходит из epoll и закрывается: дальше
- * строки идут демону, как у своего ребёнка.
- *
- * НЕТ /dev/log (стенд, телефон — там резолвер и не переживает демон) — fd 2 становится /dev/null,
- * как и прежде: писать в сломанную трубу всё равно некуда. Путь сокета — шов стенда
- * STEER_SYSLOG_SOCK (tests/supdmatch.sh подставляет свой приёмник): в системный журнал машины
- * стенд писать не должен. */
-int g_slog_rd = -1;                     /* конец чтения трубы stderr; в epoll под &g_slog_rd */
-static int g_slog_sock = -1;            /* датаграммный сокет syslog, connect'нут */
-static struct sockaddr_un g_slog_addr;
-static char g_slog_buf[1024];           /* недописанная строка */
-static size_t g_slog_len;
-
-/* Дескриптор 0-2 (у резолвера мог быть закрыт fd 2 — POLLNVAL — и тогда pipe/socket вернули бы
- * его) — выше: fd 2 займёт конец записи, и затереть им свой же сокет или конец чтения нельзя. */
-static int fd_high(int fd) {
-    if (fd < 0 || fd > 2) return fd;
-    int n = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-    close(fd);
-    return n;
-}
-
-static int slog_lost_conn(int e) {
-    return e == ECONNREFUSED || e == ECONNRESET || e == ENOTCONN || e == EPIPE;
-}
-
-static void slog_send(const char *s, size_t n) {
-    if (g_slog_sock < 0 || n == 0) return;
-    static const char mon[12][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-    int lvl = LOG_NOTICE;
-    if (n >= 11 && !memcmp(s, "steer[warn]", 11)) lvl = LOG_WARNING;
-    else if (n >= 11 && !memcmp(s, "steer[info]", 11)) lvl = LOG_INFO;
-    else if ((n >= 10 && !memcmp(s, "steer[err]", 10)) ||
-             (n >= 12 && !memcmp(s, "steer[error]", 12))) lvl = LOG_ERR;
-    time_t now = time(NULL);
-    struct tm tm;
-    if (!localtime_r(&now, &tm)) memset(&tm, 0, sizeof(tm));
-    char m[64 + sizeof(g_slog_buf)];
-    int h = snprintf(m, sizeof(m), "<%d>%s %2d %02d:%02d:%02d steer[%ld]: ", LOG_USER | lvl,
-                     mon[(unsigned)tm.tm_mon % 12], tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-                     (long)getpid());
-    if (h < 0 || (size_t)h >= sizeof(m)) return;
-    if (n > sizeof(m) - (size_t)h) n = sizeof(m) - (size_t)h;
-    memcpy(m + h, s, n);
-    size_t l = (size_t)h + n;
-    if (send(g_slog_sock, m, l, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0 || !slog_lost_conn(errno))
-        return;
-    if (connect(g_slog_sock, (struct sockaddr *)&g_slog_addr, sizeof(g_slog_addr)) == 0) {
-        ssize_t w = send(g_slog_sock, m, l, MSG_DONTWAIT | MSG_NOSIGNAL);
-        (void)w;
-    }
-}
-
-/* Вычитать трубу до EAGAIN и отправить целые строки; flush — и недописанный хвост (выход,
- * adopt). 1 — писателей не осталось (EOF), 0 — труба жива. */
-static int slog_read(int flush) {
-    int eof = 0;
-    while (g_slog_rd >= 0) {
-        ssize_t r = read(g_slog_rd, g_slog_buf + g_slog_len, sizeof(g_slog_buf) - g_slog_len);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { eof = r == 0; break; }
-        g_slog_len += (size_t)r;
-        size_t off = 0;
-        for (char *nl; (nl = memchr(g_slog_buf + off, '\n', g_slog_len - off)); ) {
-            slog_send(g_slog_buf + off, (size_t)(nl - (g_slog_buf + off)));
-            off = (size_t)(nl - g_slog_buf) + 1;
-        }
-        if (off == 0 && g_slog_len == sizeof(g_slog_buf)) {
-            slog_send(g_slog_buf, g_slog_len);          /* строка длиннее буфера — кусками */
-            off = g_slog_len;
-        }
-        memmove(g_slog_buf, g_slog_buf + off, g_slog_len - off);
-        g_slog_len -= off;
-    }
-    if ((flush || eof) && g_slog_len) {
-        slog_send(g_slog_buf, g_slog_len);
-        g_slog_len = 0;
-    }
-    return eof;
-}
-
-void slog_stop(void) {
-    if (g_slog_rd < 0) return;
-    slog_read(1);
-    epoll_ctl(g_epfd, EPOLL_CTL_DEL, g_slog_rd, NULL);
-    close(g_slog_rd);
-    g_slog_rd = -1;
-    if (g_slog_sock >= 0) close(g_slog_sock);
-    g_slog_sock = -1;
-    g_slog_len = 0;
-}
-
-void slog_pump(void) {
-    /* EOF — писателей трубы больше нет (fd 2 заменён не через adopt): держать конец чтения в
-     * epoll незачем, он будил бы цикл без конца. */
-    if (slog_read(0)) slog_stop();
-}
-
-/* Своя труба stderr → syslog: конец записи (для fd 2) или -1 — syslog нет, и тогда /dev/null. */
-static int slog_open(void) {
-    const char *path = getenv("STEER_SYSLOG_SOCK");
-    if (!path || !*path) path = "/dev/log";
-    memset(&g_slog_addr, 0, sizeof(g_slog_addr));
-    g_slog_addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(g_slog_addr.sun_path) || g_epfd < 0) return -1;
-    memcpy(g_slog_addr.sun_path, path, strlen(path) + 1);
-    int s = fd_high(socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0));
-    if (s < 0) return -1;
-    if (connect(s, (struct sockaddr *)&g_slog_addr, sizeof(g_slog_addr)) != 0) {
-        close(s);
-        return -1;
-    }
-    int p[2];
-    if (pipe(p) != 0) {
-        close(s);
-        return -1;
-    }
-    int rd = fd_high(p[0]);
-    int wr = p[1];
-    if (rd < 0) {
-        close(wr);
-        close(s);
-        return -1;
-    }
-    fcntl(rd, F_SETFD, FD_CLOEXEC);
-    fcntl(wr, F_SETFD, FD_CLOEXEC);     /* dup2 на fd 2 этот флаг снимет — там он и не нужен */
-    /* O_NONBLOCK — на описании трубы, общем для обоих концов: и чтение до EAGAIN, и запись,
-     * которая при переполнении теряет строку, а не стоит. */
-    fcntl(rd, F_SETFL, fcntl(rd, F_GETFL) | O_NONBLOCK);
-    fcntl(wr, F_SETFL, fcntl(wr, F_GETFL) | O_NONBLOCK);
-    struct epoll_event ev = {0};
-    ev.events = EPOLLIN;
-    ev.data.ptr = &g_slog_rd;
-    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, rd, &ev) != 0) {
-        close(rd);
-        close(wr);
-        close(s);
-        return -1;
-    }
-    g_slog_rd = rd;
-    g_slog_sock = s;
-    g_slog_len = 0;
-    return wr;
-}
-
+ * Сломан — журнал переключается на syslog (log_to_syslog; заголовок и повадки logd — в шапке src/lib/log.c),
+ * даже если шёл в stderr, а fd 2 становится /dev/null: чужие строки (libc) писать больше некуда. Под procd
+ * журнал и так в syslog, и меняется только fd 2. Новый демон забрал резолвер — всё возвращается. */
 void stderr_rescue(void) {
     struct pollfd p = { 2, POLLOUT, 0 };
     if (poll(&p, 1, 0) != 1 || !(p.revents & (POLLERR | POLLHUP | POLLNVAL))) return;
-    /* Своя труба сломаться не может, пока жив её конец чтения, — значит, прежней нет; но если
-     * есть, она уже не fd 2 и держать её незачем. */
-    slog_stop();
-    int fd = slog_open();
-    if (fd < 0) fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    log_to_syslog(1);
+    int fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (fd < 0) return;
-    /* fd 2 был закрыт вовсе (POLLNVAL) — новый дескриптор и есть 2 (dup2 снял бы с него же
-     * FD_CLOEXEC — здесь это надо сделать самому). */
+    /* fd 2 был закрыт вовсе (POLLNVAL) — новый дескриптор и есть 2 (dup2 снял бы с него же FD_CLOEXEC). */
     if (fd == 2) {
         fcntl(2, F_SETFD, 0);
         return;

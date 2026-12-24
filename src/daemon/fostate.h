@@ -95,7 +95,7 @@ typedef void (*fo_done_fn)(void *arg, int res);
  * каждого выхода — выбранное устройство; sp и st обязаны жить до done (или до отмены). Память
  * между проходами — st; ev (может быть NULL) — получатель событий. Первый шаг — оборотом цикла,
  * так что done никогда не зовётся изнутри этого вызова. NULL — нет памяти (done не позовётся). */
-struct fo_run *fo_pass_start(struct loop *l, struct spec *sp, struct fo_store *st, int verbose,
+struct fo_run *fo_pass_start(struct loop *l, struct spec *sp, struct fo_store *st,
                              fo_event_fn ev, void *ev_arg, fo_done_fn done, void *done_arg);
 /* Прервать идущий проход: снять пробу (правило пробы, сокет), убить команду оживления,
  * бросить разрешение имён. done не зовётся. Решения, уже применённые к ядру, остаются. */
@@ -106,7 +106,7 @@ int fo_pass_preempt(struct fo_run *r);
 #define FO_PASS_PREEMPTED 4
 
 /* Тот же проход синхронно (`steer failover`): свой цикл, крутится до конца прохода. Возврат — 0. */
-int failover_pass(struct spec *sp, struct fo_store *st, int verbose, fo_event_fn ev, void *arg);
+int failover_pass(struct spec *sp, struct fo_store *st, fo_event_fn ev, void *arg);
 
 /* При старте сторожа (однократный проход, круг, демон): снять правило пробы, оставшееся от
  * прохода, убитого SIGKILL, и снимать своё по SIGTERM/SIGINT вне цикла (как `steer failover`).

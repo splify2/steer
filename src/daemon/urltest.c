@@ -197,9 +197,9 @@ static void ut_timeout(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
     struct urltest *u = arg;
     /* По порядку состояний (UT_DNS … UT_TLS): на каком шаге вышел срок. */
-    static const char *const at[] = { "имя не разрешилось", "соединение не установилось",
-                                      "запрос не ушёл", "ответа нет", "рукопожатие TLS и ответ не пришли" };
-    ut_why(u, "срок вышел: %s", at[u->st]);
+    static const char *const at[] = { "name not resolved", "no connection",
+                                      "request not sent", "no answer", "no TLS handshake or answer" };
+    ut_why(u, "timed out: %s", at[u->st]);
     ut_finish(u, -1);
 }
 
@@ -215,9 +215,9 @@ static int status_ok(const char *b, size_t n, int only204) {
 /* Почему ответ негоден: код статуса, если он есть, иначе «не HTTP». */
 static void ut_status_why(struct urltest *u) {
     if (u->bn >= 12 && !strncmp(u->buf, "HTTP/1.", 7) && u->buf[8] == ' ')
-        ut_why(u, "ответ %.3s вместо %s", u->buf + 9, u->pinned ? "204" : "204/200");
+        ut_why(u, "HTTP %.3s instead of %s", u->buf + 9, u->pinned ? "204" : "204/200");
     else
-        ut_why(u, "ответ не похож на HTTP");
+        ut_why(u, "the answer is not HTTP");
 }
 
 static void ut_io(struct loop *l, int fd, uint32_t ev, void *arg);
@@ -231,7 +231,7 @@ static void ut_send(struct urltest *u) {
             return;
         }
         if (k <= 0) {
-            ut_why(u, "запрос не отправился: %s", k < 0 ? strerror(errno) : "соединение закрыто");
+            ut_why(u, "request not sent: %s", k < 0 ? strerror(errno) : "connection closed");
             ut_finish(u, -1);
             return;
         }
@@ -239,7 +239,7 @@ static void ut_send(struct urltest *u) {
     }
     u->st = UT_RECV;
     if (loop_fd_mod(u->l, u->fd, EPOLLIN | EPOLLRDHUP) != 0) {
-        ut_why(u, "цикл событий не принял сокет");
+        ut_why(u, "event loop refused the socket");
         ut_finish(u, -1);
     }
 }
@@ -251,8 +251,8 @@ static void ut_recv(struct urltest *u) {
         if (k < 0 && errno == EINTR) continue;
         if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (k <= 0) {                                /* закрыто или сброшено до строки статуса */
-            if (k < 0) ut_why(u, "чтение: %s", strerror(errno));
-            else ut_why(u, "соединение закрыто до ответа");
+            if (k < 0) ut_why(u, "read: %s", strerror(errno));
+            else ut_why(u, "connection closed before the answer");
             ut_finish(u, -1);
             return;
         }
@@ -282,7 +282,7 @@ static void ut_io(struct loop *l, int fd, uint32_t ev, void *arg) {
         int err = 0;
         socklen_t el = sizeof(err);
         if (getsockopt(u->fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err) {
-            ut_why(u, "соединение: %s", strerror(err ? err : errno));
+            ut_why(u, "connect: %s", strerror(err ? err : errno));
             ut_finish(u, -1);
             return;
         }
@@ -291,7 +291,7 @@ static void ut_io(struct loop *l, int fd, uint32_t ev, void *arg) {
     }
     if (u->st == UT_SEND) {
         if (ev & (EPOLLERR | EPOLLHUP)) {
-            ut_why(u, "соединение сброшено при отправке запроса");
+            ut_why(u, "connection reset while sending the request");
             ut_finish(u, -1);
             return;
         }
@@ -304,7 +304,7 @@ static void ut_io(struct loop *l, int fd, uint32_t ev, void *arg) {
 static void ut_tls_cb(void *arg, int ms, const char *why) {
     struct urltest *u = arg;
     u->tls = NULL;              /* поток отдал итог и освободил своё */
-    if (ms < 0) ut_why(u, "%s", why && why[0] ? why : "HTTPS не удался");
+    if (ms < 0) ut_why(u, "%s", why && why[0] ? why : "HTTPS failed");
     ut_finish(u, ms);
 }
 
@@ -320,14 +320,14 @@ static void ut_connect(struct urltest *u, const struct sockaddr_storage *a) {
         dl = sizeof(struct sockaddr_in);
     }
     int64_t left = u->deadline - loop_now_ms();
-    if (left <= 0) { ut_why(u, "срок вышел до соединения"); ut_finish(u, -1); return; }
+    if (left <= 0) { ut_why(u, "timed out before connecting"); ut_finish(u, -1); return; }
 
     if (u->u.https) {
-        if (!urltls_start) { ut_why(u, "https:// в этой сборке нет"); ut_finish(u, -1); return; }
+        if (!urltls_start) { ut_why(u, "no https:// in this build"); ut_finish(u, -1); return; }
         u->st = UT_TLS;
         u->tls = urltls_start(u->l, &u->dst, u->u.host, u->u.path, u->mark, u->dev[0] ? u->dev : NULL,
                               (int)left, ut_tls_cb, u);
-        if (!u->tls) { ut_why(u, "поток HTTPS не завёлся"); ut_finish(u, -1); }
+        if (!u->tls) { ut_why(u, "HTTPS thread did not start"); ut_finish(u, -1); }
         return;
     }
 
@@ -335,14 +335,14 @@ static void ut_connect(struct urltest *u, const struct sockaddr_storage *a) {
     if (fd < 0) { ut_why(u, "socket: %s", strerror(errno)); ut_finish(u, -1); return; }
     if (u->mark) {
         if (steer_sock_mark(fd, u->mark) != 0) {
-            ut_why(u, "метка члена не поставилась: %s", strerror(errno));
+            ut_why(u, "cannot set the mark: %s", strerror(errno));
             close(fd);
             ut_finish(u, -1);
             return;
         }
     } else if (u->dev[0]) {
         if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, u->dev, (socklen_t)strlen(u->dev) + 1) != 0) {
-            ut_why(u, "привязка к устройству %s: %s", u->dev, strerror(errno));
+            ut_why(u, "bind to device %s: %s", u->dev, strerror(errno));
             close(fd);
             ut_finish(u, -1);
             return;
@@ -352,7 +352,7 @@ static void ut_connect(struct urltest *u, const struct sockaddr_storage *a) {
         struct sockaddr_in s4 = { .sin_family = AF_INET, .sin_addr = u->src };
         steer_sock_mark(fd, 0);              /* бит «не твой» системному zapret */
         if (bind(fd, (struct sockaddr *)&s4, sizeof(s4)) != 0) {
-            ut_why(u, "адрес устройства %s: %s", u->dev, strerror(errno));
+            ut_why(u, "address of device %s: %s", u->dev, strerror(errno));
             close(fd);
             ut_finish(u, -1);
             return;
@@ -361,7 +361,7 @@ static void ut_connect(struct urltest *u, const struct sockaddr_storage *a) {
     u->t0 = loop_now_ms();
     int rc = connect(fd, (struct sockaddr *)&u->dst, dl);
     if (rc != 0 && errno != EINPROGRESS) {
-        ut_why(u, "соединение: %s", strerror(errno));
+        ut_why(u, "connect: %s", strerror(errno));
         close(fd);
         ut_finish(u, -1);
         return;
@@ -369,7 +369,7 @@ static void ut_connect(struct urltest *u, const struct sockaddr_storage *a) {
     u->fd = fd;
     u->st = rc == 0 ? UT_SEND : UT_CONN;
     if (loop_fd_add(u->l, fd, EPOLLOUT, ut_io, u) != 0) {
-        ut_why(u, "цикл событий не принял сокет");
+        ut_why(u, "event loop refused the socket");
         close(fd);
         u->fd = -1;
         ut_finish(u, -1);
@@ -387,7 +387,7 @@ static void ut_gai_cb(void *arg, const struct kind_name *names, size_t n) {
              names[0].addr.ss_family == u->fam;
     dns_put(u->u.host, u->fam, ok, &names[0].addr);
     if (!ok) {
-        ut_why(u, "имя %s не разрешилось (%s)", u->u.host, u->fam == AF_INET6 ? "AAAA" : "A");
+        ut_why(u, "name %s not resolved (%s)", u->u.host, u->fam == AF_INET6 ? "AAAA" : "A");
         ut_finish(u, -1);
         return;
     }
@@ -401,17 +401,17 @@ static struct urltest *ut_start(struct loop *l, const char *url, int fam, uint32
     g_why[0] = '\0';
     struct urltest_url pu;
     if (urltest_url_parse(url, &pu, NULL, 0) != 0) {
-        snprintf(g_why, sizeof(g_why), "адрес проверки негоден");
+        snprintf(g_why, sizeof(g_why), "bad test URL");
         return NULL;
     }
     if (pu.https && !urltls_start) {
-        snprintf(g_why, sizeof(g_why), "https:// в этой сборке нет");
+        snprintf(g_why, sizeof(g_why), "no https:// in this build");
         return NULL;
     }
     if (fam != AF_INET6) fam = AF_INET;
     struct urltest *u = calloc(1, sizeof(*u));
     if (!u) {
-        snprintf(g_why, sizeof(g_why), "нет памяти");
+        snprintf(g_why, sizeof(g_why), "out of memory");
         return NULL;
     }
     u->l = l;
@@ -425,7 +425,7 @@ static struct urltest *ut_start(struct loop *l, const char *url, int fam, uint32
     if (pin) { u->pinned = 1; u->src = *src; }
     u->tm = loop_timer_new(l, ut_timeout, u);
     if (!u->tm) {
-        snprintf(g_why, sizeof(g_why), "нет памяти");
+        snprintf(g_why, sizeof(g_why), "out of memory");
         free(u);
         return NULL;
     }
@@ -446,7 +446,7 @@ static struct urltest *ut_start(struct loop *l, const char *url, int fam, uint32
     struct in_addr a4 = {0};
     if (pin) a4 = *pin;
     if (!u->req_n) {
-        ut_why(u, "запрос не уместился в буфер");
+        ut_why(u, "request does not fit the buffer");
         ut_finish(u, -1);
     } else if (pin || inet_pton(AF_INET, pu.host, &a4) == 1) {
         /* Литерал IPv4 — замера по IPv6 у такого адреса нет: AAAA не спросить. */
@@ -462,7 +462,7 @@ static struct urltest *ut_start(struct loop *l, const char *url, int fam, uint32
         int c = dns_get(pu.host, fam, &a);
         if (c == 1) ut_connect(u, &a);
         else if (c == 0) {
-            ut_why(u, "имя %s не разрешилось (%s, недавний отказ)", pu.host, fam == AF_INET6 ? "AAAA" : "A");
+            ut_why(u, "name %s not resolved (%s, failed recently)", pu.host, fam == AF_INET6 ? "AAAA" : "A");
             ut_finish(u, -1);
         } else {
             struct kind_name nm;
@@ -495,7 +495,7 @@ struct urltest *urltest_start_pinned(struct loop *l, const char *url, const char
     struct in_addr a, s;
     *ms = -1;
     if (strncmp(url, "http://", 7) || inet_pton(AF_INET, ip, &a) != 1 || inet_pton(AF_INET, src, &s) != 1) {
-        snprintf(g_why, sizeof(g_why), "адрес проверки негоден");
+        snprintf(g_why, sizeof(g_why), "bad test URL");
         return NULL;
     }
     return ut_start(l, url, AF_INET, 0, dev, &a, &s, timeout_ms, cb, arg, ms);

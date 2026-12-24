@@ -7,6 +7,9 @@
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
 #include <pthread.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 /* ---------------------------------------------------------------------- */
 /* fake-IP pool: one stable, exclusive synthetic IPv4 per matched domain    */
@@ -251,9 +254,8 @@ void fakeip_state_load(const char *path) {
     free(taken);
     if (bad) {
         g_fakeip_dirty = 1;
-        fprintf(stderr, "steer dnsd: файл состояния fake-IP %s: отвергнуто строк — %zu (имя не "
-                        "имя DNS, поддельный адрес уже выдан другому имени или настоящий адрес из "
-                        "пула); файл будет перезаписан без них\n", path, bad);
+        log_warn("fake-IP state file %s: %zu lines rejected (bad name, fake address already in use or real "
+                 "address from the pool), the file will be rewritten without them", path, bad);
     }
 }
 
@@ -262,8 +264,7 @@ static void state_failed(void) {
     static time_t said;
     g_fakeip_dirty = 1;
     if (warn_due(&said, time(NULL)))
-        fprintf(stderr, "steer dnsd: не удалось сохранить состояние fake-IP в %s, запись будет повторена\n",
-                g_fakeip_state_path);
+        log_warn("cannot save fake-IP state to %s, will retry", g_fakeip_state_path);
 }
 
 static void fakeip_state_append(const char *path, const char *domain, uint32_t addr) {
@@ -567,10 +568,9 @@ int fakeip_lookup_or_alloc_for(const char *domain_in, uint64_t owner, uint32_t *
              * нечем. */
             static time_t said_pool;
             if (warn_due(&said_pool, now))
-                fprintf(stderr, "steer dnsd: пул fake-IP исчерпан (%u адресов, занято %zu: все "
-                                "спрошены в последние %d с или держат соединения): новые "
-                                "имена под правилами получают SERVFAIL\n",
-                        (unsigned)FAKEIP_POOL_SIZE - 2, g_fakeip.n, g_fakeip_idle);
+                log_error("fake-IP pool is exhausted (%u addresses, %zu in use: all asked for in the last %d s "
+                          "or held by connections), new names of channels get SERVFAIL",
+                          (unsigned)FAKEIP_POOL_SIZE - 2, g_fakeip.n, g_fakeip_idle);
             return -1;
         }
         addr = g_free[g_free_i];
@@ -843,8 +843,9 @@ void dch_del(size_t i, const char *domain, uint32_t addr_host) {
             pool_bounds4(lo, hi);
             drc = nft_elem_carve(g_dch[i].set, (const uint8_t *)&k_net, 4, lo, hi);
         }
-        if (drc != 0 && drc != -ENOENT && dbg())
-            fprintf(stderr, "nftlk: channel-move delete from %s rc=%d\n", g_dch[i].set, drc);
+        if (drc == 0 || drc == -ENOENT) return;
+        if (dbg()) log_trace("channel move: delete from %s: rc %d", g_dch[i].set,
+                drc); else log_debug("channel move: delete from %s: rc %d", g_dch[i].set, drc);
         return;
     }
     size_t n;
@@ -883,8 +884,9 @@ void dch_del6(size_t i, const char *domain, const uint8_t addr[16]) {
             pool_bounds6(lo, hi);
             drc = nft_elem_carve(s6, addr, 16, lo, hi);
         }
-        if (drc != 0 && drc != -ENOENT && dbg())
-            fprintf(stderr, "nftlk: channel-move delete from %s rc=%d\n", s6, drc);
+        if (drc == 0 || drc == -ENOENT) return;
+        if (dbg()) log_trace("channel move: delete from %s: rc %d", s6, drc); else log_debug("channel move: "
+                "delete from %s: rc %d", s6, drc);
         return;
     }
     size_t n;
@@ -994,7 +996,7 @@ static void fakeip_reindex(void) {
     for (size_t k = 0; k < g_fakeip.n; k++)
         if (sindex_put(&g_fakeip_idx, &g_fakeip, fakeip_key, g_fakeip.entries[k].domain,
                        (uint32_t)k, 0) != 0)
-            fprintf(stderr, "steer dnsd: индекс fake-IP не пересобран (нет памяти)\n");
+            log_error("fake-IP index not rebuilt: out of memory");
 }
 
 /* ИМЯ, НА КОТОРОЕ АПСТРИМ ОТВЕЧАЕТ ПУСТЫМ АДРЕСОМ (0.0.0.0, ::) — так блокируют фильтрующие серверы
@@ -1067,8 +1069,8 @@ size_t fakeip_reclaim(time_t now) {
     int known = g_fakeip_live && g_fakeip_live(live) == 0;
     static time_t said_ct;
     if (!known && warn_due(&said_ct, now))
-        fprintf(stderr, "steer dnsd: conntrack недоступен — адреса пула fake-IP возвращаются "
-                        "только по сроку простоя (%d с)\n", g_fakeip_idle);
+        log_warn("conntrack unavailable, fake-IP addresses return to the pool by idle time only (%d s)",
+                 g_fakeip_idle);
     size_t w = 0;
     for (size_t r = 0; r < g_fakeip.n; r++) {
         struct fakeip_entry *e = &g_fakeip.entries[r];

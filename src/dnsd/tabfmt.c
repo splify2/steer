@@ -9,6 +9,9 @@
 #include "table_ack.h"
 #include <errno.h>
 #include <limits.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 /* ---- сборка: демон и `steer dnsd-table --spec` ------------------------------------------- */
 
@@ -438,12 +441,12 @@ static int tabfmt_apply(const char *buf, size_t len, int load) {
             missing += dch_rules_load(d, &d->rules, &d->parts, &d->parts_n, &d->composite) != 0;
         }
         if (missing && g_loaded_once) {
-            fprintf(stderr, "steer dnsd: новая таблица не принята — действуют прежние правила DNS\n");
+            log_error("new table rejected, the previous DNS rules stay");
             snapshot_free(&fresh);
             return -1;
         }
         if (missing)
-            fprintf(stderr, "steer dnsd: таблица принята без незагрузившихся списков — имена из них идут прежним путём\n");
+            log_warn("table accepted without the lists that did not load, their names go the usual way");
         g_loaded_once = 1;
     }
     struct tabfmt_snapshot old = { g_dch, g_dch_n, g_dch_cap, g_dup_cfg,

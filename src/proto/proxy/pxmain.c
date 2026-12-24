@@ -20,9 +20,11 @@
 #include "pktun.h"
 #include "device_name.h"
 #include "pxcmd.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
-#define LOG_W2 "steer[warn]: "
-#define LOG_I2 "steer[info]: "
 
 static struct px_node *g_nodes;
 
@@ -38,7 +40,7 @@ static int *sel_alloc(const struct pk_tun *o, size_t cnt, size_t *cap) {
 static int load_nodes_file(const char *path, enum px_proto want, size_t *cnt, struct px_sub_stats *st) {
     free(g_nodes);
     g_nodes = px_load_sub(path, want, cnt, st);
-    if (!g_nodes) { fprintf(stderr, LOG_W2 "%s не читается (или больше 64 МиБ)\n", path); return 2; }
+    if (!g_nodes) { log_error("cannot read %s (or it is over 64 MiB)", path); return 2; }
     return 0;
 }
 
@@ -58,16 +60,16 @@ static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct px_sub_stats *st) {
     char err[400];
     enum px_proto want = proto_of_kind(o->kind);
-    if (!want) { fprintf(stderr, LOG_W2 "выход %s не протокол прокси (kind %s)\n", o->tun.name, o->kind); return 2; }
+    if (!want) { log_error("output %s is not a proxy protocol (kind %s)", o->tun.name, o->kind); return 2; }
     if (pk_tun_load(o, &g_t, err, sizeof err) != 0 || pk_tun_check(&g_t, err, sizeof err) != 0) {
-        fprintf(stderr, LOG_W2 "outputs.%s: %s\n", o->tun.name, err);
+        log_error("outputs.%s: %s", o->tun.name, log_ascii(err, "bad settings, run 'steer apply --dry-run' for the reason"));
         return 2;
     }
     /* insecure выхода — до разбора подписки: от него зависит пригодность узлов с allowInsecure
      * (общий ключ sublink.c, как у vless). */
     vless_set_insecure(g_t.insecure);
     if (g_t.insecure)
-        fprintf(stderr, LOG_W2 "выход %s: insecure — сертификат узлов security=tls НЕ проверяется\n", o->tun.name);
+        log_warn("output %s: insecure, certificates of nodes with security=tls are NOT checked", o->tun.name);
     int rc = load_nodes_file(g_t.sub_file, want, cnt, st);
     if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
     return rc;
@@ -150,7 +152,8 @@ int cmd_proxy_nodes(const struct pk_out *po, const char *out_name, int insecure)
      * с флагом поэтому совпадают с номерами выхода с `insecure: true` (у файла — сквозные по пяти
      * протоколам, у выхода — внутри его протокола: порядок внутри протокола один и тот же). */
     if (by_file) vless_set_insecure(insecure);
-    if (!by_file && !po) { fprintf(stderr, LOG_W2 "выход %s: нужен --conf (steer proxy-nodes зовёт ядро)\n", out_name); return 2; }
+    if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer proxy-nodes зовёт ядро)\n",
+                                   out_name); return 2; }
     int rc = by_file ? load_nodes_file(out_name, 0, &cnt, &st) : load_nodes(po, &cnt, &st);
     if (rc) return rc;
     if (!by_file) o = &g_t;
@@ -177,7 +180,8 @@ int cmd_proxy_probe(const struct pk_out *po, const char *out_name, int node, int
     struct px_sub_stats st;
     int by_file = out_name && out_name[0] == '/';
     if (by_file) vless_set_insecure(insecure);         /* как у proxy-nodes: номера те же */
-    if (!by_file && !po) { fprintf(stderr, LOG_W2 "выход %s: нужен --conf (steer proxy-probe зовёт ядро)\n", out_name); return 2; }
+    if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer proxy-probe зовёт ядро)\n",
+                                   out_name); return 2; }
     int rc = by_file ? load_nodes_file(out_name, 0, &cnt, &st) : load_nodes(po, &cnt, &st);
     if (rc) return rc;
     if (!by_file) o = &g_t;
@@ -254,7 +258,7 @@ static void px_probe_report(const char *state, int node, int total) {
 static void px_ready(void *arg, const char *dev) {
     (void)arg;
     if (!evline_enabled())
-        fprintf(stderr, LOG_I2 "%s поднят; маршрут выхода к нему ставит демон — без демона таблица выхода не тронута\n", dev);
+        log_info("%s is up, the daemon sets the route to it", dev);
 }
 
 /* Узел глазами пула: проверка — та же px_probe, что при подъёме и у `proxy-probe`. */
@@ -271,7 +275,7 @@ static void px_race_start(void *arg, int id, size_t k, size_t n) {
     evline_emit("node", "n", EVLINE_INT, (long)k, "total", EVLINE_INT, (long)n, (const char *)NULL);
 }
 static void px_race_fail(void *arg, int id, const char *why) {
-    fprintf(stderr, LOG_I2 "%s — %s\n", ((const struct px_node *)arg)[id].name, why);
+    log_info("node %s: %s", ((const struct px_node *)arg)[id].name, why_en(why));
 }
 
 int cmd_proxy(const struct pk_out *po) {
@@ -299,13 +303,14 @@ int cmd_proxy(const struct pk_out *po) {
     if (!cnt) {
         px_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет пригодных узлов", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "в подписке нет пригодных узлов (пропущено %zu, чужих %zu)\n", st.skipped, st.foreign);
+        log_error("no usable nodes in the subscription (skipped %zu, other protocols %zu)", st.skipped,
+                  st.foreign);
         for (size_t i = 0; i < st.reasons_n; i++)
-            fprintf(stderr, LOG_W2 "  %s — узлов %zu%s%s\n", st.reasons[i].reason, st.reasons[i].count,
-                    st.reasons[i].example[0] ? ", например " : "", st.reasons[i].example);
+            log_warn("nodes skipped: %zu%s%s; the reason is in 'steer proxy-nodes OUTPUT'", st.reasons[i].count,
+                     st.reasons[i].example[0] ? ", for example " : "", st.reasons[i].example);
         return 1;
     }
-    fprintf(stderr, LOG_I2 "узлов %zu (пропущено %zu, чужих %zu)\n", cnt, st.skipped, st.foreign);
+    log_info("nodes: %zu (skipped %zu, other protocols %zu)", cnt, st.skipped, st.foreign);
     size_t cap;
     int *sel = sel_alloc(o, cnt, &cap);
     size_t sel_n = pk_node_list(o, cnt, sel, cap);
@@ -313,7 +318,7 @@ int cmd_proxy(const struct pk_out *po) {
         px_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
         evline_emit("nonode", "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                     "total", EVLINE_INT, (long)cnt, (const char *)NULL);
-        fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — проверьте nodes\n", cnt);
+        log_error("none of the selected nodes is in the subscription (%zu usable in total), check nodes", cnt);
         return 1;
     }
     size_t before = sel_n;
@@ -322,8 +327,8 @@ int cmd_proxy(const struct pk_out *po) {
         px_probe_report("all_excluded", 0, (int)before);
         evline_emit("excluded", "total", EVLINE_INT, (long)before, (const char *)NULL);
         evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude, exclude_name, only или only_name", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name, only или only_name — проверьте "
-                        "исключение и подписку\n", before);
+        log_error("all %zu candidate nodes are excluded by exclude, exclude_name, only or only_name; check them "
+                  "and the subscription", before);
         return 1;
     }
     int chosen = -1;
@@ -334,14 +339,14 @@ int cmd_proxy(const struct pk_out *po) {
         struct pool_race pr = { .n = sel_n, .ids = sel, .probe = px_race_probe, .arg = nodes,
                                 .on_start = px_race_start, .on_fail = px_race_fail };
         chosen = pool_race_first(&pr, why, sizeof why);
-        if (chosen >= 0) fprintf(stderr, LOG_I2 "выбран %s (%s)\n", nodes[chosen].name, why);
+        if (chosen >= 0) log_info("node %s chosen (%s)", nodes[chosen].name, why_en(why));
     }
     if (chosen < 0) {
         px_probe_report("failed", 0, (int)sel_n);
         char msg[POOL_START_REASON_CAP];
         const char *reason = pool_start_down(&startup, sel_n, msg);
         evline_emit("down", "why", EVLINE_STR, reason, (const char *)NULL);
-        fprintf(stderr, LOG_W2 "не удалось выбрать узел: %s\n", reason);
+        log_error("no node chosen: %s", why_en(reason));
         return 1;
     }
     /* Пул узлов (src/tunnel/pool.c), как у vless: первый активный — выбранный здесь, остальные

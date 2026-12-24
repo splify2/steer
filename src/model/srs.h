@@ -95,13 +95,15 @@ struct srs_set;
  * Открытый разбор отпускается srs_release: пока он не отпущен, указатели на него и его клаузы
  * живы, даже если файл сменился и кэш завёл новый. srs_cache_drop отпускает ссылки кэша. */
 int srs_open(const char *path, const struct srs_set **out, struct err *e);
+/* Причина последнего отказа srs_open или srs_walk этого потока — для журнала, по-английски. */
+const char *srs_why(void);
 void srs_release(const struct srs_set *s);
 void srs_cache_drop(void);
 
 size_t srs_clause_n(const struct srs_set *s);
 const struct srs_clause *srs_clause(const struct srs_set *s, size_t i);
 /* Что снято при чтении (невыразимое или неприменимое на этой платформе), одной фразой для
- * строки steer[warn]; NULL — ничего. */
+ * строки журнала WARN, по-английски; NULL — ничего. */
 const char *srs_skipped(const struct srs_set *s);
 /* Есть ли хоть одна клауза с флагом flag. */
 int srs_any_flag(const struct srs_set *s, unsigned flag);

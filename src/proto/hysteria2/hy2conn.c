@@ -75,9 +75,11 @@
 #include "scrypto.h"
 #include "roots.h"
 #include "tun.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_HYSTERIA2
 
-#define LOG_W2 "steer[warn]: "
-#define LOG_I2 "steer[info]: "
 
 #if HY2_HOP_RANGES != QC_HOP_RANGES
 #error "диапазонов прыжков в узле и в обёртке QUIC должно быть поровну"
@@ -358,8 +360,7 @@ int hy2c_init(const struct hy2_node *node) {
     g_ip.ip[0] = 0;
     g_down_warned = 0;
     if (addr_store() != 0)
-        fprintf(stderr, LOG_W2 "hysteria2: адрес узла %s не разрешился — соединения не будет, пока он не "
-                        "разрешится\n", node->host);
+        log_warn("node address %s did not resolve, no connection until it does", node->host);
     return 0;
 }
 
@@ -510,10 +511,10 @@ static uint64_t apply_cc(struct qc *q, const struct hy2_node *n, const struct hy
     if (want == start) return want;
     if (qc_set_cc(q, want) != 0) {
         if (n->reno)
-            fprintf(stderr, LOG_W2 "hysteria2: перейти на Brutal после авторизации не вышло — остаётся Reno\n");
+            log_warn("cannot switch to Brutal after authentication, Reno stays");
         else
-            fprintf(stderr, LOG_W2 "hysteria2: сервер просит %s, а сменить перегрузку на ходу не вышло — "
-                            "остаётся Brutal на up узла\n", want ? "меньшую скорость" : "BBR");
+            log_warn("the server asks for %s, but congestion control cannot be changed on the fly; Brutal stays "
+                     "at the up rate of the node", want ? "a lower rate" : "BBR");
         return start;
     }
     return want;
@@ -860,8 +861,8 @@ static void flow_down(struct hy2_flow *f, const uint8_t *d, size_t n) {
     if (f->pend_n + n > PEND_MAX(h)) {
         /* Окно не бывает больше очереди: сюда доходят только при ошибке счёта кредита. Рвём
          * поток, а не растим память, и называем числа. */
-        fprintf(stderr, LOG_W2 "hysteria2: очередь к клиенту %zu КиБ вышла за окно потока %u КиБ — "
-                        "поток закрыт\n", (f->pend_n + n) >> 10, (unsigned)(PEND_MAX(h) >> 10));
+        log_warn("queue to the client (%zu KiB) is over the stream window (%u KiB), stream closed",
+                 (f->pend_n + n) >> 10, (unsigned)(PEND_MAX(h) >> 10));
         qc_stream_consumed(h->qc, f->sid, n);
         flow_kill(f, 1);
         return;
@@ -1258,9 +1259,9 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     /* Сервер получает down и при BBR вверх. Одного предупреждения
      * на процесс узла достаточно, в том числе при переподключениях. */
     if (g_node->down_bps && h->nworkers > 1 && !__atomic_exchange_n(&g_down_warned, 1, __ATOMIC_RELAXED))
-        fprintf(stderr, LOG_W2 "hysteria2: рабочих %d, у каждого своё соединение, и серверу объявлена скорость "
-                    "приёма down у каждого: сервер может слать до down на каждое, а не на все (Brutal вверх "
-                    "рабочие делят)\n", h->nworkers);
+        log_warn("%d workers, each with its own connection and its own down rate announced to the server: the "
+                 "server may send up to down on each of them, not on all together (Brutal up is shared)",
+                 h->nworkers);
     /* Сторож может проснуться ещё до возврата из qc_on_readable. */
     __atomic_store_n(&h->rx_at_ms, h->status_at_ms, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
@@ -1273,11 +1274,10 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     pthread_mutex_unlock(&g_mu);
     hy2_watch_seen(0); /* Если первая проба уже вернулась с отказом, не ждём паузу подтверждения. */
     char who[24] = "";
-    if (h->nworkers > 1) snprintf(who, sizeof who, " [рабочий %d]", h->worker);
-    fprintf(stderr, LOG_I2 "hysteria2: узел %s принял авторизацию за %u мс (%s%s%s%s)%s\n",
-            g_node->name, (unsigned)h->st.hs_ms, eff ? "Brutal" : g_node->reno ? "Reno" : "BBR",
-            h->st.udp_ok ? ", UDP" : ", без UDP", g_node->obfs == 2 ? ", Gecko" : g_node->obfs ? ", Salamander" : "",
-            g_node->hop_n ? ", прыжки по портам" : "", who);
+    if (h->nworkers > 1) snprintf(who, sizeof who, " [worker %d]", h->worker);
+    log_info("node %s accepted authentication in %u ms (%s%s%s%s)%s", g_node->name, (unsigned)h->st.hs_ms, eff ?
+             "Brutal" : g_node->reno ? "Reno" : "BBR", h->st.udp_ok ? ", UDP" : ", no UDP", g_node->obfs == 2 ?
+             ", Gecko" : g_node->obfs ? ", Salamander" : "", g_node->hop_n ? ", port hopping" : "", who);
     start_waiting(h);
 }
 
@@ -1637,7 +1637,7 @@ static void act_run(struct hq *h) {
 void hy2c_loop_start(int worker, int nworkers) {
     struct hq *h = g_node ? calloc(1, sizeof *h) : NULL;
     if (!h) {
-        fprintf(stderr, LOG_W2 "hysteria2: нет памяти под соединение рабочего %d — потоки через него отказывают\n", worker);
+        log_error("out of memory for the connection of worker %d, flows through it fail", worker);
         return;
     }
     h->worker = worker;
@@ -1647,7 +1647,7 @@ void hy2c_loop_start(int worker, int nworkers) {
     if (!g_node->has_pin) {
         h->tls = qc_tls_new(g_node->insecure, NULL, 0, tls_cert_roots());   /* корни — как в make_cfg */
         if (!h->tls)
-            fprintf(stderr, LOG_W2 "hysteria2: корни проверки сертификата не разобрались — каждый подъём разбирает их заново\n");
+            log_warn("root certificates were not preloaded, every connect loads them again");
     }
     pthread_mutex_lock(&g_mu);
     struct hq **nv = realloc(g_hq.v, (g_hq.n + 1) * sizeof *nv);
@@ -1696,11 +1696,11 @@ void hy2c_loop_poll(int ready) {
         int wasup = h->state == S_UP;
         int reason = h->dead_reason;
         char who[24] = "";
-        if (h->nworkers > 1) snprintf(who, sizeof who, " [рабочий %d]", h->worker);
+        if (h->nworkers > 1) snprintf(who, sizeof who, " [worker %d]", h->worker);
         if (h->state == S_UP && reason != QC_CLOSE_LOCAL)
-            fprintf(stderr, LOG_W2 "hysteria2: соединение с узлом оборвалось: %s%s\n", why, who);
+            log_warn("node connection lost: %s%s", why_en(why), who);
         else if (h->state != S_UP && h->state != S_IDLE)
-            fprintf(stderr, LOG_W2 "hysteria2: узел %s не принял соединение: %s%s\n", g_node->name, why, who);
+            log_warn("node %s did not accept the connection: %s%s", g_node->name, why_en(why), who);
         teardown(h, why);
         /* Пауза перед повтором — только после провала подъёма или обрыва; своё закрытие
          * поднятого соединения повтора не ждёт. Фоновый повтор нужен только
@@ -1725,8 +1725,8 @@ void hy2c_loop_poll(int ready) {
         /* Датаграмма, не влезшая в пакет, выбрасывается (как потеря в сети) — но не молча:
          * строка в журнал не чаще раза в десять секунд, с числом выброшенных. */
         if (qs.dg_dropped > h->dg_seen && now - h->dg_log_ms >= 10000) {
-            fprintf(stderr, LOG_W2 "hysteria2: выброшено датаграмм UDP, не влезших в пакет: %llu\n",
-                    (unsigned long long)qs.dg_dropped);
+            log_warn("UDP datagrams dropped because they do not fit a packet: %llu",
+                     (unsigned long long)qs.dg_dropped);
             h->dg_seen = qs.dg_dropped;
             h->dg_log_ms = now;
         }

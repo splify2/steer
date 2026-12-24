@@ -66,9 +66,10 @@
 #include "tun.h"
 #include "reality.h"
 #include "run.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_HUB
 
-#define LOG_W "steer[warn] hub: "
-#define LOG_I "steer[info] hub: "
 
 #define XSH_BATCH 16
 /* ТАБЛИЦА СЕССИЙ — ПО КОНФИГУРАЦИИ, а не по пределу пиров при сборке (hub_sess_table).
@@ -563,10 +564,9 @@ static struct sess *sess_evict_pick(struct worker *w, struct sess *oldest_raw,
     unsigned long long held = 0;
     if (xs_ratelog(&w->rl_full, now, XS_LOG_EVERY_MS, &held)) {
         char tail[64];
-        fprintf(stderr, LOG_W "таблица сессий воркера %d полна работающими туннелями — новому "
-                              "отказано; место освободится, когда какой-нибудь из них замолчит "
-                              "дольше %d с%s\n",
-                w->id, XSH_EVICT_QUIET_MS / 1000, xs_held_str(held, tail, sizeof(tail)));
+        log_warn("session table of worker %d is full of live tunnels, a new one is refused; a slot is freed when "
+                 "one of them is silent for over %d s%s", w->id, XSH_EVICT_QUIET_MS / 1000, xs_held_str(held,
+                 tail, sizeof(tail)));
     }
     return NULL;
 }
@@ -578,8 +578,8 @@ static int hub_sess_table(int workers, size_t peer_n) {
     size_t need = peer_n * XS_CONNS_MAX * 2;
     size_t per = (need + (size_t)workers - 1) / (size_t)workers + XSH_DECOY_MAX + XSH_SESS_HS_SLACK;
     if (per > XS_SIDX_SLOTS / 2) {
-        fprintf(stderr, LOG_W "сессий на воркера нужно %zu, индекс держит %d — беру %d\n",
-                per, XS_SIDX_SLOTS / 2, XS_SIDX_SLOTS / 2);
+        log_warn("%zu sessions per worker needed, the index holds %d, using %d", per, XS_SIDX_SLOTS / 2,
+                 XS_SIDX_SLOTS / 2);
         per = XS_SIDX_SLOTS / 2;
     }
     size_t total = per * (size_t)workers;
@@ -667,7 +667,7 @@ static void hub_retune_mtu(void) {
     snprintf(val, sizeof(val), "%d", best);
     const char *a[] = { "ip", "link", "set", "dev", g_dev, "mtu", val, NULL };
     if (run_quiet(a) == 0) {
-        fprintf(stderr, LOG_I "MTU устройства: %d (минимум среди пиров)\n", best);
+        log_info("device MTU: %d (minimum of the peers)", best);
         applied = best;
     }
     pthread_mutex_unlock(&g_ctl);
@@ -693,14 +693,13 @@ static void hub_dev_up(const char *dev) {
     const char *a1[] = { "ip", "addr", "replace", addr, "dev", dev, NULL };
     const char *a2[] = { "ip", "link", "set", "dev", dev, "mtu", mtu, "up", NULL };
     if (run_quiet(a1) != 0)
-        fprintf(stderr, LOG_W "%s: адрес %s не встал — ядро сочтёт маршрут на это устройство "
-                        "непригодным для локально порождённых пакетов\n", dev, addr);
+        log_warn("%s: address %s not set, the kernel will not route local packets to this device", dev, addr);
     /* Одна команда на две настройки, поэтому и отказ один: он означает либо не принятый MTU,
      * либо не поднявшееся устройство, и различить их снаружи нечем. Названы оба, потому что
      * второе останавливает трафик целиком, а первое — только режет пакеты. */
     if (run_quiet(a2) != 0)
-        fprintf(stderr, LOG_W "%s: устройство не поднялось или не принят MTU %s — хаб будет "
-                        "слушать, а трафик наружу не пойдёт\n", dev, mtu);
+        log_error("%s: device did not come up or MTU %s was refused, the hub will listen but no traffic will go "
+                  "out", dev, mtu);
     /* Маршруты к сетям пиров: без них ядро не знает, что ответы им идут через это
      * устройство, и выход в интернет работал бы только в одну сторону. */
     for (size_t i = 0; i < g_conf.peer_n; i++)
@@ -714,8 +713,7 @@ static void hub_dev_up(const char *dev) {
             /* Названа СЕТЬ, а не только факт: пиров может быть много, и «маршрут не встал»
              * без адреса не говорит, у кого именно связь окажется односторонней. */
             if (run_quiet(r) != 0)
-                fprintf(stderr, LOG_W "%s: маршрут к %s не встал — с этой сетью связь будет "
-                                "в одну сторону\n", dev, pfx);
+                log_warn("%s: route to %s not set, this network will work one way only", dev, pfx);
         }
 }
 
@@ -893,10 +891,8 @@ static void hub_decoy_resolve(void) {
         hints.ai_socktype = SOCK_STREAM;
         int rc = getaddrinfo(g_conf.decoy_sni[i], NULL, &hints, &res);
         if (rc != 0 || !res || !res->ai_addr || res->ai_addrlen < sizeof(struct sockaddr_in)) {
-            fprintf(stderr, LOG_W "прикрытие %s: имя не разрешилось (%s) — по этому имени "
-                                  "отдаём %s:%d, как прежде\n",
-                    g_conf.decoy_sni[i], rc ? gai_strerror(rc) : "нет адреса IPv4",
-                    g_conf.decoy_dest, g_conf.decoy_port);
+            log_warn("decoy %s: name did not resolve (%s), %s:%d is used for it as before", g_conf.decoy_sni[i],
+                     rc ? gai_strerror(rc) : "no IPv4 address", g_conf.decoy_dest, g_conf.decoy_port);
             if (res) freeaddrinfo(res);
             continue;
         }
@@ -908,8 +904,7 @@ static void hub_decoy_resolve(void) {
         g_decoy_map_n++;
         char t[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &sa.sin_addr, t, sizeof(t));
-        fprintf(stderr, LOG_I "прикрытие %s → %s:%d\n", g_conf.decoy_sni[i], t,
-                g_conf.decoy_port);
+        log_info("decoy %s -> %s:%d", g_conf.decoy_sni[i], t, g_conf.decoy_port);
     }
 }
 
@@ -927,8 +922,8 @@ static int decoy_start(struct worker *w, struct sess *s, long long now) {
         unsigned long long held = 0;
         if (xs_ratelog(&w->rl_decoy, now, XS_LOG_EVERY_MS, &held)) {
             char tail[64];
-            fprintf(stderr, LOG_W "неопознанных больше %d одновременно — этому отказываю%s\n",
-                    XSH_DECOY_MAX, xs_held_str(held, tail, sizeof(tail)));
+            log_warn("over %d unrecognized clients at once, this one is refused%s", XSH_DECOY_MAX,
+                     xs_held_str(held, tail, sizeof(tail)));
         }
         return 0;
     }
@@ -1029,9 +1024,8 @@ static int decoy_event(struct worker *w, struct sess *s, short rev, long long no
              * они расходятся, а строка журнала, называющая не тот адрес, хуже отсутствующей.
              * inet_ntop, а не второй inet_ntoa: у того один статический буфер на вызов. */
             inet_ntop(AF_INET, &up, dst, sizeof(dst));
-            fprintf(stderr, LOG_I "неопознанный с %s: отдаю настоящему серверу %s:%d%s\n",
-                    inet_ntoa(in), dst, g_conf.decoy_port,
-                    xs_held_str(held, tail, sizeof(tail)));
+            log_info("unrecognized client %s is passed to the real server %s:%d%s", inet_ntoa(in), dst,
+                     g_conf.decoy_port, xs_held_str(held, tail, sizeof(tail)));
         }
         return 0;
     }
@@ -1163,8 +1157,7 @@ static void hs_step(struct worker *w, struct sess *s, const struct obfs_seg *seg
         if (xs_ratelog(&w->rl_unknown, now, XS_LOG_EVERY_MS, &held)) {
             char fp[12], tail[64];
             xs_key_fp(peer_static, fp);
-            fprintf(stderr, LOG_W "пир %s не описан в конфигурации — отказ%s\n",
-                    fp, xs_held_str(held, tail, sizeof(tail)));
+            log_warn("peer %s is not in the config, refused%s", fp, xs_held_str(held, tail, sizeof(tail)));
         }
         hub_stranger(w, s, now);
         return;
@@ -1183,8 +1176,8 @@ static void hs_step(struct worker *w, struct sess *s, const struct obfs_seg *seg
         unsigned long long held = 0;
         if (xs_ratelog(&w->rl_stamp, now, XS_LOG_EVERY_MS, &held)) {
             char tail[64];
-            fprintf(stderr, LOG_W "пир %zu: метка времени старее прошлой — похоже на повтор%s\n",
-                    (size_t)found + 1, xs_held_str(held, tail, sizeof(tail)));
+            log_warn("peer %zu: timestamp is older than the last one, looks like a replay%s", (size_t)found + 1,
+                     xs_held_str(held, tail, sizeof(tail)));
         }
         /* Повтор записанного msg1 — тоже «не наш», и отвечать на него иначе, чем на прочих
          * неопознанных, значило бы рассказывать прибору, что этот Hello он подобрал правильно.
@@ -1213,7 +1206,7 @@ static void hs_step(struct worker *w, struct sess *s, const struct obfs_seg *seg
     if (own_limit > XSH_MTU_CEIL) own_limit = XSH_MTU_CEIL;
     rc = xs_hs_server_write(&s->hs, own_limit, w->hs, sizeof(w->hs), &on, &s->tx, &s->rx);
     if (rc != 0 || xs_conn_send(&s->conn, 0x18, w->hs, on, 0) != 0) {
-        fprintf(stderr, LOG_W "ответ на рукопожатие не ушёл: %d\n", rc);
+        log_warn("handshake answer not sent: %d", rc);
         sess_free(w, s);
         return;
     }
@@ -1226,7 +1219,7 @@ static void hs_confirm(struct worker *w, struct sess *s, const struct obfs_seg *
                        long long now) {
     size_t used = 0;
     if (xs_hs_server_confirm(&s->hs, &s->rx, seg->payload, seg->plen, &used) != 0) {
-        fprintf(stderr, LOG_W "подтверждение пира не сошлось\n");
+        log_warn("peer confirmation does not match");
         sess_free(w, s);
         return;
     }
@@ -1283,12 +1276,10 @@ static void hs_confirm(struct worker *w, struct sess *s, const struct obfs_seg *
     xs_key_fp(g_conf.peer[s->peer].pub, fp);
     struct in_addr in;
     in.s_addr = s->conn.daddr;
-    fprintf(stderr, LOG_I "пир %s поднялся с %s:%u, MTU %d, шифр %s\n", fp,
-            inet_ntoa(in), s->conn.dport, peer_mtu,
-            s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305");
+    log_info("peer %s is up from %s:%u, MTU %d, cipher %s", fp, inet_ntoa(in), s->conn.dport, peer_mtu,
+             s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305");
     if (peer_mtu && g_conf.mtu && peer_mtu != g_conf.mtu)
-        fprintf(stderr, LOG_W "пир %s: MTU %d против нашего %d — большие пакеты будут "
-                              "пропадать\n", fp, peer_mtu, g_conf.mtu);
+        log_warn("peer %s: MTU %d, ours is %d, large packets will be lost", fp, peer_mtu, g_conf.mtu);
 }
 
 /* Выбрать соединение пира для этого пакета. Соединений у пира может быть несколько (по одному
@@ -1413,8 +1404,8 @@ static void hub_frame(struct worker *w, struct sess *s, const uint8_t *pt, size_
             unsigned long long held = 0;
             if (xs_ratelog(&w->rl_reasm, now, XS_LOG_EVERY_MS, &held)) {
                 char tail[64];
-                fprintf(stderr, LOG_I "пир не собрал %d записей — везу по одному кадру%s\n",
-                        lost, xs_held_str(held, tail, sizeof(tail)));
+                log_info("the peer did not assemble %d records, sending one frame per record%s", lost,
+                         xs_held_str(held, tail, sizeof(tail)));
             }
             return;
         }
@@ -1444,9 +1435,8 @@ static void hub_frame(struct worker *w, struct sess *s, const uint8_t *pt, size_
                 if (xs_ratelog(&w->rl_mtu, now, XS_LOG_EVERY_MS, &held)) {
                     char fp2[12], tail[64];
                     xs_key_fp(g_conf.peer[s->peer >= 0 ? s->peer : 0].pub, fp2);
-                    fprintf(stderr, LOG_W "пир %s: назвал MTU %d — ниже предела %d, оставляю "
-                                          "прежний %d%s\n", fp2, mv, XS_MTU_FLOOR,
-                            was ? was : XS_MTU_DEF, xs_held_str(held, tail, sizeof(tail)));
+                    log_warn("peer %s: MTU %d is under the limit %d, the previous %d stays%s", fp2, mv,
+                             XS_MTU_FLOOR, was ? was : XS_MTU_DEF, xs_held_str(held, tail, sizeof(tail)));
                 }
                 return;
             }
@@ -1457,7 +1447,7 @@ static void hub_frame(struct worker *w, struct sess *s, const uint8_t *pt, size_
             if (XSH_LOAD(s->mtu) != was) {
                 char fp2[12];
                 xs_key_fp(g_conf.peer[s->peer >= 0 ? s->peer : 0].pub, fp2);
-                fprintf(stderr, LOG_I "пир %s: согласован MTU %d\n", fp2, XSH_LOAD(s->mtu));
+                log_info("peer %s: MTU %d agreed", fp2, XSH_LOAD(s->mtu));
             }
             hub_retune_mtu();
         }
@@ -1477,8 +1467,8 @@ static void hub_frame(struct worker *w, struct sess *s, const uint8_t *pt, size_
         if (xs_ratelog(&w->rl_ipv6, now, XS_LOG_EVERY_MS, &held)) {
             char fp2[12], tail[64];
             xs_key_fp(g_conf.peer[s->peer >= 0 ? s->peer : 0].pub, fp2);
-            fprintf(stderr, LOG_W "пир %s: кадр IPv6 — маршрутизации IPv6 в хабе нет, "
-                                  "отброшен%s\n", fp2, xs_held_str(held, tail, sizeof(tail)));
+            log_warn("peer %s: IPv6 frame dropped, the hub does not route IPv6%s", fp2, xs_held_str(held, tail,
+                     sizeof(tail)));
         }
         return;
     }
@@ -1562,9 +1552,8 @@ static struct sess *sess_on_syn(struct worker *w, struct sess *s, const struct o
             struct in_addr in;
             char tail[64];
             in.s_addr = seg->saddr;
-            fprintf(stderr, LOG_W "SYN в сессию, которая уже работает (%s:%u) — сессия не тронута, "
-                                  "проверяю пробой, жив ли её путь%s\n",
-                    inet_ntoa(in), seg->sport, xs_held_str(held, tail, sizeof(tail)));
+            log_warn("SYN for a live session (%s:%u), the session is kept, its path is being probed%s",
+                     inet_ntoa(in), seg->sport, xs_held_str(held, tail, sizeof(tail)));
         }
         return NULL;
     }
@@ -1786,12 +1775,10 @@ static void *worker_loop(void *arg) {
         }
 
         if (w->debug && now - d_last >= 1000) {
-            fprintf(stderr, LOG_I "воркер %d: сегментов %llu, битых %llu, чужих %llu, SYN %llu, "
-                                  "рукопожатий %llu, данных %llu, SYN в живую сессию %llu, "
-                                  "кадров IPv6 %llu, неопознанных к прикрытию %llu, "
-                                  "отказов при полной таблице %llu\n",
-                    w->id, w->d_seg, w->d_bad, w->d_alien, w->d_syn, w->d_hs, w->d_data,
-                    w->d_syn_est, w->d_ipv6, w->d_decoy, w->d_full);
+            log_info("worker %d: segments %llu, broken %llu, foreign %llu, SYN %llu, handshakes %llu, data %llu, "
+                     "SYN for a live session %llu, IPv6 frames %llu, passed to decoy %llu, refused on a full "
+                     "table %llu", w->id, w->d_seg, w->d_bad, w->d_alien, w->d_syn, w->d_hs, w->d_data,
+                     w->d_syn_est, w->d_ipv6, w->d_decoy, w->d_full);
             d_last = now;
         }
 
@@ -1846,9 +1833,8 @@ static void *worker_loop(void *arg) {
                     if (s->peer >= 0) xs_key_fp(g_conf.peer[s->peer].pub, fp);
                     struct in_addr in;
                     in.s_addr = s->conn.daddr;
-                    fprintf(stderr, LOG_I "пир %s: точка %s:%u не ответила на пробу — снимаю её "
-                                          "слот сразу, без ожидания простоя\n",
-                            fp, inet_ntoa(in), s->conn.dport);
+                    log_info("peer %s: endpoint %s:%u did not answer the probe, its slot is freed at once", fp,
+                             inet_ntoa(in), s->conn.dport);
                     if (s->peer >= 0 && s->conn_id >= 0) {
                         pthread_mutex_lock(&g_ctl);
                         if (g_peer_sess[s->peer][s->conn_id] == (int16_t)i)
@@ -2100,7 +2086,7 @@ static int v2_hub(struct tun_dev *tun) {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_conf.listen_port) };
     if (bind(l, (void *)&a, sizeof(a)) || listen(l, 128) ||
         socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, v2_ready)) {
-        perror("xsteer 2");
+        log_error("xsteer 2: %s", strerror(errno));
         close(l);
         return 1;
     }
@@ -2194,7 +2180,7 @@ int cmd_xsteer_hub(const char *conf_path) {
      * доступ ОДНОГО пира. */
     if (xs_conf_load_any(path, XS_ROLE_HUB, &g_conf, &g_sec, NULL, 0, NULL,
                          err, sizeof(err)) != 0) {
-        fprintf(stderr, LOG_W "%s\n", err);
+        log_error("%s", log_ascii(err, "bad hub config, run 'steer xsteer-check --config FILE' for the reason"));
         return 2;
     }
     if (g_conf.device[0])
@@ -2206,8 +2192,8 @@ int cmd_xsteer_hub(const char *conf_path) {
     int debug = getenv("STEER_XS_DEBUG") != NULL;
     g_compat = getenv("STEER_XS_COMPAT") != NULL;
     if (g_compat)
-        fprintf(stderr, LOG_I "STEER_XS_COMPAT: везу по одному кадру в записи — формат предыдущей "
-                              "версии, для пиров, которые ещё не обновлены\n");
+        log_info("STEER_XS_COMPAT: one frame per record, the format of the previous version for peers that are "
+                 "not updated");
 
     /* ---- воркеры ---------------------------------------------------------- */
     /* СКОЛЬКО ПОТОКОВ, и почему не «по числу ядер».
@@ -2252,24 +2238,22 @@ int cmd_xsteer_hub(const char *conf_path) {
         const struct xs_trust *t = &g_conf.trust;
         if (xc_x25519_public(g_sec.priv, pub) ||
             xs_cert_verify(t, t->chain, t->chain_n, pub, 1, 0, (uint64_t)time(NULL), &me)) {
-            fprintf(stderr, LOG_W "нужен действующий сертификат хаба\n");
+            log_error("a valid hub certificate is needed");
             return 2;
         }
         if (!strcmp(g_conf.transport, "quic")) {
-            fprintf(stderr, LOG_W "серверная сборка поддерживает xsteer 2 по TCP\n");
+            log_error("the server build supports xsteer 2 over TCP");
             return 2;
         }
         n = 1;
     }
     int nq = tun_open(tq, n, dev);
     if (nq < 0) {
-        fprintf(stderr, LOG_W "нет /dev/net/tun (на LXC и OpenVZ его часто нет вовсе) — "
-                              "хаб не может отдавать трафик наружу\n");
+        log_error("no /dev/net/tun (often missing on LXC and OpenVZ), the hub cannot pass traffic out");
         return 1;
     }
     if (nq < n)
-        fprintf(stderr, LOG_I "очередей TUN дали %d на %d воркеров — часть будет делить очередь\n",
-                nq, n);
+        log_info("%d TUN queues for %d workers, some will share a queue", nq, n);
 
     /* TUN переводится в НЕБЛОКИРУЮЩИЙ режим, и это не тонкая настройка, а условие
      * работоспособности. Пакеты читаются пачкой, до XS*_BATCH за одно событие poll: на
@@ -2290,8 +2274,7 @@ int cmd_xsteer_hub(const char *conf_path) {
     if (g_conf.trust.enabled) return v2_hub(tq);
     int per = hub_sess_table(n, g_conf.peer_n);
     if (per < 0) {
-        fprintf(stderr, LOG_W "нет памяти под таблицу сессий (%zu пиров, %d воркеров)\n",
-                g_conf.peer_n, n);
+        log_error("out of memory for the session table (%zu peers, %d workers)", g_conf.peer_n, n);
         return 1;
     }
     for (int i = 0; i < n; i++) {
@@ -2308,7 +2291,7 @@ int cmd_xsteer_hub(const char *conf_path) {
         /* Свой сырой сокет с раскладкой. Приём — БЕЗ connect: пиров много и заранее они
          * неизвестны; отвечает каждой свой сокет сессии. */
         w->rx = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
-        if (w->rx < 0) { perror("steer: raw"); return 1; }
+        if (w->rx < 0) { log_error("raw socket: %s", strerror(errno)); return 1; }
         int fl = fcntl(w->rx, F_GETFL, 0);
         fcntl(w->rx, F_SETFL, fl | O_NONBLOCK);
         int rcvbuf = 1 << 20;
@@ -2322,12 +2305,11 @@ int cmd_xsteer_hub(const char *conf_path) {
     }
 
     if (obfs_guard_up('x', "hub", NULL, g_conf.listen_port, 1) != 0)
-        fprintf(stderr, LOG_W "правило против RST не встало: если порт %d не закрыт политикой "
-                              "firewall, ядро будет рвать сессии\n", g_conf.listen_port);
+        log_warn("the rule against RST is not set: unless port %d is closed by the firewall policy, the kernel "
+                 "will break sessions", g_conf.listen_port);
 
-    fprintf(stderr, LOG_I "слушаю поддельный TCP :%d, пиров %zu, устройство %s, воркеров %d "
-                          "(по %d сессий)\n",
-            g_conf.listen_port, g_conf.peer_n, dev, n, per);
+    log_info("listening for fake TCP on :%d, %zu peers, device %s, %d workers (%d sessions each)",
+             g_conf.listen_port, g_conf.peer_n, dev, n, per);
     /* Имена прикрытия разрешаются ЗДЕСЬ — при подъёме, до создания потоков и до первого
      * прохода цикла. Позже это сделать негде: в цикле воркера нет ни одного блокирующего
      * вызова, а getaddrinfo — именно он. */
@@ -2336,21 +2318,19 @@ int cmd_xsteer_hub(const char *conf_path) {
      * нельзя узнать из журнала, проверяется только зондированием собственного порта. */
     switch (g_conf.decoy) {
     case XS_DECOY_SILENT:
-        fprintf(stderr, LOG_I "неопознанным: не отвечать (отличимо: открытый порт, замолчавший "
-                              "на ClientHello)\n");
+        log_info("unrecognized clients: no answer (can be told apart: an open port silent after ClientHello)");
         break;
     case XS_DECOY_RESET:
-        fprintf(stderr, LOG_I "неопознанным: RST\n");
+        log_info("unrecognized clients: RST");
         break;
     case XS_DECOY_PROXY:
-        fprintf(stderr, LOG_I "неопознанным: отдавать настоящему серверу %s:%d (не больше %d "
-                              "одновременно), имён прикрытия разрешено %d из %zu\n",
-                g_conf.decoy_dest, g_conf.decoy_port, XSH_DECOY_MAX, g_decoy_map_n,
-                g_conf.decoy_sni_n);
+        log_info("unrecognized clients: passed to the real server %s:%d (up to %d at once), %d of %zu decoy "
+                 "names resolved", g_conf.decoy_dest, g_conf.decoy_port, XSH_DECOY_MAX, g_decoy_map_n,
+                 g_conf.decoy_sni_n);
         break;
     default:
-        fprintf(stderr, LOG_I "неопознанным: фатальное оповещение TLS (отличимо от настоящего "
-                              "сервера с сертификатом; см. Decoy в конфигурации)\n");
+        log_info("unrecognized clients: fatal TLS alert (can be told apart from a real server with a "
+                 "certificate, see Decoy in the config)");
         break;
     }
 
@@ -2359,7 +2339,7 @@ int cmd_xsteer_hub(const char *conf_path) {
     pthread_t th[XSH_WORKERS_MAX];
     for (int i = 1; i < n; i++)
         if (xs_thread(&th[i], worker_loop, &g_w[i]) != 0) {
-            fprintf(stderr, LOG_W "поток %d не создался: работаем меньшим числом\n", i);
+            log_warn("thread %d not created, working with fewer", i);
             g_w[i].rx = -1;
         }
     worker_loop(&g_w[0]);

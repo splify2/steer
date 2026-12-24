@@ -2,6 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "jsonr.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SPEC
 
 /* ---- a JSON reader small enough to audit ---------------------------------- */
 /* Deliberately not a general parser: it walks the document the shape of the spec
@@ -48,8 +51,7 @@ static size_t js_uesc(const char **pp, char out[4]) {
         if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); used = 11; }
     }
     if (cp < 0x20 || (cp >= 0xD800 && cp <= 0xDFFF)) {
-        fprintf(stderr, "steer[warn] spec: \\%.5s в строке не раскодирован и прочитан как есть — "
-                "запишите вместо него сам знак\n", p);
+        log_warn("\\%.5s in a string cannot be decoded and is kept as is, write the character itself", p);
         return 0;
     }
     size_t k;

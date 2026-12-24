@@ -48,6 +48,9 @@
 #include "torrent.h"
 #include "jsonw.h"
 #include "rtnl.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PLUGIN
 
 extern const struct cli_cmd *cli_lookup(const char *name) __attribute__((weak));
 
@@ -2033,7 +2036,8 @@ int plugin_kind_helper(const struct plugin_kind *pk, const struct spec *sp, cons
     for (size_t i = 0; i < n; i++) {
         char *a = subst(pl, sp, o, NULL, pk->helper_argv_set ? pk->helper.argv[i] : DEF[i], why, sizeof(why));
         if (!a) {
-            fprintf(stderr, "steer[warn] плагин %s: помощник %s: %s\n", pl->id, o->name, why);
+            log_error("%s: helper of output %s cannot start: %s", pl->id, o->name, log_ascii(why, "bad "
+                      "substitution in the manifest arguments"));
             return -1;
         }
         int rc = kind_helper_arg(h, a);
@@ -2102,7 +2106,8 @@ int plugin_svc_helper(const struct plugin_svc *sv, const struct spec *sp, struct
     for (size_t i = 0; i < sv->run.argc; i++) {
         char *a = subst(pl, sp, NULL, NULL, sv->run.argv[i], why, sizeof(why));
         if (!a) {
-            fprintf(stderr, "steer[warn] плагин %s: служба %s: %s\n", pl->id, sv->name, why);
+            log_error("%s: service %s cannot start: %s", pl->id, sv->name, log_ascii(why, "bad substitution in "
+                      "the manifest arguments"));
             return -1;
         }
         /* Слова с выданными ресурсами ({queue0}, {mark}) входят в подпись: сменился номер — служба перезапускается. */

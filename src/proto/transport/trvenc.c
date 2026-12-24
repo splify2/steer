@@ -48,6 +48,9 @@
 #include "reality.h"
 #include "vencp.h"
 #include "wipe.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 #define REC_MAX_DATA 8192              /* данных в записи при отправке (как у Xray: без второго copy у пира) */
 #define REC_MAX_LEN  16640             /* длина тела записи, допустимая при приёме */
@@ -371,10 +374,9 @@ int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s)
     unsigned char t_pfs[64], t_tk[16];
     const int zrtt = c.zero_rtt && tk_get(e->tk_id, t_pfs, t_tk);
     if (getenv("STEER_VENC_TRACE"))
-        fprintf(stderr, "steer[venc]: %s, режим %s, ключей %u, шифр %s\n",
-                zrtt ? "0-RTT по билету" : "полное рукопожатие",
-                c.xor_mode == 2 ? "random" : c.xor_mode == 1 ? "xorpub" : "native", c.nkeys,
-                e->use_aes ? "AES-256-GCM" : "ChaCha20-Poly1305");
+        log_trace("VLESS encryption: %s, mode %s, keys %u, cipher %s", zrtt ? "0-RTT with a ticket" : "full "
+                  "handshake", c.xor_mode == 2 ? "random" : c.xor_mode == 1 ? "xorpub" : "native", c.nkeys,
+                  e->use_aes ? "AES-256-GCM" : "ChaCha20-Poly1305");
 
     const size_t pfs_n = 18 + 1184 + 32 + 16;              /* 1250 */
     size_t plens[VENC_MAX_PAD], nl = 0, ng = 0;

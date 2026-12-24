@@ -51,6 +51,10 @@
 #include <sys/types.h>
 #include "spsc.h"
 #include <sys/syscall.h>
+#include "log.h"
+#include "../proto/whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 /* Ожидание с точностью до микросекунды (epoll_pwait2, Linux 5.11+). Ядро без вызова отвечает ENOSYS
  * один раз — дальше прежнее ожидание в миллисекундах, округлённых вверх (ms). */
 static int ep_wait_us(int ep, struct epoll_event *evs, int n, long us, int ms) {
@@ -78,23 +82,7 @@ static int ep_wait_us(int ep, struct epoll_event *evs, int n, long us, int ms) {
 #include "monotime.h"
 #include "tcpidle.h"
 
-/* ---- журнал с уровнем --------------------------------------------------------
- *
- * Формат: `steer[warn] tunnel: …`. Уровень идёт РОВНО в этом виде и первым — это контракт с
- * интерфейсом, а не украшение. Прежде все строки уходили в stderr, procd помечал их как
- * daemon.err, и «поток не открылся» стояло рядом с «узлов 26» одинаково красным: интерфейс не
- * мог их различить, а человек не мог понять, на что смотреть.
- *
- * Разбирать прозу движка интерфейсу нельзя — формулировки меняются, и разбор молча отваливается.
- * Поэтому уровень выделен в отдельное поле фиксированной формы: меняться будет текст, а не
- * префикс.
- *
- * Уровни всего два. `warn` — то, из-за чего трафик пошёл не так или не пошёл вовсе. `info` —
- * то, что случилось при штатной работе. Третий уровень («ошибка») не нужен: процесс, которому
- * совсем плохо, завершается с ненулевым кодом, и это видно иначе.
- */
-#define LOG_W  "steer[warn] tunnel: "
-#define LOG_I  "steer[info] tunnel: "
+/* Журнал — src/lib/log.h. */
 
 /* Политика нового потока у хоста — см. stack.h. */
 static stack_flow_filter_fn g_flow_filter;
@@ -391,7 +379,7 @@ static int klisten_open(void) {
             setsockopt(lfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle) ||
             setsockopt(lfd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval) ||
             setsockopt(lfd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms))
-            fprintf(stderr, LOG_W "не удалось настроить проверку TCP клиентов: %s\n", strerror(errno));
+            log_warn("cannot set up TCP checks of clients: %s", strerror(errno));
         if (setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 ||
             setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0 ||
             (v6 && setsockopt(lfd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0) ||
@@ -994,13 +982,10 @@ static uint64_t now_ns(void) {
 static void stats_dump(uint64_t window_ns) {
     double s = (double)window_ns / 1e9;
     if (s <= 0) return;
-    fprintf(stderr,
-            "tun-stats[%d]: %.1f МБ/с | циклов %.0f/с | poll %.0f%% | чтений у сервера %.0f/с "
-            "(по %.1f КБ) | записей в TUN %.0f/с (%.0f мкс) | ждали клиента %.0f/с | "
-            "предел чтения %.0f/с | соединений %u | потеряно датаграмм %.0f/с | "
-            "чтение у сервера %.0f%% | разбор из TUN %.0f%% | чтение из TUN %.0f%% | "
-            "из кольца всего %llu | не у владельца всего %llu | кадров TUN брошено всего %llu | "
-            "TCP из TUN сброшено всего %llu\n",
+    log_trace("tun-stats[%d]: %.1f MB/s | loops %.0f/s | poll %.0f%% | server reads %.0f/s (%.1f KB each) | "
+            "TUN writes %.0f/s (%.0f us) | waited for the client %.0f/s | read limit %.0f/s | conns %u | "
+            "datagrams lost %.0f/s | server read %.0f%% | TUN parse %.0f%% | TUN read %.0f%% | "
+            "from the ring %llu | not the owner %llu | TUN frames dropped %llu | TCP from TUN reset %llu",
             g_worker,
             (double)g_st.rec_bytes / s / 1048576.0,
             (double)g_st.iters / s,
@@ -1023,7 +1008,7 @@ static void stats_dump(uint64_t window_ns) {
 /* Диагностика включается переменной окружения: в обычной работе поток пакетов заливает
  * лог, а при разборе «почему соединение не встаёт» видеть каждый шаг необходимо. */
 static int g_trace;
-#define TR(...) do { if (g_trace) fprintf(stderr, "tun: " __VA_ARGS__); } while (0)
+#define TR(...) do { if (g_trace) log_trace("tun: " __VA_ARGS__); } while (0)
 
 /* ---- пул установщиков ------------------------------------------------------
  *
@@ -1469,10 +1454,9 @@ static int mem_room(const struct flow_key *k, size_t add_bytes) {
         if (now - __atomic_load_n(&said, __ATOMIC_RELAXED) >= 10) {
             __atomic_store_n(&said, now, __ATOMIC_RELAXED);
             char a[INET6_ADDRSTRLEN];
-            fprintf(stderr, LOG_W "память туннеля на пределе: занято %zu КиБ из %zu — соединения, чей клиент "
-                            "не забирает данные (например, у %s), не читают у узла, пока клиент не разгребёт своё; "
-                            "отказов в росте кольца всего %llu\n",
-                    used, g_lim.mem_budget_kib, src_str(k, a, sizeof(a)), tot);
+            log_warn("tunnel memory is at its limit: %zu KiB of %zu in use; connections whose client does not "
+                     "take its data (for example %s) stop reading from the node until it does; %llu refusals to "
+                     "grow a buffer in total", used, g_lim.mem_budget_kib, src_str(k, a, sizeof(a)), tot);
         }
     }
     return ok;
@@ -1548,14 +1532,13 @@ static int conn_mem_open(struct conn *c, int udp) {
     if (g_now_s - said >= 5) {
         said = g_now_s;
         char a[INET6_ADDRSTRLEN];
-        const char *reason = limit == MEM_SOURCE ? "лимит одного клиента" :
-                             limit == MEM_PROCESS ? "общий лимит" : "нет памяти для учёта клиентов";
-        fprintf(stderr, LOG_W "память туннеля: %s, новому потоку нужно %zu КиБ; "
-                        "всего занято %zu КиБ из %zu (новые — до %zu), у %s — %zu КиБ "
-                        "из доли %zu (новые — до %zu) — %s отклонено (%s); всего отклонено %llu\n",
-                reason, denial.needed, denial.process, g_lim.mem_budget_kib, g_lim.mem_budget_kib / 4 * 3,
-                src_str(&c->key, a, sizeof(a)), denial.source, g_lim.mem_src_kib, g_lim.mem_src_kib / 4 * 3,
-                udp ? "новый поток UDP" : "новое соединение", udp ? "ICMP" : "RST", tot);
+        const char *reason = limit == MEM_SOURCE ? "limit of one client" :
+                             limit == MEM_PROCESS ? "common limit" : "out of memory for client accounting";
+        log_warn("tunnel memory: %s, a new flow needs %zu KiB; %zu KiB of %zu in use (new flows up to %zu), %s "
+                 "has %zu KiB of its share %zu (new flows up to %zu); %s, %llu in total", reason, denial.needed,
+                 denial.process, g_lim.mem_budget_kib, g_lim.mem_budget_kib / 4 * 3, src_str(&c->key, a,
+                 sizeof(a)), denial.source, g_lim.mem_src_kib, g_lim.mem_src_kib / 4 * 3, udp ? "new UDP flow "
+                 "refused with ICMP" : "new connection refused with RST", tot);
     }
     return -1;
 }
@@ -1623,9 +1606,8 @@ static int connect_timed(void *sess) {
         time_t now = time(NULL);
         if (now - __atomic_load_n(&said, __ATOMIC_RELAXED) >= 10) {
             __atomic_store_n(&said, now, __ATOMIC_RELAXED);
-            fprintf(stderr, LOG_W "рукопожатие с узлом %s не уложилось в %d мс — связь закрыта (узел или посредник "
-                            "отдаёт ответ по капле); всего %llu\n",
-                    session_peer(sess), CONNECT_TOTAL_MS, tot);
+            log_warn("handshake with node %s took longer than %d ms, connection closed (the node or a middlebox "
+                     "answers too slowly), %llu in total", session_peer(sess), CONNECT_TOTAL_MS, tot);
         }
         rc = STACK_RC_HSDEADLINE;
     }
@@ -1743,8 +1725,8 @@ static int connq_push(const struct connjob *j) {
             static time_t said;
             if (g_now_s - said >= 5) {
                 said = g_now_s;
-                fprintf(stderr, LOG_W "потоки установки соединений не создаются (%s) — "
-                                "новые соединения через туннель отклоняются\n", strerror(err));
+                log_error("connect threads cannot be created (%s), new connections through the tunnel are "
+                          "refused", strerror(err));
             }
             pthread_mutex_unlock(&g_cq.mu);
             return -2;
@@ -1950,7 +1932,7 @@ static int connq_release(struct conn *base) {
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
-    fprintf(stderr, LOG_W "установщик не доложил за 15 с, таблица не освобождается\n");
+    log_warn("a connect thread did not finish in 15 s, the connection table is not freed");
     return -1;
 }
 
@@ -1973,11 +1955,10 @@ static int conn_submit(struct conn *c) {
         if (g_now_s - said >= 5) {
             said = g_now_s;
             char a[INET6_ADDRSTRLEN];
-            fprintf(stderr, LOG_W "%s от %s: заявок на установку %s у источника %u (предел %u на источник, %u на "
-                            "процесс) — %s; всего отклонено %llu\n",
-                    c->is_udp ? "новый поток UDP отклонён" : "новое соединение отклонено",
-                    src_str(&c->key, a, sizeof(a)), c->is_udp ? "UDP" : "TCP", have, g_lim.pend_src_max,
-                    g_lim.pend_max, c->is_udp ? "клиенту ICMP «порт недоступен»" : "клиенту RST", tot);
+            log_warn("%s from %s: the source has %u of %s connecting (limit %u per source, %u per process), %llu "
+                     "refused in total", c->is_udp ? "new UDP flow refused with ICMP" : "new connection refused "
+                     "with RST", src_str(&c->key, a, sizeof(a)), have, c->is_udp ? "UDP" : "TCP",
+                     g_lim.pend_src_max, g_lim.pend_max, tot);
         }
         return -3;
     }
@@ -2091,10 +2072,27 @@ static int conn_table_init(void) {
     return 0;
 }
 
+/* ЖУРНАЛ СОЕДИНЕНИЙ (DEBUG): открыто, связь с узлом готова, закрыто — почему, сколько байт и сколько
+ * прожило. Счётчики лежат отдельной таблицей этого потока, которая появляется с первым соединением при
+ * включённом DEBUG: горячая запись conn не растёт, а при выключенном цена — сравнение номера с нулём. Адреса
+ * клиента и назначения — только на этом уровне. */
+struct conn_log { uint64_t t0, up, down; };
+static __thread struct conn_log *g_clog;
+static __thread size_t g_clog_n;
+static __thread const char *g_close_why;       /* причина ближайшего conn_drop; NULL — из состояния */
+
+static inline struct conn_log *conn_log_of(const struct conn *c) {
+    size_t i = (size_t)(c - g_conns);
+    return i < g_clog_n && g_clog[i].t0 ? &g_clog[i] : NULL;
+}
+
 /* Вернуть таблицы потока системе. Только когда установщики отпущены (connq_release вернул 0):
  * иначе они писали бы в снятое отображение. */
 static void conn_table_free(void) {
     if (!g_conns) return;
+    free(g_clog);
+    g_clog = NULL;
+    g_clog_n = 0;
     munmap(g_tab_base, g_tables_len);
     free(g_bucket);
     free(g_tab_sess_use);
@@ -2352,8 +2350,8 @@ static struct conn *conn_new(const struct tun_dev *tun) {
         static __thread time_t said;
         if (now != said && now - said >= 2) {
             said = now;
-            fprintf(stderr, LOG_W "все %zu соединений потока заняты и активны, новые "
-                            "отклоняются — потолок слотов (адресное пространство или память)\n", g_nslots);
+            log_warn("all %zu connections of this thread are busy, new ones are refused (slot limit: address "
+                     "space or memory)", g_nslots);
         }
         return NULL;
     }
@@ -2373,9 +2371,10 @@ static struct conn *conn_new(const struct tun_dev *tun) {
     static __thread time_t said_evict;
     if (now - said_evict >= 10) {
         said_evict = now;
-        fprintf(stderr, LOG_W "таблица на потолке (%zu слотов), убираю простаивающее "
-                        "(молчало %lu с)\n", g_nslots, (unsigned long)(now - old->last));
+        log_warn("connection table is full (%zu slots), dropping an idle one (silent for %lu s)", g_nslots,
+                 (unsigned long)(now - old->last));
     }
+    g_close_why = "evicted, the table is full";
     conn_drop(old);
     /* conn_drop вернул слот в список свободных — забираем его оттуда же, а не по прежнему
      * указателю. Иначе слот остался бы и у нас, и в списке, и следующий SYN получил бы
@@ -2384,10 +2383,48 @@ static struct conn *conn_new(const struct tun_dev *tun) {
     return &g_conns[g_freelist[--g_free_n]];
 }
 
+__attribute__((cold)) static void conn_log_open(const struct conn *c, const struct flow_key *k) {
+    size_t i = (size_t)(c - g_conns);
+    if (i >= g_clog_n) {
+        size_t n = (i | 255) + 1;
+        struct conn_log *p = realloc(g_clog, n * sizeof(*p));
+        if (!p) return;
+        memset(p + g_clog_n, 0, (n - g_clog_n) * sizeof(*p));
+        g_clog = p;
+        g_clog_n = n;
+    }
+    char s[INET6_ADDRSTRLEN] = "?", d[INET6_ADDRSTRLEN] = "?";
+    inet_ntop(k->v6 ? AF_INET6 : AF_INET, flow_src_bytes(k), s, sizeof(s));
+    inet_ntop(k->v6 ? AF_INET6 : AF_INET, flow_dst_bytes(k), d, sizeof(d));
+    g_clog[i] = (struct conn_log){ .t0 = now_ns() };
+    log_debug("#%d.%zu %s %s:%u -> %s:%u: open", g_worker, i, c->is_udp ? "udp" : "tcp", s, k->sport, d, k->dport);
+}
+
+__attribute__((cold)) static void conn_log_up(const struct conn *c, int spare) {
+    const struct conn_log *l = conn_log_of(c);
+    if (l) log_debug("#%d.%zu connected through node %s in %llu ms%s", g_worker, (size_t)(c - g_conns), session_peer(SESS(c)),
+                     (unsigned long long)((now_ns() - l->t0) / 1000000), spare ? " (spare session)" : "");
+}
+
+__attribute__((cold)) static void conn_log_close(const struct conn *c) {
+    struct conn_log *l = conn_log_of(c);
+    if (!l) return;
+    const char *why = g_close_why ? g_close_why
+                    : c->client_gone ? "reset by the client"
+                    : c->aborted ? "node connection lost"
+                    : c->srv_closed ? c->client_fin ? "finished" : "closed by the node"
+                    : "broken";
+    log_debug("#%d.%zu closed: %s; up %llu bytes, down %llu bytes, %llu ms", g_worker, (size_t)(c - g_conns), why,
+              (unsigned long long)l->up, (unsigned long long)l->down, (unsigned long long)((now_ns() - l->t0) / 1000000));
+    l->t0 = 0;
+}
+
 /* Освободить слот. Из epoll дескриптор уходит сам при close — отдельного epoll_ctl не
  * нужно, и делать его после close значило бы ходить в ядро с закрытым номером. */
 static void conn_drop(struct conn *c) {
-    TR("закрываю conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
+    if ((size_t)(c - g_conns) < g_clog_n) conn_log_close(c);
+    g_close_why = NULL;
+    TR("closing conn#%ld fd=%d", (long)(c - g_conns), c->fd);
     /* Доля источника и бюджет — до затирания записи: ключ источника нужен обоим. */
     pend_release(c);
     if (c->mem_kib) conn_charge(c, 0, NULL);
@@ -2493,6 +2530,7 @@ static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
         }
         c->path_ms = g_path_ms;
         c->sent_any = 1;
+        if (g_clog_n && conn_log_of(c)) conn_log_of(c)->up += n;
     }
     return sr;
 }
@@ -2785,7 +2823,7 @@ static int emit_dgram(void *arg, const unsigned char *p, size_t n) {
                        : udp_write_to_client(e->tun, from4, c->key.src, fport, c->key.sport,
                                              p, n, ip_id_next());
     if (wr != 0) return -1;
-    TR("клиенту датаграмма %zu байт\n", n);
+    TR("datagram of %zu bytes to the client", n);
     /* Метка времени двигается на КАЖДОЙ датаграмме, а не только на пакетах клиента:
      * поток, по которому идёт только приём (а таких у UDP полно — те же обновления от
      * игрового сервера), иначе убрали бы по простою прямо во время работы. */
@@ -2865,7 +2903,7 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
     size_t got = 0;
     *rx_n = 0;
     void *s = SESS(c);
-    TR("чтение conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
+    TR("reading conn#%ld fd=%d", (long)(c - g_conns), c->fd);
     uint64_t r0 = g_stats ? now_ns() : 0;
     const unsigned char *rx = buf;
     g_rx_eagain = 0;
@@ -2875,18 +2913,19 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
     *rx_n = got;
     if (g_stats) g_st.recv_ns += now_ns() - r0;
     g_rx_total += got;
+    if (g_clog_n && conn_log_of(c)) conn_log_of(c)->down += got;
     if (g_stats && got) { g_st.recs++; g_st.rec_bytes += got; }
     if (rc) {
         if (rc == DIAL_READ_ABORTED && !c->is_udp) c->aborted = 1;
-        TR("чтение от сервера: rc=%d\n", rc);
+        TR("read from the server: rc=%d", rc);
         return rc;
     }
     /* Ноль байт — законно: приехал служебный кадр HTTP/2, данных пока нет. Принять это за
      * конец потока значило бы разрывать соединение на первом же SETTINGS. */
-    if (!got) { TR("служебный кадр, данных нет\n"); return 0; }
+    if (!got) { TR("service frame, no data"); return 0; }
     c->path_ms = g_path_ms;
     c->resume_check = 0;
-    TR("от сервера %zu байт\n", got);
+    TR("%zu bytes from the server", got);
 
     /* Разбор — заголовок ответа, обёртки, сборка датаграмм — у дайлера. Нагрузку он отдаёт
      * сразу, кусок за куском, а не складывает в общий буфер: складывать было незачем — всё
@@ -2902,8 +2941,8 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
             c->aborted = 1;
             if (g_now_s - said >= 10) {
                 said = g_now_s;
-                fprintf(stderr, LOG_W "conn#%ld: данные узла не переданы клиенту (дайлер %s) — "
-                        "соединение сброшено\n", (long)(c - g_conns), g_dl->ops->name);
+                log_warn("#%ld: node data was not passed to the client (dialer %s), connection reset",
+                         (long)(c - g_conns), g_dl->ops->name);
             }
         }
         return -1;
@@ -2919,13 +2958,13 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
         g_overemit++;
         if (g_now_s - said >= 10) {
             said = g_now_s;
-            fprintf(stderr, LOG_W "дайлер %s отдал за проход %zu байт при запасе %d — нарушен договор "
-                    "dialer.h (deliver), кольцо повтора может не вместить\n",
-                    g_dl->ops->name, e.total, (int)CLIENT_ROOM_RESERVE);
+            log_error("dialer %s delivered %zu bytes in one pass, the reserve is %d: dialer.h contract is "
+                      "broken, the replay buffer may overflow", g_dl->ops->name, e.total,
+                      (int)CLIENT_ROOM_RESERVE);
         }
     }
-    if (!e.total) { TR("после разбора данных нет\n"); return 0; }
-    TR("клиенту %zu байт\n", e.total);
+    if (!e.total) { TR("no data after parsing"); return 0; }
+    TR("%zu bytes to the client", e.total);
     return 0;
 }
 
@@ -3002,9 +3041,8 @@ static void defrag_say(const char *why) {
     static __thread uint64_t said;
     if (g_now_ns - said < 10000000000ull && said) return;
     said = g_now_ns ? g_now_ns : 1;
-    fprintf(stderr, LOG_W "фрагменты UDP: датаграмма потеряна (%s); всего потеряно: наложение %lu, "
-            "брак %lu, срок %lu, вытеснено %lu, собрано %lu\n", why, g_dfs.overlap, g_dfs.bad,
-            g_dfs.expired, g_dfs.evicted, g_dfs.done);
+    log_warn("UDP fragments: datagram lost (%s); lost in total: overlap %lu, bad %lu, expired %lu, evicted %lu; "
+             "assembled %lu", why, g_dfs.overlap, g_dfs.bad, g_dfs.expired, g_dfs.evicted, g_dfs.done);
 }
 
 static void frag_free(int i) { free(g_frag[i]); g_frag[i] = NULL; }
@@ -3015,7 +3053,7 @@ static void frag_expire(void) {
         if (g_frag[i] && g_now_ns - g_frag[i]->at > DEFRAG_TTL_NS) {
             frag_free(i);
             g_dfs.expired++;
-            defrag_say("срок сборки 30 с вышел");
+            defrag_say("not assembled in 30 s");
         }
 }
 
@@ -3075,7 +3113,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
         (!more && off + len < 8)) {
         if (si >= 0) frag_free(si);
         g_dfs.bad++;
-        defrag_say("фрагмент неправильной длины или за пределом");
+        defrag_say("bad fragment length or over the limit");
         return 0;
     }
 
@@ -3088,7 +3126,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
                 if (g_frag[i]->at < g_frag[si]->at) si = i;
             frag_free(si);
             g_dfs.evicted++;
-            defrag_say("все 16 слотов сборки заняты, вытеснена самая старая");
+            defrag_say("all 16 assembly slots are busy, the oldest is evicted");
         }
         g_frag[si] = calloc(1, sizeof(struct frag_slot));
         if (!g_frag[si]) return 0;                   /* памяти нет — датаграммы нет */
@@ -3138,7 +3176,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
     if (udp_len != s->total || asm_total > out_cap) {
         frag_free(si);
         g_dfs.bad++;
-        defrag_say("длина в заголовке UDP не равна собранной");
+        defrag_say("length in the UDP header differs from the assembled one");
         return 0;
     }
     memset(out, 0, iph);
@@ -3169,7 +3207,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
 overlap:
     frag_free(si);
     g_dfs.overlap++;
-    defrag_say("фрагменты накладываются");
+    defrag_say("fragments overlap");
     return 0;
 }
 
@@ -3229,8 +3267,8 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         static __thread time_t said_big;
         if (g_now_s - said_big >= 10) {
             said_big = g_now_s;
-            fprintf(stderr, LOG_W "датаграмма UDP %zu байт больше предела протокола %s (%zu) — отброшена; "
-                            "всего отброшено %llu\n", dn, g_dl->ops->name, dlim, tot);
+            log_warn("UDP datagram of %zu bytes is over the limit of %s (%zu), dropped, %llu in total", dn,
+                     g_dl->ops->name, dlim, tot);
         }
         return;
     }
@@ -3257,7 +3295,7 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
     if (!c) {
         if (flow_rejected(k, 1)) {
             udp_refuse(tun, pkt, n);
-            TR("поток UDP отвергнут политикой хоста\n");
+            TR("UDP flow refused by the host policy");
             return;
         }
         c = conn_new(tun);
@@ -3272,9 +3310,11 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         c->fd = -1;
         c->aux = -1;
         conn_link(c);                               /* после ключа: хэш считается по нему */
+        if (log_debug_on()) conn_log_open(c, k);
         c->last = g_now_s;
         /* Бюджет памяти туннеля: сессия потока берётся только если он даёт (conn_mem_open назвал отказ). */
         if (conn_mem_open(c, 1) != 0) {
+            g_close_why = "refused, tunnel memory limit";
             conn_drop(c);
             udp_refuse(tun, pkt, n);
             return;
@@ -3292,10 +3332,11 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
             c->fd = g_dl->ops->fd(SESS(c));
             conn_live(c);
             node_sock_silence(c->fd);
-            TR("UDP: взята запасная сессия\n");
+            TR("UDP: spare session taken");
+            if (g_clog_n) conn_log_up(c, 1);
         } else if ((qr = conn_submit(c)) == 0) {
             c->pending = 1;
-            TR("UDP: заявка установщику\n");
+            TR("UDP: queued for a connect thread");
         } else {
             /* Заявка не встала в очередь (нет памяти). Сказать об этом надо: снаружи это выглядит как
              * «QUIC не работает через туннель». Отказ -2 (нет установщиков) connq_push назвал сам, -3 (доля
@@ -3303,8 +3344,7 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
             static __thread time_t said_q;
             if (qr == -1 && g_now_s - said_q >= 5) {
                 said_q = g_now_s;
-                fprintf(stderr, LOG_W "нет памяти под очередь установки соединений, "
-                                "датаграмма отброшена\n");
+                log_warn("out of memory for the connect queue, datagram dropped");
             }
             conn_drop(c);
             if (qr == -3) udp_refuse(tun, pkt, n);
@@ -3332,14 +3372,14 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         if (fr < 0) { conn_drop(c); return; }
         if (fr > 0) {
             if (g_stats) g_st.udp_drops++;
-            TR("хвост ранних датаграмм не ушёл — свежую теряем\n");
+            TR("early datagrams not sent yet, the new one is dropped");
             return;
         }
     }
 
     int sr = udp_send_dgram(c, k, pkt + off, dn);
     if (sr == SEND_OK) {
-        TR("датаграмма клиента %zu байт -> серверу\n", dn);
+        TR("client datagram of %zu bytes to the server", dn);
         return;
     }
     if (sr == SEND_AGAIN) {
@@ -3349,10 +3389,10 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
          * датаграммы — штатное событие для любого протокола поверх UDP, и все они умеют
          * её пережить, а вот отправка НЕ ПО ПОРЯДКУ сломала бы, например, QUIC. */
         if (g_stats) g_st.udp_drops++;
-        TR("датаграмма отброшена: отправить сейчас нельзя\n");
+        TR("datagram dropped, cannot send now");
         return;
     }
-    TR("поток UDP сломан, закрываю\n");
+    TR("UDP flow broken, closing");
     conn_drop(c);
 }
 
@@ -3787,8 +3827,8 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
         static __thread time_t said_no;
         if (g_now_s - said_no >= 5) {
             said_no = g_now_s;
-            fprintf(stderr, LOG_W "пакет пришёл рабочему %d, которому он не принадлежит "
-                            "(всего %llu) — ошибка раздачи по потокам\n", g_worker, g_not_owner);
+            log_error("packet came to worker %d that does not own it (%llu in total), wrong distribution between "
+                      "threads", g_worker, g_not_owner);
         }
     }
 
@@ -3799,8 +3839,8 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
         (ip6_frag_off(pkt, n) && pkt[40] == 17)) {
         static __thread unsigned char asm_pkt[40 + 8 + UDP_DGRAM_ABS];
         size_t an = udp_defrag(pkt, n, asm_pkt, sizeof(asm_pkt));
-        if (!an) { TR("фрагмент UDP: %s\n", "ждём продолжения или отказ"); return; }
-        TR("датаграмма собрана из фрагментов: %zu байт\n", an);
+        if (!an) { TR("UDP fragment: waiting for the rest or refused"); return; }
+        TR("datagram assembled from fragments: %zu bytes", an);
         pkt = asm_pkt;
         n = an;
         /* Собрана у того, кому достались куски, а владелец сессии — по хэшу пятёрки, и это может быть
@@ -3814,14 +3854,14 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
 
     struct tcp_sack sack;
     if (ip_parse_sack(pkt, n, &k, &off, g_host_tun ? &sack : NULL) != 0) {
-        TR("пакет не разобран (%zu байт)\n", n);
+        TR("packet not parsed (%zu bytes)", n);
         return;
     }
     if (g_trace) {
         char sa[INET6_ADDRSTRLEN], da[INET6_ADDRSTRLEN];
         inet_ntop(k.v6 ? AF_INET6 : AF_INET, flow_src_bytes(&k), sa, sizeof(sa));
         inet_ntop(k.v6 ? AF_INET6 : AF_INET, flow_dst_bytes(&k), da, sizeof(da));
-        TR("%s:%u -> %s:%u proto=%u flags=0x%02x len=%zu\n", sa, k.sport, da, k.dport,
+        TR("%s:%u -> %s:%u proto=%u flags=0x%02x len=%zu", sa, k.sport, da, k.dport,
            k.proto, k.tcp_flags, n - off);
     }
 
@@ -3841,7 +3881,7 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
         unsigned char un[128];
         size_t ul = icmp_unreach_build(un, sizeof(un), pkt, n);
         if (ul) tun_write_ctl(tun, un, ul);
-        TR("ни TCP, ни UDP (proto=%u), отказ\n", k.proto);
+        TR("neither TCP nor UDP (proto=%u), refused", k.proto);
         return;
     }
 
@@ -3887,9 +3927,10 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
             char sa[INET6_ADDRSTRLEN] = "?", da[INET6_ADDRSTRLEN] = "?";
             inet_ntop(k.v6 ? AF_INET6 : AF_INET, flow_src_bytes(&k), sa, sizeof(sa));
             inet_ntop(k.v6 ? AF_INET6 : AF_INET, flow_dst_bytes(&k), da, sizeof(da));
-            fprintf(stderr, LOG_W "TCP пришёл в устройство (перенаправления к слушателю нет) — сброс: %s:%u → %s:%u, "
-                            "%s (всего %llu)\n", sa, k.sport, da, k.dport,
-                    (k.tcp_flags & TCP_SYN) ? "новое соединение" : "середина соединения", g_tcp_tun_rst);
+            log_warn("TCP packet came to the device past the redirect, reset (%s, %llu in total); addresses are "
+                     "shown at debug level", (k.tcp_flags & TCP_SYN) ? "new connection" : "middle of a "
+                     "connection", g_tcp_tun_rst); log_debug("TCP past the redirect: %s:%u -> %s:%u", sa,
+                     k.sport, da, k.dport);
         }
     }
 }
@@ -3931,9 +3972,7 @@ void tun_bring_up(const char *dev, int table) {
      * недостающая строка, а расхождение «настроено» и «работает» без единого следа, тот же
      * класс, за который этот путь правили дважды (имя устройства и привязка таблицы). */
     if (run_quiet(a) != 0)
-        fprintf(stderr, LOG_W "%s: адрес %s не встал — ядро сочтёт маршрут на это "
-                        "устройство непригодным для локально порождённых пакетов\n",
-                dev, addr);
+        log_warn("%s: address %s not set, the kernel will not route local packets to this device", dev, addr);
     /* Адрес IPv6 (ULA, один на таблицу): без него у локально порождённых пакетов IPv6 через устройство нет
      * адреса источника (пробы выхода, подложка `over`), как без адреса IPv4 выше. Тон осведомляющий: IPv6 на
      * машине может быть выключен вовсе, а клиенты LAN ходят через устройство со своими адресами. */
@@ -3941,12 +3980,11 @@ void tun_bring_up(const char *dev, int table) {
     snprintf(addr6, sizeof(addr6), "fd73:7465:6572::%x/128", 1u + ((unsigned)table % 200u));
     const char *a6[] = { "ip", "-6", "addr", "replace", addr6, "dev", dev, NULL };
     if (run_quiet(a6) != 0)
-        fprintf(stderr, LOG_I "%s: адрес IPv6 %s не встал — IPv6 локальных пакетов через это устройство "
-                        "не пойдёт (IPv6 выключен?)\n", dev, addr6);
+        log_info("%s: IPv6 address %s not set, local IPv6 packets will not use this device (is IPv6 off?)", dev,
+                 addr6);
     const char *u[] = { "ip", "link", "set", "dev", dev, "up", NULL };
     if (run_quiet(u) != 0)
-        fprintf(stderr, LOG_W "%s: устройство не поднялось — через него не пойдёт "
-                        "ничего\n", dev);
+        log_error("%s: device did not come up, no traffic will pass", dev);
     /* Очередь устройства — 500 пакетов по умолчанию, и она про направление ЯДРО → МЫ, а не
      * про наши записи. Прежнее объяснение здесь («полная очередь означает EAGAIN и ожидание
      * на каждой записи») замера не выдержало: 200 000 неблокирующих записей в TUN на ядре
@@ -3971,9 +4009,8 @@ void tun_bring_up(const char *dev, int table) {
      * принимают вовсе, встречать каждый штатный запуск красной строкой — и научить не
      * смотреть в журнал вообще. */
     if (run_quiet(q) != 0)
-        fprintf(stderr, LOG_I "%s: очередь передачи осталась ядерной — просили 4096 "
-                        "пакетов, не приняли; ждать чтения их сможет 500, остальные ядро "
-                        "на пиках отбросит\n", dev);
+        log_info("%s: transmit queue stays at 500 packets, 4096 were not accepted; the kernel may drop packets "
+                 "at peaks", dev);
 }
 
 /* ВЫЧЕРПАТЬ сокет соединения, а не прочитать по одной записи за виток цикла.
@@ -4061,7 +4098,7 @@ static void spl_try(struct conn *c) {
     /* Сокет узла дальше читаем и пишем только мы и только без ожидания. */
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && !(fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    TR("conn#%ld: splice\n", (long)(c - g_conns));
+    TR("conn#%ld: splice", (long)(c - g_conns));
 }
 
 /* splice(сокет → pipe) ответил EAGAIN: сокет пуст или в pipe кончились слоты? Слот — страница, и мелкие сегменты
@@ -4106,6 +4143,7 @@ static void spl_down(struct conn *c) {
                 p->dn += (uint32_t)r;
                 moved += (size_t)r;
                 g_rx_total += (uint64_t)r;
+                if (g_clog_n && conn_log_of(c)) conn_log_of(c)->down += (uint64_t)r;
                 c->path_ms = g_path_ms;
                 c->resume_check = 0;
                 prog = 1;
@@ -4144,6 +4182,7 @@ static void spl_up(struct conn *c) {
             ssize_t w = splice(p->pu[0], NULL, c->fd, NULL, p->un, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
             if (w > 0) {
                 p->un -= (uint32_t)w;
+                if (g_clog_n && conn_log_of(c)) conn_log_of(c)->up += (uint64_t)w;
                 p->ufull = 0;
                 c->path_ms = g_path_ms;
                 c->sent_any = 1;
@@ -4217,7 +4256,7 @@ static void drain_conn_reads_(struct conn *c, const struct tun_dev *tun) {
                 if (g_flow_ext->read_end(g_flow_ext->context, s) != STACK_FLOW_END_EOF)
                     c->aborted = 1;
             } else if (conn_node_lost(c) && !c->is_udp) c->aborted = 1;
-            TR("сервер закрыл conn#%ld, ждём подтверждения %u байт\n",
+            TR("server closed conn#%ld, waiting for the ACK of %u bytes",
                (long)(c - g_conns), c->rtx.len);
             return;
         }
@@ -4281,35 +4320,39 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
         static __thread time_t said;
         if (g_now_s - said >= 5) {
             said = g_now_s;
-            fprintf(stderr, LOG_W "%s дольше %d мс (установщиков до %u, узел не успевает) — %s; всего %llu\n",
-                    c->is_udp ? "поток UDP ждал установщика" : "соединение ждало установщика",
-                    c->is_udp ? CQ_WAIT_UDP_MS : CQ_WAIT_TCP_MS, cq_max(),
-                    c->is_udp ? "закрыт" : "клиенту RST", tot);
+            log_warn("%s for longer than %d ms (up to %u connect threads, the node is slow), %s, %llu in total",
+                     c->is_udp ? "a UDP flow waited for a connect thread" : "a connection waited for a connect "
+                     "thread", c->is_udp ? CQ_WAIT_UDP_MS : CQ_WAIT_TCP_MS, cq_max(), c->is_udp ? "closed" :
+                     "client gets RST", tot);
         }
+        g_close_why = "waited too long for a connect thread";
         conn_reset(c, tun);
         return 1;
     }
     if (c->rc == STACK_RC_HSDEADLINE) {
         /* Назван установщиком (connect_timed) — здесь только сброс. */
+        g_close_why = "node handshake took too long";
         conn_reset(c, tun);
         return 1;
     }
     if (c->rc != 0) {
         /* С причиной, а не «не открылся»: код различает «TCP не соединился»,
          * «сервер не признал ключ» и «сервер не согласился на HTTP/2». */
-        fprintf(stderr, LOG_W "поток к %s не открылся: %s (rc=%d)\n",
-                session_peer(SESS(c)),
-                d->strerror(c->rc), c->rc);
+        log_warn("flow to node %s did not open: %s (rc %d)", session_peer(SESS(c)), why_en(d->strerror(c->rc)),
+                 c->rc);
         /* RST, а не молчание: клиент иначе ждёт до таймаута. Молчать я пробовал —
          * страница с видео перестала открываться вовсе, потому что браузер
          * использует быстрый отказ лучше, чем ожидание. */
+        g_close_why = "the node flow did not open";
         conn_reset(c, tun);
         return 1;
     }
     conn_live(c);
+    if (g_clog_n) conn_log_up(c, 0);
     /* Пока шло рукопожатие, узел соединения перестал быть активным (заменён): нести через
      * него нечего, клиент переподключится к живому. */
     if (d->stale && d->stale(g_dl->ctx, SESS(c))) {
+        g_close_why = "its node was replaced";
         conn_reset(c, tun);
         return 1;
     }
@@ -4321,7 +4364,7 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
     }
     c->last = g_now_s;
     /* В TUN хоста об изменении окна сообщит host_tick этого же витка. */
-    TR("поток готов (conn#%ld), ранние данные ушли\n", (long)(c - g_conns));
+    TR("flow ready (conn#%ld), early data sent", (long)(c - g_conns));
     return 0;
 }
 
@@ -4362,7 +4405,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         if (elapsed >= RESUME_ACK_MS) {
             c->resume_check = 0;
             if (tcp_resume_lost(c->fd, elapsed)) {
-                TR("conn#%ld: нет ACK после простоя\n", (long)(c - g_conns));
+                TR("conn#%ld: no ACK after a pause", (long)(c - g_conns));
+                g_close_why = "no ACK from the node after a pause";
                 conn_reset(c, tun);
                 return 1;
             }
@@ -4399,7 +4443,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
      * дожидания подтверждений — данных за обрывом всё равно не будет (у UDP — просто
      * закрытие). */
     if (c->srv_closed && c->aborted) {
-        TR("conn#%ld: связь с узлом оборвана — RST клиенту\n", (long)(c - g_conns));
+        TR("conn#%ld: node connection lost, RST to the client", (long)(c - g_conns));
         conn_reset(c, tun);
         return 1;
     }
@@ -4408,7 +4452,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
      * неподтверждённого, ни FIN у датаграмм не бывает. Освобождаем сразу; если
      * клиент пришлёт ещё датаграмму, откроется новый поток. */
     if (c->srv_closed && c->is_udp) {
-        TR("узел закрыл поток UDP conn#%ld\n", (long)(c - g_conns));
+        TR("the node closed UDP flow conn#%ld", (long)(c - g_conns));
         conn_drop(c);
         return 1;
     }
@@ -4459,8 +4503,9 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         int drained = c->rtx.len == 0 && !spl_dn(c);
         if (!drained && (now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
         if (!drained) {
-            TR("conn#%ld: клиенту не дописано %u байт за %d мс, закрываю\n",
+            TR("conn#%ld: %u bytes not taken by the client in %d ms, closing",
                (long)(c - g_conns), c->rtx.len, CLOSE_DRAIN_MS);
+            g_close_why = "the client did not take the rest of the data";
             conn_reset(c, tun);
             return 1;
         }
@@ -4487,6 +4532,7 @@ housekeeping:
 
     int idle = c->is_udp && !c->udp_replied ? UDP_UNREPLIED_S : IDLE_EVICT_S;
     if (idle_expires(c) && g_now_s - c->last > idle) {
+        g_close_why = "idle";
         conn_reset(c, tun);
         return 1;
     }
@@ -4792,8 +4838,7 @@ static void kaccept_fd(int fd, const struct tun_dev *tun) {
                     said = g_now_s;
                     char a[INET_ADDRSTRLEN];
                     inet_ntop(AF_INET, &dst, a, sizeof(a));
-                    fprintf(stderr, LOG_W "поддельный адрес %s без настоящего в fakeip.state — соединение "
-                                    "сброшено\n", a);
+                    log_warn("fake address %s has no real one in fakeip.state, connection reset", a);
                 }
                 sock_rst_close(fd);
                 return;
@@ -4823,8 +4868,8 @@ static void kaccept_fd(int fd, const struct tun_dev *tun) {
                     said6 = g_now_s;
                     char a[INET6_ADDRSTRLEN];
                     inet_ntop(AF_INET6, dst, a, sizeof(a));
-                    fprintf(stderr, LOG_W "поддельный адрес %s без настоящего в карте fakeip6 и fakeip.state — "
-                                    "соединение сброшено\n", a);
+                    log_warn("fake address %s has no real one in map fakeip6 and fakeip.state, connection "
+                             "reset", a);
                 }
                 sock_rst_close(fd);
                 return;
@@ -4864,8 +4909,9 @@ static struct conn *conn_accept(int fd, const struct flow_key *k, const struct t
     c->last = g_now_s;
     if (fd >= 0) c->estab_ns = g_now_ns ? g_now_ns : 1;
     conn_link(c);
+    if (log_debug_on()) conn_log_open(c, &key);
     /* Бюджет памяти туннеля: не даёт — RST (conn_mem_open назвал отказ). */
-    if (conn_mem_open(c, 0) != 0) { conn_reset(c, tun); return NULL; }
+    if (conn_mem_open(c, 0) != 0) { g_close_why = "refused, tunnel memory limit"; conn_reset(c, tun); return NULL; }
     int one = 1;
     if (fd >= 0) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), &key, 0) != 0) { conn_reset(c, tun); return NULL; }
@@ -4873,6 +4919,7 @@ static struct conn *conn_accept(int fd, const struct flow_key *k, const struct t
         c->fd = g_dl->ops->fd(SESS(c));
         conn_live(c);
         node_sock_silence(c->fd);
+        if (g_clog_n) conn_log_up(c, 1);
         spare_refill();
         return c;
     }
@@ -4882,7 +4929,7 @@ static struct conn *conn_accept(int fd, const struct flow_key *k, const struct t
         static __thread time_t said_q;
         if (qr != -3 && g_now_s - said_q >= 5) {
             said_q = g_now_s;
-            fprintf(stderr, LOG_W "нет памяти под очередь установки соединений, соединение сброшено\n");
+            log_warn("out of memory for the connect queue, connection reset");
         }
         conn_reset(c, tun);
         return NULL;
@@ -5022,8 +5069,8 @@ static void *worker_loop(void *arg) {
      * отказать не могли: не дали бы памяти — не создался бы сам поток. Теперь отказ свой, и
      * он такой же, как отказ epoll ниже: поток не запускается, очередь отдаётся остальным. */
     if (conn_table_init() != 0) {
-        fprintf(stderr, LOG_W "нет памяти под таблицу соединений (%s) — поток не запущен, "
-                        "очередь отдана остальным\n", strerror(errno));
+        log_error("out of memory for the connection table (%s), this thread is off, its queue goes to the "
+                  "others", strerror(errno));
         if (own_tun) close(tun_fd);
         __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
         return NULL;
@@ -5055,8 +5102,7 @@ static void *worker_loop(void *arg) {
     int efd = -1;
     int ep = epoll_create1(0);
     if (ep < 0) {
-        fprintf(stderr, LOG_W "epoll недоступен (%s) — поток не запущен, "
-                        "очередь отдана остальным\n", strerror(errno));
+        log_error("no epoll (%s), this thread is off, its queue goes to the others", strerror(errno));
         goto start_failed;
     }
     /* Метки TUN, eventfd и слушателя не совпадают с номером соединения: слотов меньше SLOTS_IDX_MAX,
@@ -5067,8 +5113,8 @@ static void *worker_loop(void *arg) {
     if (own_tun) {
         struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = TUN_TOKEN } };
         if (epoll_ctl(ep, EPOLL_CTL_ADD, tun_fd, &e) != 0) {
-            fprintf(stderr, LOG_W "TUN не встал в epoll (%s) — поток не запущен, "
-                            "очередь отдана остальным\n", strerror(errno));
+            log_error("cannot add TUN to epoll (%s), this thread is off, its queue goes to the others",
+                      strerror(errno));
             goto start_failed;
         }
     }
@@ -5093,15 +5139,14 @@ static void *worker_loop(void *arg) {
             lfd = klisten_open();
         }
         if (lfd < 0) {
-            fprintf(stderr, LOG_W "рабочий %d: слушатель TCP на порту %d не встал (%s)\n", w->id,
-                    g_kport, strerror(errno));
+            log_error("worker %d: no TCP listener on port %d (%s)", w->id, g_kport, strerror(errno));
         } else {
             struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = LST_TOKEN } };
             if (epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &e) != 0) {
                 /* Пока сокет в группе SO_REUSEPORT, ему достаются соединения,
                  * которых без события мы никогда не примем. */
-                fprintf(stderr, LOG_W "рабочий %d: слушатель TCP на порту %d не встал в epoll (%s)\n",
-                        w->id, g_kport, strerror(errno));
+                log_error("worker %d: cannot add the TCP listener on port %d to epoll (%s)", w->id, g_kport,
+                          strerror(errno));
                 close(lfd);
                 lfd = -1;
             }
@@ -5298,6 +5343,8 @@ static void *worker_loop(void *arg) {
             if (own_tun) epoll_ctl(ep, EPOLL_CTL_MOD, tun_fd, &oe);
             else epoll_ctl(ep, want_out ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, tun_fd, &oe);
         }
+        int lf = log_flush();       /* отложенные строки журнала */
+        if (lf >= 0 && lf < wait_ms) wait_ms = lf;
         int r = wait_us >= 0 && wait_ms > 0 && (long)wait_ms * 1000 > wait_us
                     ? ep_wait_us(ep, evs, EV_BATCH, wait_us, wait_ms)
                     : epoll_wait(ep, evs, EV_BATCH, wait_ms);
@@ -5363,9 +5410,8 @@ static void *worker_loop(void *arg) {
                     static __thread time_t said_fd;
                     if (g_now_s - said_fd >= 10) {
                         said_fd = g_now_s;
-                        fprintf(stderr, LOG_W "кончились дескрипторы процесса (%zu соединений у потока) — новые "
-                                        "соединения ждут в очереди ядра; поднимите предел открытых файлов (ulimit -n)\n",
-                                g_nslots);
+                        log_warn("out of file descriptors (%zu connections in this thread), new connections wait "
+                                 "in the kernel queue; raise the open files limit (ulimit -n)", g_nslots);
                     }
                 }
             }
@@ -5575,7 +5621,10 @@ static void *worker_loop(void *arg) {
      * после: установщик пишет в него по готовности, и закрытый раньше времени номер
      * ядро успело бы отдать кому-то другому. */
     if (connq_release(g_conns) == 0) {
-        while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+        while (g_live_n) {
+            g_close_why = "the tunnel stops";
+            conn_drop(&g_conns[g_live[0]]);
+        }
         if (g_inloop) g_dl->ops->loop_stop();
         conn_table_free();
     }
@@ -5624,8 +5673,7 @@ static void reader_loop(struct tun_dev *t, struct ring_work *rws, int nw) {
             ssize_t rn = tun_read_packet(t, pkt, sizeof(pkt));
             if (rn < 0) {
                 if (errno == EAGAIN || errno == EINTR) { drained = 1; break; }
-                fprintf(stderr, LOG_W "чтение из TUN отказало (%s) — туннель останавливается\n",
-                        strerror(errno));
+                log_error("cannot read from TUN (%s), the tunnel stops", strerror(errno));
                 __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
                 return;
             }
@@ -5656,8 +5704,8 @@ static void reader_loop(struct tun_dev *t, struct ring_work *rws, int nw) {
                 w->rd_full++;
                 if (now_ns() - said_full > 5000000000ull) {
                     said_full = now_ns();
-                    fprintf(stderr, LOG_W "кольцо рабочего %u переполнено: пакеты отбрасываются (всего "
-                                    "%llu) — рабочий не успевает\n", o, w->rd_full);
+                    log_warn("queue of worker %u is full, packets are dropped (%llu in total), the worker is too "
+                             "slow", o, w->rd_full);
                 }
                 continue;
             }
@@ -5681,8 +5729,8 @@ static void reader_loop(struct tun_dev *t, struct ring_work *rws, int nw) {
                                                rws[i].rd_pkts);
                 }
                 double sec = (double)(t1 - stats_at) / 1e9;
-                fprintf(stderr, "tun-reader: пакетов %.0f/с | занят %.0f%% | кольцо переполнено %llu "
-                                "(за период %llu) | ждали места %llu | по рабочим всего [%s]\n",
+                log_trace("tun-reader: packets %.0f/s | busy %.0f%% | ring full %llu (%llu in this period) | "
+                          "waited for room %llu | per worker [%s]",
                         (double)(pk - last_pkts) / sec, 100.0 * (double)busy_ns / (double)(t1 - stats_at),
                         full, full - last_full, waits, per);
                 last_pkts = pk;
@@ -5694,7 +5742,7 @@ static void reader_loop(struct tun_dev *t, struct ring_work *rws, int nw) {
         if (!drained) continue;
         /* Пусто — ждём пакет, но не вечно: раз в секунду проверяем останов рабочих. */
         if (poll(&pf, 1, 1000) < 0 && errno != EINTR) {
-            fprintf(stderr, LOG_W "poll по TUN отказал (%s) — туннель останавливается\n", strerror(errno));
+            log_error("poll on TUN failed (%s), the tunnel stops", strerror(errno));
             __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
             return;
         }
@@ -5789,8 +5837,7 @@ static void stack_setup(const struct dialer *d) {
      * под слоты, которые не заполнятся никогда, calloc большого размера не трогает. */
     unsigned char *m = calloc(SPARE_MAX, g_sess_stride);
     if (!m) {
-        fprintf(stderr, LOG_W "нет памяти под запасные сессии — каждый SYN платит "
-                        "рукопожатие\n");
+        log_warn("out of memory for spare sessions, every connection pays for its own handshake");
         g_spare_want = 0;
         return;
     }
@@ -5865,7 +5912,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
     int want = worker_count();
     g_workers_plan = want;
     struct tun_dev *qs = calloc((size_t)want, sizeof(*qs));
-    if (!qs) { fprintf(stderr, LOG_W "нет памяти под очереди устройства\n"); return 1; }
+    if (!qs) { log_error("out of memory for device queues"); return 1; }
     int nq = host_fd >= 0 ? tun_adopt_fd(qs, host_fd) : tun_open(qs, want, dev);
     /* Код выхода — ОДИН, и он положительный. Возвращая сюда -40 или -41, движок отдавал
      * их main, а тот отдавал ядру: отрицательное обрезается до байта, и procd получал 216
@@ -5874,9 +5921,9 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
     if (nq < 0) return 1;
     char steer_why[256] = "";
     if (want > 1 && host_fd >= 0)
-        snprintf(steer_why, sizeof(steer_why), "устройство дал хост, очередь у него одна");
+        snprintf(steer_why, sizeof(steer_why), "the device comes from the host and has one queue");
     else if (want > 1 && nq < 2)
-        snprintf(steer_why, sizeof(steer_why), "ядро не дало нескольких очередей (IFF_MULTI_QUEUE)");
+        snprintf(steer_why, sizeof(steer_why), "no multi-queue support in the kernel (IFF_MULTI_QUEUE)");
     else if (want > 1 && tun_steer_attach(qs[0].fd, (unsigned)nq, steer_why, sizeof(steer_why)) == 0)
         g_steered = 1;
     if (g_steered) {
@@ -5898,8 +5945,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
      * второй экземпляр с другой спекой) — выхода без слушателя не бывает: перенаправление отдало бы
      * соединения тому, кто на порту, или сбросу. Модуль выходит, супервизор повторит по паузе. */
     if (g_kport > 0 && (g_lfd0 = klisten_open()) < 0) {
-        fprintf(stderr, LOG_W "%s: порт %d для TCP выхода занят или недоступен (%s)\n", dev, g_kport,
-                strerror(errno));
+        log_error("%s: TCP port %d is busy or unavailable (%s)", dev, g_kport, strerror(errno));
         return 1;
     }
 
@@ -5918,7 +5964,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
     if (ready) ready(arg, dev);
     char desc[512];
     d->ops->describe(d->ctx, desc, sizeof(desc));
-    fprintf(stderr, LOG_I "%s -> %s\n", dev, desc);
+    log_info("%s -> %s", dev, desc);
 
     struct worker *workers = calloc((size_t)want, sizeof(*workers));
     pthread_t *tids = calloc((size_t)want, sizeof(*tids));
@@ -5928,7 +5974,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
     if (want > 1 && posix_memalign((void **)&rws, SPSC_LINE, (size_t)want * sizeof(*rws)) == 0)
         memset(rws, 0, (size_t)want * sizeof(*rws));
     if (!workers || !tids || (want > 1 && !rws)) {
-        fprintf(stderr, LOG_W "нет памяти под %d рабочих потоков\n", want);
+        log_error("out of memory for %d worker threads", want);
         return 1;
     }
 
@@ -5958,7 +6004,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
                 /* Кольцо не нужно — рабочий читает свою очередь; почта остаётся (фрагменты). */
                 rw->ring.efd = -1;
             } else if (spsc_init(&rw->ring, RING_SLOTS, RING_SLOT_DATA) != 0) {
-                fprintf(stderr, LOG_W "нет памяти под кольцо рабочего %d — потоков будет %d\n", i, made);
+                log_warn("out of memory for the queue of worker %d, there will be %d threads", i, made);
                 break;
             }
             pthread_mutex_init(&rw->mail.mu, NULL);
@@ -5976,7 +6022,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
             w->rw = rw;
             int failed = pthread_create(&tids[made], &at, worker_loop, w) != 0;
             if (failed) {
-                fprintf(stderr, LOG_W "поток %d не создался\n", i);
+                log_warn("thread %d not created", i);
             } else {
                 while (!__atomic_load_n(&w->state, __ATOMIC_ACQUIRE)) {
                     struct timespec ts = { 0, 1000000 };
@@ -5990,8 +6036,8 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
             if (failed && g_steered) {
                 /* Раздаёт ядро: очередь без рабочего — пакеты, которые никто не прочтёт, а номер очереди
                  * зашит в программу. Работать на части рабочих нельзя — выходим, procd поднимет заново. */
-                fprintf(stderr, LOG_W "%s: рабочий %d не встал, а пакеты в его очередь раздаёт ядро — "
-                                "туннель останавливается\n", dev, i);
+                log_error("%s: worker %d did not start, but the kernel sends packets to its queue; the tunnel "
+                          "stops", dev, i);
                 __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
                 for (int k = 0; k < made; k++) {
                     if (rws[k].ring.efd >= 0) {
@@ -6014,7 +6060,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
         started = made;
         n = made;
         if (!made) {
-            fprintf(stderr, LOG_W "%s не поднялся ни одним рабочим потоком\n", dev);
+            log_error("%s: no worker thread started", dev);
             return 1;
         }
         /* Остался один рабочий (на остальных не хватило памяти или потока) — читатель всё равно
@@ -6025,14 +6071,13 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
 
     /* Печатается всегда: без второй очереди скорость падает в разы, и знать, что досталось, надо до
      * замеров, а не после. */
-    fprintf(stderr, LOG_I "%s: потоков %d из %d запрошенных%s\n", dev,
-            n, want, want <= 1 ? "" : g_steered ? " (рабочих; пакеты раздаёт ядро — программа на устройстве)"
-                                                   : " (рабочих; пакеты раздаёт читатель TUN)");
+    log_info("%s: %d of %d threads%s", dev, n, want, want <= 1 ? "" : g_steered ? " (packets are distributed by "
+             "the kernel)" : " (packets are distributed by the TUN reader)");
     if (want > 1 && !g_steered)
-        fprintf(stderr, LOG_I "раздача пакетов ядром недоступна: %s — раздаёт читатель\n", steer_why);
-    fprintf(stderr, LOG_I "запасных сессий к узлу: %d (STEER_TUN_SPARES)\n", g_spare_want);
+        log_info("the kernel cannot distribute packets: %s; the TUN reader does it", steer_why);
+    log_info("spare sessions to the node: %d (STEER_TUN_SPARES)", g_spare_want);
     if (n < want)
-        fprintf(stderr, LOG_W "рабочих потоков меньше запрошенного (%d из %d)\n", n, want);
+        log_warn("fewer worker threads than requested (%d of %d)", n, want);
 
     if (want == 1) {
         worker_loop(&workers[0]);
@@ -6067,10 +6112,9 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
      * выход настроенным, журнал — ни одной жалобы, а сайты не открывались. Ровно тот
      * тихий сбой, который в этом коде вычищен везде, кроме этой строки. */
     if (!served)
-        fprintf(stderr, LOG_W "%s не поднялся ни одной очередью из %d\n", dev, n);
+        log_error("%s: none of %d queues started", dev, n);
     else
-        fprintf(stderr, LOG_W "%s больше не несёт трафик — все потоки (%d) "
-                        "завершились\n", dev, n);
+        log_error("%s carries no traffic any more, all threads (%d) are finished", dev, n);
     return 1;
 }
 
@@ -6080,7 +6124,7 @@ int stack_run(const struct tun_out *o, const struct dialer *d, stack_ready_fn re
 
 int stack_run_fd(const struct tun_out *o, const struct dialer *d, int fd, stack_ready_fn ready, void *arg) {
     if (fd < 0) {
-        fprintf(stderr, LOG_W "%s: дескриптор устройства от хоста не задан (%d)\n", o->device, fd);
+        log_error("%s: no device descriptor from the host (%d)", o->device, fd);
         return 1;
     }
     return stack_run_fd_ex(o, d, fd, NULL, ready, arg);

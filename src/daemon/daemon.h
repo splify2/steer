@@ -13,10 +13,6 @@
 struct spec;
 struct groups;
 
-/* Уровень в журнале — см. одноимённые макросы в failover.c и obfs.c. Метка подсистемы здесь
- * «apply»: строки с ней пишутся при компиляции и применении спеки. */
-#define LOG_W "steer[warn] apply: "
-
 /* masqueraded — подмена адреса IPv4 на устройстве, masq6 — IPv6 (с 1.10 раздельно, шаг 8): у fw4
  * это два разных ключа зоны (masq и masq6) и два правила `meta nfproto ipv4|ipv6 masquerade`, а
  * прежде любое правило masquerade засчитывалось за оба семейства — зона с одним masq6 выглядела

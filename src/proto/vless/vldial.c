@@ -24,8 +24,11 @@
 #include "vldial.h"
 #include "pool.h"
 #include "stack.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_VLESS
 
-#define LOG_W  "steer[warn] tunnel: "
 
 /* Буфер стека обязан вмещать целую запись транспорта и запас на заголовок и набивку Vision
  * (см. TUNNEL_BUF в dialer.h). Число там записано числом, а проверяется — здесь. */
@@ -33,7 +36,7 @@ _Static_assert(TUNNEL_BUF >= VLESS_MIN_RECV_CAP + 2048,
                "TUNNEL_BUF меньше записи транспорта с запасом под заголовок VLESS и Vision");
 
 static int g_trace;
-#define TR(...) do { if (g_trace) fprintf(stderr, "tun: " __VA_ARGS__); } while (0)
+#define TR(...) do { if (g_trace) log_trace("tun: " __VA_ARGS__); } while (0)
 
 /* ---- узел ------------------------------------------------------------------------------ */
 
@@ -144,8 +147,7 @@ static void node_id_refused(const struct vless_node *node, const char *what) {
     time_t now = stack_now_s();
     if (now - said < 5) return;
     said = now;
-    fprintf(stderr, LOG_W "у узла %s не разбирается UUID — %s отклонено; "
-                    "проверьте ссылку узла\n", node->name, what);
+    log_warn("bad UUID of node %s, %s; check the node link", node->name, what);
 }
 
 static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
@@ -156,7 +158,7 @@ static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     s->tail_error = 0;
     memset(&s->response, 0, sizeof(s->response));
     if (vless_uuid_parse(node->uuid, s->uuid) != 0) {
-        node_id_refused(node, udp ? "соединение UDP" : "соединение TCP");
+        node_id_refused(node, udp ? "UDP connection refused" : "TCP connection refused");
         return -1;
     }
     /* Xray, proxy/vless/outbound, singleXUDP. Порт назначения виден здесь,
@@ -539,8 +541,8 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         time_t now = stack_now_s();
         if (now - said >= 5) {
             said = now;
-            fprintf(stderr, LOG_W "узел %s не принял данные: %s — соединение закрыто; "
-                            "проверьте настройки xhttp узла\n", node->name, vless_strerror(rc));
+            log_warn("node %s did not take the data: %s; connection closed, check its xhttp settings",
+                     node->name, why_en(vless_strerror(rc)));
         }
     }
     if (rc) return SEND_FATAL;
@@ -548,7 +550,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
      * клиента Xray (UplinkWriterDirectCopy) — без второго шифрования поверх внутреннего TLS. */
     if (s->vis.sent_direct && !s->t.link.tx_direct) {
         transport_direct_tx(&s->t);
-        TR("наш кадр direct ушёл — выгрузка мимо своего TLS\n");
+        TR("our direct frame is sent, upload bypasses our TLS");
     }
     /* Заголовок отмечаем отправленным только теперь: пометить раньше значило бы, что
      * повторная попытка уйдёт без него, и сервер не поймёт, куда соединять. */
@@ -637,8 +639,8 @@ static int udp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
                 time_t now = stack_now_s();
                 if (now - said >= 10) {
                     said = now;
-                    fprintf(stderr, LOG_W "tunnel: датаграмма %u байт не принята (предел %d, "
-                            "или нет памяти) — выброшена\n", s->dg_want, UDP_DGRAM_ABS);
+                    log_warn("datagram of %u bytes not accepted (limit %d or out of memory), dropped",
+                             s->dg_want, UDP_DGRAM_ABS);
                 }
                 s->dg_skip = s->dg_want;
                 s->dg_want = 0;
@@ -685,13 +687,13 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
         int header = vless_response_feed(&s->response, cur, left, &skip);
         if (header == VLESS_EAGAIN) return 0;
         if (header != 0) {
-            TR("ответ VLESS не разобран (%zu байт)\n", left);
+            TR("VLESS answer not parsed (%zu bytes)", left);
             return -1;
         }
         cur += skip;
         left -= skip;
         s->established |= 1u;
-        TR("заголовок ответа снят (%zu байт), осталось %zu\n", skip, left);
+        TR("answer header removed (%zu bytes), %zu left", skip, left);
     }
 
     if (udp && !s->xudp) return udp_downstream(s, cur, left, emit, arg);
@@ -730,14 +732,14 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
              * дорогая работа на этом железе) и выбрасывал целиком, а клиент ждал ответа,
              * которого не будет, пока слот не уберут по простою в 120 секунд. */
             if (ur == VISION_EPROTO) {
-                TR("недопустимый кадр Vision: рвём соединение, осталось %zu\n", left);
+                TR("bad Vision frame, connection closed, %zu left", left);
                 return -1;
             }
             if (ur != 0 || (!used && !pl_n)) {
                 /* Нехватка данных ошибкой больше не считается: разбор потоковый и копит
                  * начало потока сам (см. rx_pre в vision.h). Ноль потреблённых байт при
                  * нулевой выдаче означает, что двигаться некуда. */
-                TR("кадр не разобран: ur=%d осталось %zu\n", ur, left);
+                TR("frame not parsed: ur=%d, %zu left", ur, left);
                 break;
             }
             p = pl;
@@ -764,7 +766,7 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
      * до конца соединения (у Xray там CanSpliceCopy = 3, и сервер команду не шлёт). */
     if (s->vis.recv_direct && s->vis.recv_done && !s->t.link.rx_direct && !s->t.enc) {
         transport_direct(&s->t);
-        TR("сервер перешёл на прямое копирование — читаем сокет как есть\n");
+        TR("server switched to direct copy, reading the socket as is");
     }
     return 0;
 }
@@ -790,8 +792,7 @@ int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
     const struct vless_node *node = (const struct vless_node *)pc->nodes + pc->first;
     unsigned char id[16];
     if (vless_uuid_parse(node->uuid, id) != 0) {
-        fprintf(stderr, "steer[warn]: у узла %s не разбирается UUID — туннель %s не поднят; "
-                        "проверьте ссылку узла\n", node->name, o->device);
+        log_error("bad UUID of node %s, tunnel %s is not started; check the node link", node->name, o->device);
         return 1;
     }
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
@@ -802,7 +803,7 @@ int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
         halfclose && !strcmp(halfclose, "1") ? vless_flow_extensions() : NULL;
     if (!watch) return pool_run_ex(o, pc, extensions, ready, arg);
     if (!pool_run_with_extensions) {
-        fprintf(stderr, "steer: net1 не предоставляет расширение сторожа пула (ABI 1.6) — обновите net1\n");
+        log_error("net1 has no pool watch extension (ABI 1.6), update net1");
         return 2;
     }
     return pool_run_with_extensions(o, pc, extensions, watch, ready, arg);

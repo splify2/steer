@@ -15,6 +15,9 @@
 
 #include "loop.h"
 #include "../lib/monotime.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DAEMON
 
 /* Запись дескриптора. Снятая (dead) доживает до конца пачки событий: указатель на неё мог
  * остаться в массиве, который epoll_wait уже вернул. */
@@ -410,7 +413,7 @@ int loop_run(struct loop *l) {
     struct epoll_event evs[32];
     while (!l->stop) {
         timers_arm(l);
-        int n = epoll_wait(l->ep, evs, (int)(sizeof(evs) / sizeof(evs[0])), -1);
+        int n = epoll_wait(l->ep, evs, (int)(sizeof(evs) / sizeof(evs[0])), log_flush());
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;

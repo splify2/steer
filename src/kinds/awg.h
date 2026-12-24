@@ -168,7 +168,7 @@ int awg_via_check(const struct awg_conf *c, const char *via, char *err, size_t n
 int awg_apply_all(const struct spec *sp);
 int awg_run_output(const struct spec *, const char *name);
 /* Проверить файлы без изменения устройств. В auto возможен запрос семейства netlink. Ошибки — строками
- * steer[warn] в stderr. Возврат — сколько файлов негодны. */
+ * «steer: …» в stderr (ответ человеку). Возврат — сколько файлов негодны. */
 int awg_check_all(const struct spec *sp);
 /* Снять все устройства, которые движок заводил (по реестру в каталоге состояния). */
 void awg_down_all(void);

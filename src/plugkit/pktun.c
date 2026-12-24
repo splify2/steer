@@ -8,6 +8,9 @@
 #include <string.h>
 
 #include "jsonw.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 static const char *const TT_NAMES[TT_COUNT] = { "tcp", "grpc", "xhttp", "ws", "httpupgrade" };
 
@@ -160,13 +163,18 @@ void pk_nodes_resolve(struct pk_tun *t, size_t usable, const char *(*name_at)(si
 
 void pk_missing_names(const struct pk_tun *t, FILE *f, int json) {
     if (!t || !t->missing_n) return;
-    fputs(json ? ",\"missing_names\":[" : "steer[warn]: не найдены имена в nodes: [", f);
+    if (!json) {
+        for (size_t i = 0; i < t->nodes_n; i++)
+            if (t->nodes[i].missing) log_warn("nodes: no node named \"%s\" in the subscription", t->nodes[i].name);
+        return;
+    }
+    fputs(",\"missing_names\":[", f);
     size_t n = 0;
     for (size_t i = 0; i < t->nodes_n; i++) if (t->nodes[i].missing) {
         if (n++) fputc(',', f);
         jsonw_str(f, t->nodes[i].name);
     }
-    fputs(json ? "]" : "]\n", f);
+    fputs("]", f);
 }
 
 size_t pk_node_list(const struct pk_tun *t, size_t usable, int *dst, size_t max) {

@@ -33,7 +33,7 @@ int cmd_amnezia_import(const char *dir) {
     size_t n=fread(buf,1,AMNEZIA_INPUT_MAX+1,stdin);
     int bad=ferror(stdin) || amnezia_import(buf,n,&r,err,sizeof err);
     steer_wipe(buf,n); free(buf);
-    if (bad) { fprintf(stderr,"steer[warn] amnezia-import: %s\n",err); return 2; }
+    if (bad) { fprintf(stderr, "steer: amnezia-import: %s\n", err); return 2; }
     char names[AMNEZIA_MAX_OUTPUTS][40];
     if (dir) {
         if (*dir!='/' || strlen(dir)>210 || strpbrk(dir,"\"\\\r\n\t")) goto fail;
@@ -67,6 +67,6 @@ int cmd_amnezia_import(const char *dir) {
     return fflush(stdout)?1:0;
 fail:
     amnezia_free(&r);
-    fprintf(stderr,"steer[warn] amnezia-import: нужен абсолютный путь к каталогу и свободные имена файлов\n");
+    fprintf(stderr, "steer: amnezia-import: нужен абсолютный путь к каталогу и свободные имена файлов\n");
     return 1;
 }

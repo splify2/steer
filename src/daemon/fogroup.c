@@ -38,8 +38,10 @@
 #include "nftdump.h"
 #include "failover_int.h"
 #include "plugin.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_FAILOVER
 
-#define LOG_W "steer[warn] failover: "
 
 /* ---- порядок обхода ---------------------------------------------------------------------- */
 
@@ -377,8 +379,7 @@ int fog_balance_sync(const struct spec *sp, const struct output *go, const unsig
         if (errno == ENOENT) return 0; /* ни один канал не использует карту */
         if (!told) {
             told = 1;
-            fprintf(stderr, LOG_W "%s: карту %s не прочитать (%s) — раздачу не сверяю\n", go->name,
-                    map, strerror(errno));
+            log_warn("group %s: cannot read map %s (%s), balancing not verified", go->name, map, strerror(errno));
         }
         return -1;
     }
@@ -394,7 +395,7 @@ int fog_balance_sync(const struct spec *sp, const struct output *go, const unsig
     if (!memcmp(have, want, sizeof(have))) return 0;
     if (nfv_map_write(NFD_INET, nft_table(), map, (const char (*)[NFV_CHAIN_MAX])want,
                       (const char (*)[NFV_CHAIN_MAX])have, slots) != 0) {
-        fprintf(stderr, LOG_W "%s: карту %s не переписать (%s)\n", go->name, map, strerror(errno));
+        log_warn("group %s: cannot update map %s (%s)", go->name, map, strerror(errno));
         return -1;
     }
     if (old_member && slots == 1 && have[0][0]) {

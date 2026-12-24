@@ -17,6 +17,10 @@
 #include "trxmux.h"
 #include "reality.h"
 #include "ech.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 /* ---- ввод-вывод связи ----------------------------------------------------------------- */
 int transport_can_halfclose(const struct transport *t) {
@@ -209,7 +213,20 @@ static int tr_venc_after(struct transport *t, const struct tr_node *n, int timeo
 
 /* ---- сборка ярусов -------------------------------------------------------------------- */
 
+static int transport_open_go(struct transport *t, const struct tr_node *n, int timeout_s);
 int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
+    if (!log_debug_on()) return transport_open_go(t, n, timeout_s);
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int rc = transport_open_go(t, n, timeout_s);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    log_debug("%s:%u: transport %s over %s %s%s in %lld ms", n->host, (unsigned)n->port, n->type[0] ? n->type : "tcp",
+              n->security, rc ? "failed: " : "is ready", rc ? why_en(transport_strerror(rc)) : "",
+              (long long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+    return rc;
+}
+
+static int transport_open_go(struct transport *t, const struct tr_node *n, int timeout_s) {
     /* Транспорт определяется ЗДЕСЬ, один раз: дальше он читается и при открытии, и при каждой
      * отправке, и независимые разборы строки разошлись бы. */
     const struct transport_ops *fr = transport_of(n->type);

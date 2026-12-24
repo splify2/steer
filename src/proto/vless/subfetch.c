@@ -54,10 +54,12 @@
 #include "jsonw.h"
 #include "httpc.h"
 #include "gz.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SUB
 
 /* Уровень в журнале — как в остальных файлах движка. Метка подсистемы «sub»: всё здесь
  * пишется при работе с подпиской. */
-#define LOG_W "steer[warn] sub: "
 
 /* ---- разбор ответных заголовков ---------------------------------------------------- */
 
@@ -351,7 +353,7 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
     char tmp[PATH_MAX];
     FILE *f = sub_temp(path, tmp);
     if (!f) {
-        fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", path);
+        log_warn("remaining traffic not saved: %s", path);
         return 0;
     }
     put_num(f, "upload", n.has_up, n.up);
@@ -366,7 +368,7 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
     int bad = ferror(f);
     if (fclose(f) != 0 || bad || rename(tmp, path) != 0) {
         unlink(tmp);
-        fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", path);
+        log_warn("remaining traffic not saved: %s", path);
         return 0;
     }
     out->have = 1;
@@ -479,11 +481,11 @@ static int gunzip_inplace(const char *path) {
     if (g) gz_close(g);
     free(z);
     if (big) {
-        fprintf(stderr, LOG_W "подписка после распаковки больше %zu МиБ: %s\n", VLESS_SUB_FILE_MAX >> 20, path);
+        log_warn("subscription is over %zu MiB after unpacking: %s", VLESS_SUB_FILE_MAX >> 20, path);
         return -2;
     }
     if (!ok) {
-        fprintf(stderr, LOG_W "панель прислала испорченный gzip: %s\n", path);
+        log_warn("the panel sent a broken gzip: %s", path);
         return -1;
     }
     return 0;

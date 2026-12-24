@@ -37,6 +37,9 @@
 #include "obfs.h"
 #include "run.h"
 #include "sockmark.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 
 /* ---- заголовки на проводе -------------------------------------------------
@@ -415,9 +418,8 @@ int obfs_mark_sock(int fd) {
     int e = errno;
     if (!told) {
         told = 1;
-        fprintf(stderr, "steer[warn] via: метка 0x%08x на сокет к серверу не встала (%s) — "
-                        "соединение не открываю: без метки оно ушло бы мимо выхода via\n",
-                g_sock_mark, strerror(e));
+        log_error("via: cannot set mark 0x%08x on the server socket (%s), connection not opened: without the "
+                  "mark it would bypass the via output", g_sock_mark, strerror(e));
     }
     errno = e;
     return -1;

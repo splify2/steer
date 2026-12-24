@@ -65,9 +65,10 @@
 /* В минимальном профиле и на стендах модели нет wolfSSL. */
 extern int awg_worker(const char *, uint32_t, int, struct awg_conf *, const struct awg_secrets *) __attribute__((weak));
 #include "awgparams.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_AWG
 
-#define LOG_W "steer[warn] awg: "
-#define LOG_I "steer[info] awg: "
 
 /* ---- метка сокета туннеля ------------------------------------------------------------ */
 
@@ -277,7 +278,8 @@ int awg_run_output(const struct spec *sp, const char *name) {
         !awg_via_check(&c,via,err,sizeof err) && !awg_sock_mark(sp,via,&mark) &&
         !aw_validate(&c,&s,err,sizeof err))
         rc=awg_worker(o->device,mark,via!=NULL,&c,&s);
-    if (rc) fprintf(stderr,LOG_W "%s: %s\n",o->name,*err?err:"не удалось запустить туннель userspace");
+    if (rc) log_error("%s: %s", o->name, log_ascii(err, *err ? "cannot use the tunnel config, run 'steer apply --dry-run' "
+                      "for the reason" : "cannot start the userspace tunnel"));
     awg_conf_free(&c); awg_secrets_wipe(&s);
     return rc;
 }
@@ -291,7 +293,7 @@ static int awg_configure(const struct spec *sp, const struct output *o, int loud
     uint32_t fwmark;
     const char *via = awg_out_via(o);
     if (awg_sock_mark(sp, via, &fwmark) != 0) {
-        fprintf(stderr, LOG_W "выход %s: via %s — такого выхода нет\n", o->name, via);
+        log_error("output %s: via %s: no such output", o->name, via);
         return -1;
     }
     return awg_dev_configure(o->name, o->device, o->awg.conf, fwmark, via, loud, g_awg_fresh, names, nn);
@@ -315,20 +317,19 @@ int awg_apply_all(const struct spec *sp) {
         for (size_t k = 0; k < i; k++)
             if (kind_of(&sp->out[k]) == &kind_awg && !strcmp(sp->out[k].device, o->device)) dup = 1;
         if (dup) {
-            fprintf(stderr, LOG_W "выход %s: устройство %s уже занято другим выходом kind=awg\n",
-                    o->name, o->device);
+            log_error("output %s: device %s already belongs to another awg output", o->name, o->device);
             bad++;
             continue;
         }
         if (use_tun(o,NULL)) {
             if (!awg_worker) {
-                fprintf(stderr,LOG_W "%s: в сборке нет userspace\n",o->name);
+                log_error("output %s: this build has no userspace tunnel", o->name);
                 bad++;
             }
             continue;
         }
         if (warp_waiting(o))
-            fprintf(stderr, LOG_I "выход %s: ждёт файл туннеля от плагина-владельца\n", o->name);
+            log_info("output %s: waiting for the tunnel config from its plugin", o->name);
         else if (awg_configure(sp, o, 1, NULL, 0) != 0) bad++;
         /* В реестр — даже при отказе: устройство могло быть создано до отказа настройки, и
          * снять его потом должен кто-то. */
@@ -343,7 +344,7 @@ int awg_apply_all(const struct spec *sp) {
         char kind[32] = "";
         if (awg_dev_link_query(reg[r], kind, sizeof kind, NULL) == 0 && awg_dev_ours(kind)) {
             awg_dev_link_delete(reg[r]);
-            fprintf(stderr, LOG_I "устройство %s снято — его выхода больше нет\n", reg[r]);
+            log_info("device %s removed, its output is gone", reg[r]);
         }
         awg_dev_state_drop(reg[r]);
     }
@@ -362,17 +363,17 @@ int awg_check_all(const struct spec *sp) {
         struct awg_secrets s;
         char err[256];
         if (awg_conf_load(o->awg.conf, &c, &s, err, sizeof err) != 0) {
-            fprintf(stderr, LOG_W "выход %s: %s\n", o->name, err);
+            fprintf(stderr, "steer: выход %s: %s\n", o->name, err);
             bad++;
             continue;
         }
         if (use_tun(o,&c) && (!awg_worker || aw_validate(&c,&s,err,sizeof err))) {
-            fprintf(stderr, LOG_W "%s: %s\n",o->name,awg_worker?err:"в сборке нет userspace");
+            fprintf(stderr, "steer: %s: %s\n", o->name, awg_worker ? err : "в сборке нет userspace");
             bad++;
         }
         char verr[512];
         if (awg_via_check(&c, awg_out_via(o), verr, sizeof verr) != 0) {
-            fprintf(stderr, LOG_W "выход %s: %s\n", o->name, verr);
+            fprintf(stderr, "steer: выход %s: %s\n", o->name, verr);
             bad++;
         }
         awg_secrets_wipe(&s);
@@ -496,9 +497,9 @@ int awg_revive(const struct spec *sp, const struct output *o, const char *dev,
     char kb[32];
     if (warp_waiting(o) || use_tun(o,NULL)) return 0;
     if (!live_kind_of(dev, kb, sizeof kb))
-        fprintf(stderr, LOG_I "%s: устройства нет — поднимаю\n", dev);
+        log_info("%s: the device is missing, bringing it up", dev);
     else
-        fprintf(stderr, LOG_W "%s: туннель молчит — заново разрешаю Endpoint и перенастраиваю\n", dev);
+        log_warn("%s: the tunnel is silent, resolving the endpoint again and reconfiguring", dev);
     if (awg_configure(sp, o, 0, names, n) != 0) return 0;
     return awg_healthy(o, dev);
 }
@@ -516,7 +517,7 @@ int awg_refresh(const struct spec *sp, const struct output *o) {
     g_awg_fresh = 1;
     int rc = awg_configure(sp, o, 0, NULL, 0);
     g_awg_fresh = 0;
-    if (rc == 0) fprintf(stderr, LOG_I "%s: новая точка — туннель перенастроен с новой сессией\n", o->device);
+    if (rc == 0) log_info("%s: new endpoint, tunnel reconfigured with a new session", o->device);
     return rc;
 }
 

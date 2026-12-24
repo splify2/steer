@@ -14,6 +14,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SUPERVISE
 
 /* -2 — evline_open() ещё не звали (ленивая инициализация из evline_emit); -1 — звали, и
  * труба выключена; иначе — дескриптор. Один процесс — одна труба, глобал оправдан тем же,
@@ -141,8 +144,7 @@ void evline_emit(const char *ev, ...) {
      * нужен (src/daemon/supd.c, «Помощники демона не переживают») — выход тем же SIGTERM, что по
      * PDEATHSIG. Только с меткой демона: у ручного запуска с чужой трубой свои правила. */
     if (mem && n > EVLINE_WRITE_MAX)
-        fprintf(stderr, "steer[warn] событие %s не влезло в трубу: %zu байт при пределе %d — потеряно\n",
-                ev, n, EVLINE_WRITE_MAX);
+        log_warn("event %s does not fit the pipe: %zu bytes, limit %d; dropped", ev, n, EVLINE_WRITE_MAX);
     if (mem && n > 0 && n <= EVLINE_WRITE_MAX) {
         ssize_t w;
         do {

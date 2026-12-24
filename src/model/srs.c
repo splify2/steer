@@ -104,7 +104,7 @@
  * Поэтому adguard_domain не снимается и в исключении: фильтры AdGuard — это «и не (@@-правила)»
  * поверх блок-списка, и без исключения набор не выражался вовсе (splify2-lists#1).
  *
- * Про снятое печатается одна строка steer[warn] на файл (srs_skipped), и файл принимается.
+ * Про снятое печатается одна строка WARN на файл (srs_skipped), и файл принимается.
  * Отказом (−1) остаётся только испорченный файл: половина разобранного набора — не набор.
  *
  * IPv6. Подсети v6 назначения читаются и отдаются с семейством 6 (srs_elem.family); компилятор с
@@ -161,23 +161,23 @@ enum {
     DR_NODEST = 1u << 16, DR_PKGOVER = 1u << 17, DR_ADGUARD = 1u << 18,
 };
 static const struct { unsigned bit; const char *what; } DR_TEXT[] = {
-    { DR_PROC,    "процессы" },
+    { DR_PROC,    "processes" },
     { DR_WIFI,    "Wi-Fi" },
-    { DR_NETTYPE, "тип сети" },
-    { DR_NETFLAG, "признаки сети" },
-    { DR_IFACE,   "адреса интерфейсов" },
-    { DR_QTYPE,   "вид DNS-запроса" },
-    { DR_SPORT,   "порт источника" },
-    { DR_NET,     "транспорт не tcp и не udp" },
-    { DR_PKGRE,   "шаблоны пакетов" },
-    { DR_PORTS,   "портов больше, чем выражается" },
-    { DR_TOPINV,  "«всё, кроме …»" },
-    { DR_LOGINV,  "логическое правило с invert" },
-    { DR_ANDOR,   "«или» внутри «и»" },
-    { DR_AND2,    "«и» с двумя назначениями или источниками" },
-    { DR_EXCL,    "исключение, которое не выражается" },
-    { DR_NODEST,  "правило без назначения" },
-    { DR_ADGUARD, "правила AdGuard с символами, которых не бывает в имени" },
+    { DR_NETTYPE, "network type" },
+    { DR_NETFLAG, "network flags" },
+    { DR_IFACE,   "interface addresses" },
+    { DR_QTYPE,   "DNS query type" },
+    { DR_SPORT,   "source port" },
+    { DR_NET,     "network other than tcp and udp" },
+    { DR_PKGRE,   "package patterns" },
+    { DR_PORTS,   "too many ports" },
+    { DR_TOPINV,  "everything except" },
+    { DR_LOGINV,  "inverted logical rule" },
+    { DR_ANDOR,   "or inside and" },
+    { DR_AND2,    "and with two destinations or sources" },
+    { DR_EXCL,    "unsupported exclusion" },
+    { DR_NODEST,  "rule without a destination" },
+    { DR_ADGUARD, "AdGuard rules with characters not allowed in names" },
 };
 
 /* ---- файл и распаковка ---------------------------------------------------------------- */
@@ -195,9 +195,14 @@ static void file_close(struct srs_file *f) {
     f->map = NULL;
 }
 
-static int errf(struct err *e, const char *path, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
-static int errf(struct err *e, const char *path, const char *fmt, ...) {
+/* en — причина для журнала (srs_why); fmt — ответ человеку. */
+static __thread char g_why[96];
+const char *srs_why(void) { return g_why; }
+
+static int errf(struct err *e, const char *path, const char *en, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static int errf(struct err *e, const char *path, const char *en, const char *fmt, ...) {
+    snprintf(g_why, sizeof(g_why), "%s", en);
     char msg[600];
     int k = snprintf(msg, sizeof(msg), "srs: %.300s: ", path);
     if (k < 0) k = 0;
@@ -215,14 +220,14 @@ static int errf(struct err *e, const char *path, const char *fmt, ...) {
 static int file_open(const char *path, struct srs_file *f, struct stat *st, struct err *e) {
     memset(f, 0, sizeof(*f));
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return errf(e, path, "не открылся (%s)", strerror(errno));
+    if (fd < 0) return errf(e, path, strerror(errno), "не открылся (%s)", strerror(errno));
     if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode)) {
         close(fd);
-        return errf(e, path, "не файл");
+        return errf(e, path, "not a regular file", "не файл");
     }
     if (st->st_size < 6 || st->st_size > 64L * 1024 * 1024) {
         close(fd);
-        return errf(e, path, "неправдоподобный размер %lld", (long long)st->st_size);
+        return errf(e, path, "unlikely size", "неправдоподобный размер %lld", (long long)st->st_size);
     }
     f->size = (size_t)st->st_size;
     /* mmap, а не чтение в кучу: сжатое тело лежит в кэше страниц и так, и своя копия в куче
@@ -243,19 +248,19 @@ static int file_open(const char *path, struct srs_file *f, struct stat *st, stru
         if (!b || got != f->size) {
             free(b);
             close(fd);
-            return errf(e, path, "файл не прочитался целиком");
+            return errf(e, path, "short read", "файл не прочитался целиком");
         }
         f->map = b;
     }
     close(fd);
     if (memcmp(f->map, "SRS", 3) != 0) {
         file_close(f);
-        return errf(e, path, "это не набор правил sing-box (нет подписи SRS)");
+        return errf(e, path, "not a sing-box rule set (no SRS signature)", "это не набор правил sing-box (нет подписи SRS)");
     }
     unsigned ver = f->map[3];
     if (ver < 1 || ver > SRS_VER_MAX) {
         file_close(f);
-        return errf(e, path, "версия формата %u, эта сборка знает 1..%d", ver, SRS_VER_MAX);
+        return errf(e, path, "unknown format version", "версия формата %u, эта сборка знает 1..%d", ver, SRS_VER_MAX);
     }
     /* zlib-обёртка (RFC 1950): два байта заголовка, дальше сырой DEFLATE, в конце Adler-32.
      * Заголовок снимаем сами и проверяем — без проверки битый файл выглядел бы как файл с
@@ -266,7 +271,7 @@ static int file_open(const char *path, struct srs_file *f, struct stat *st, stru
     if (zn < 6 || (cmf & 0x0F) != 8 || (cmf >> 4) > 7 ||
         ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
         file_close(f);
-        return errf(e, path, "тело сжато не zlib-ом (CMF %02x FLG %02x)", cmf, flg);
+        return errf(e, path, "body is not zlib", "тело сжато не zlib-ом (CMF %02x FLG %02x)", cmf, flg);
     }
     return 0;
 }
@@ -359,20 +364,20 @@ static uint64_t rd_u64be(struct rd *r) {
 /* Конец тела: ни байта сверх разобранного, поток дошёл до последнего блока, Adler-32 сошёлся.
  * Хвост означает, что раскладка понята неверно, даже если всё «разобралось». */
 static int rd_finish(struct rd *r, const char *path, struct err *e) {
-    if (r->err) return errf(e, path, "набор не разобран");
-    if (r->len != r->pos) return errf(e, path, "после разбора осталось %zu байт", r->len - r->pos);
+    if (r->err) return errf(e, path, "cannot parse the set", "набор не разобран");
+    if (r->len != r->pos) return errf(e, path, "extra bytes after the set", "после разбора осталось %zu байт", r->len - r->pos);
     unsigned char extra;
     long k = puff_stream_read(&r->ps, &extra, 1);
     if (k != 0 || !puff_stream_done(&r->ps))
-        return errf(e, path, k > 0 ? "после разбора остались байты" : "тело не распаковалось");
+        return errf(e, path, k > 0 ? "extra bytes after the set" : "body cannot be unpacked", k > 0 ? "после разбора остались байты" : "тело не распаковалось");
     unsigned long at = r->ps.incnt;
-    if (at + 4 > r->zlen) return errf(e, path, "нет контрольной суммы zlib");
-    if (at + 4 < r->zlen) return errf(e, path, "лишние байты после контрольной суммы zlib");
+    if (at + 4 > r->zlen) return errf(e, path, "no zlib checksum", "нет контрольной суммы zlib");
+    if (at + 4 < r->zlen) return errf(e, path, "extra bytes after the zlib checksum", "лишние байты после контрольной суммы zlib");
     const unsigned char *t = r->zbody + at;
     unsigned long want = ((unsigned long)t[0] << 24) | ((unsigned long)t[1] << 16) |
                          ((unsigned long)t[2] << 8) | t[3];
     if (want != puff_stream_adler(&r->ps))
-        return errf(e, path, "контрольная сумма тела не сошлась — файл испорчен");
+        return errf(e, path, "checksum mismatch, the file is broken", "контрольная сумма тела не сошлась — файл испорчен");
     return 0;
 }
 
@@ -1385,9 +1390,9 @@ static void build_skipped(struct srs_set *s) {
     size_t k = 0;
     int w;
     if (s->dropped)
-        w = snprintf(s->skipped, sizeof(s->skipped), "снято правил: %zu (", s->dropped);
+        w = snprintf(s->skipped, sizeof(s->skipped), "rules skipped: %zu (", s->dropped);
     else
-        w = snprintf(s->skipped, sizeof(s->skipped), "снято элементов (");
+        w = snprintf(s->skipped, sizeof(s->skipped), "items skipped (");
     if (w > 0) k = (size_t)w;
     const char *sep = "";
     for (size_t i = 0; i < sizeof(DR_TEXT) / sizeof(DR_TEXT[0]); i++) {
@@ -1418,7 +1423,7 @@ static struct srs_set *prescan(const char *path, struct err *e) {
     if (!r || !s || !(s->path = strdup(path))) {
         free(r); free(s);
         file_close(&f);
-        errf(e, path, "нет памяти");
+        errf(e, path, "out of memory", "нет памяти");
         return NULL;
     }
     s->dev = st.st_dev;
@@ -1444,7 +1449,7 @@ static struct srs_set *prescan(const char *path, struct err *e) {
     if (occ_reserve(s, occ) != 0) bad = 1;
     s->occ_n = occ;
     int code = r->err;
-    int rc = bad ? errf(e, path, "%s", rd_errtext(code)) : rd_finish(r, path, e);
+    int rc = bad ? errf(e, path, "broken content", "%s", rd_errtext(code)) : rd_finish(r, path, e);
     free(r);
     file_close(&f);
     if (rc != 0) { set_free(s); return NULL; }
@@ -1484,7 +1489,7 @@ static int same_file(const struct srs_set *s, const struct stat *st) {
 
 int srs_open(const char *path, const struct srs_set **out, struct err *e) {
     struct stat st;
-    if (stat(path, &st) != 0) return errf(e, path, "не открылся (%s)", strerror(errno));
+    if (stat(path, &st) != 0) return errf(e, path, strerror(errno), "не открылся (%s)", strerror(errno));
     for (size_t i = 0; i < g_cache_n; i++) {
         struct srs_set *c = g_cache[i];
         if (strcmp(c->path, path) != 0) continue;
@@ -1930,10 +1935,10 @@ int srs_walk(const struct srs_set *s, unsigned want, const uint8_t *sel,
      * их не туда. Отказ; следующий вызов srs_open разберёт новый файл. */
     if (!same_file(s, &st)) {
         file_close(&f);
-        return errf(e, s->path, "файл изменился во время чтения — повторите");
+        return errf(e, s->path, "the file changed while being read", "файл изменился во время чтения — повторите");
     }
     struct rd *r = malloc(sizeof(*r));
-    if (!r) { file_close(&f); return errf(e, s->path, "нет памяти"); }
+    if (!r) { file_close(&f); return errf(e, s->path, "out of memory", "нет памяти"); }
     rd_init(r, &f);
     struct walk w = { r, s, want, sel, cb, ctx, 0 };
     uint64_t nrules = rd_uvarint(r);
@@ -1943,8 +1948,8 @@ int srs_walk(const struct srs_set *s, unsigned want, const uint8_t *sel,
         if (walk_rule(&w, 0, &occ) != 0) bad = 1;
     int rc;
     if (w.stop) rc = w.stop;
-    else if (bad) rc = errf(e, s->path, "%s", rd_errtext(r->err));
-    else if (occ != s->occ_n) rc = errf(e, s->path, "файл изменился во время чтения — повторите");
+    else if (bad) rc = errf(e, s->path, "broken content", "%s", rd_errtext(r->err));
+    else if (occ != s->occ_n) rc = errf(e, s->path, "the file changed while being read", "файл изменился во время чтения — повторите");
     else rc = rd_finish(r, s->path, e);
     free(r);
     file_close(&f);

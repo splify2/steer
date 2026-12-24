@@ -22,6 +22,9 @@
 #include "pxwire.h"
 #include "stack.h"
 #include "scrypto.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
 #define SS_CHUNK 0x3FFF          /* предел куска AEAD (SIP004); отправляем такими же и в 2022 */
 #define SS2022_CHUNK 0xFFFF      /* предел куска SIP022: сервер 2022 вправе прислать столько */
@@ -98,8 +101,8 @@ static int ss_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
         static __thread time_t said;
         time_t now = stack_now_s();
         if (now - said >= 10) { said = now;
-            fprintf(stderr, "steer[warn]: shadowsocks 2022: UDP не поддержан (сессии/AES-ECB), "
-                            "датаграммы узла %s не пойдут\n", n->name); }
+            log_warn("shadowsocks 2022: UDP is not supported (sessions, AES-ECB), datagrams of node %s will not "
+                     "pass", n->name); }
         return -1;
     }
     return 0;
@@ -305,7 +308,7 @@ static void udp_partial_note(const char *who) {
     time_t now = stack_now_s();
     if (now - said < 10) return;
     said = now;
-    fprintf(stderr, "steer[warn]: %s: буфер UDP полон — остаток пачки датаграмм потерян\n", who);
+    log_warn("%s: UDP buffer is full, the rest of the datagram batch is lost", who);
 }
 
 /* UDP: data — череда [длина(2)][датаграмма] (dgram_frame). Каждую — своим пакетом в сокет. */

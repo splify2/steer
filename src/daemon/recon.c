@@ -212,8 +212,10 @@
 #include "rtnl.h"
 #include "fostate.h"
 #include "failover_int.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_APPLY
 
-#define LOG_W "steer[warn] ctl: "
 
 /* Наши таблицы в ядре (nfd_table_fp): таблица движка во всех семействах; появившаяся или
  * пропавшая таблица — тоже другой отпечаток. 0 — снято; -1 — ядро не ответило. */
@@ -236,7 +238,7 @@ static int kernel_route(const struct spec *sp, const struct output *so, struct f
     active_get_st(outs, so->name, rec, sizeof(rec));
     if (!strcmp(rec, "-")) {
         if (routing_failed_ok(&f, so->on_fail)) return KR_OK;
-        *why = "маршрутизация выхода в отказе — не та, что ставит его on_fail";
+        *why = "routing of the failed output does not match its on_fail";
         return KR_WATCH;
     }
     size_t mn = out_members_n(sp, so);
@@ -250,7 +252,7 @@ static int kernel_route(const struct spec *sp, const struct output *so, struct f
         if (device_present(mo->device)) present = 1;
         if (f.table == TBL_DEV && !strcmp(f.dev, mo->device)) member = 1;
     }
-    if (!f.rule) { *why = "правила fwmark нет"; return KR_REBIND; }
+    if (!f.rule) { *why = "no fwmark rule"; return KR_REBIND; }
     /* Таблица ведёт в одно из устройств выхода — годится (TBL_OTHER — маршрут есть, но устройство
      * из него не вычитать: не трогаем). Иначе годится только то, что ставит apply, когда ни
      * одного устройства нет: запрет при on_fail=drop, пустая таблица при direct и zapret. */
@@ -259,7 +261,7 @@ static int kernel_route(const struct spec *sp, const struct output *so, struct f
                                ? f.table == TBL_BLACKHOLE || (f.table == TBL_EMPTY && f.backstop)
                                : f.table == TBL_EMPTY));
     if (!ok) {
-        *why = f.table == TBL_EMPTY ? "таблица выхода пуста" : "таблица выхода ведёт не туда";
+        *why = f.table == TBL_EMPTY ? "output table is empty" : "output table points elsewhere";
         return KR_REBIND;
     }
     if (out_route6(so) && rules6[0]) {
@@ -268,11 +270,11 @@ static int kernel_route(const struct spec *sp, const struct output *so, struct f
         struct route_facts f6 = route_facts_of(rules6, routes6, so->mark, so->table);
         free(routes6);
         if (!f6.known) return KR_OK;
-        if (!f6.rule) { *why = "правила fwmark IPv6 нет"; return KR_REBIND; }
+        if (!f6.rule) { *why = "no IPv6 fwmark rule"; return KR_REBIND; }
         /* При живом IPv4 половина IPv6 — маршрут в устройство или запрет (IPv6 на устройстве
          * выключен), но не пустота: пустая таблица IPv6 пустила бы IPv6 выхода напрямую. */
         if (member && f6.table == TBL_EMPTY && !f6.backstop) {
-            *why = "таблица IPv6 выхода пуста";
+            *why = "IPv6 output table is empty";
             return KR_REBIND;
         }
     }
@@ -395,7 +397,7 @@ int recon_decide(const struct recon_state *st, const struct recon_plan *p, const
         /* Что стоит, не знаем — набор ставится заново. */
         full = 1;
         d->watch = 1;
-        fprintf(stderr, LOG_W "набор правил в ядре не прочитать — ставлю набор правил заново\n");
+        log_warn("cannot read the ruleset from the kernel, loading it again");
     }
     /* Таблицы нет или она не та, что ставили мы, — в ядре побывал кто-то ещё (`steer down`,
      * `steer apply` из init): что там теперь стоит, не знаем — всё заново. */
@@ -405,17 +407,16 @@ int recon_decide(const struct recon_state *st, const struct recon_plan *p, const
     if (!d->ruleset && t.fp != st->kfp) {
         d->ruleset = 1;
         d->watch = 1;
-        fprintf(stderr, LOG_W "набор правил в ядре изменён снаружи (цепочки, правила или наборы "
-                              "не те, что ставило ядро steer) — ставлю набор правил заново\n");
+        log_warn("ruleset in the kernel was changed by someone else (chains, rules or sets differ), loading it "
+                 "again");
     }
     /* Элементы статических наборов (шапка, «СВЕРКА ЭЛЕМЕНТОВ»): сводку ядра снял план. Нет её
      * у плана или у применённого — элементы не сверяются. */
     if (!d->ruleset && st->kel_ok && p->kel_ok && (p->kel != st->kel || p->kel_n != st->kel_n)) {
         d->ruleset = 1;
         d->watch = 1;
-        fprintf(stderr, LOG_W "элементы статических наборов в ядре не те, что ставило ядро steer (в "
-                              "ядре %llu, после загрузки было %llu) — ставлю набор правил заново\n",
-                (unsigned long long)p->kel_n, (unsigned long long)st->kel_n);
+        log_warn("static set elements in the kernel differ (%llu now, %llu after load), loading the ruleset "
+                 "again", (unsigned long long)p->kel_n, (unsigned long long)st->kel_n);
     }
     /* Правила выходов — одним дампом на все выходы, и только если сверять есть что. */
     char *rules = NULL, *rules6 = NULL;      /* дампы правил — в куче, любой длины (rtnl_rules_dup) */
@@ -444,8 +445,8 @@ int recon_decide(const struct recon_state *st, const struct recon_plan *p, const
                                   &why);
             if (kr == KR_OK) continue;
             d->watch = 1;
-            fprintf(stderr, LOG_W "выход %s: %s — %s\n", o->name, why,
-                    kr == KR_REBIND ? "привязываю заново" : "сторожу внеочередной проход");
+            log_warn("output %s: %s, %s", o->name, why, kr == KR_REBIND ? "setting the route again" : "asking "
+                     "for an extra pass");
             if (kr == KR_WATCH) continue;
             kern = 1;
         }
@@ -583,11 +584,11 @@ int recon_kernel_drift(const struct recon_state *st, const char **why) {
     if (kernel_fp(&t) != 0) return -1;
     if (!(t.fams & 1)) return 2;
     if (t.handle != st->handle) {
-        *why = "таблицу ядра steer заменили мимо демона";
+        *why = "the steer table was replaced behind the daemon";
         return 1;
     }
     if (t.fp != st->kfp) {
-        *why = "цепочки, правила или наборы не те, что ставило ядро steer";
+        *why = "chains, rules or sets differ from what steer loaded";
         return 1;
     }
     return 0;

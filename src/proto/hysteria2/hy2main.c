@@ -36,9 +36,11 @@
 #include "hy2cmd.h"
 #include "peerpath.h"
 #include "watchretry.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_HYSTERIA2
 
-#define LOG_W2 "steer[warn]: "
-#define LOG_I2 "steer[info]: "
 
 /* Узлы подписки — в куче по числу узлов в файле (hy2_load_sub), а не массив на заданное число. */
 static struct hy2_node *g_nodes;
@@ -58,7 +60,7 @@ static int *sel_alloc(const struct pk_tun *o, size_t cnt, size_t *cap) {
 
 static int load_nodes_file(const char *path, size_t *cnt, struct hy2_sub_stats *st) {
     g_nodes = hy2_load_sub(path, cnt, st);
-    if (!g_nodes) { fprintf(stderr, LOG_W2 "%s не читается (или больше 64 МиБ)\n", path); return 2; }
+    if (!g_nodes) { log_error("cannot read %s (or it is over 64 MiB)", path); return 2; }
     return 0;
 }
 
@@ -69,11 +71,11 @@ static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct hy2_sub_stats *st) {
     char err[400];
     if (strcmp(o->kind, "tunnel:hysteria2") != 0) {
-        fprintf(stderr, LOG_W2 "выход %s не hysteria2 (kind %s)\n", o->tun.name, o->kind);
+        log_error("output %s is not hysteria2 (kind %s)", o->tun.name, o->kind);
         return 2;
     }
     if (pk_tun_load(o, &g_t, err, sizeof err) != 0 || pk_tun_check(&g_t, err, sizeof err) != 0) {
-        fprintf(stderr, LOG_W2 "outputs.%s: %s\n", o->tun.name, err);
+        log_error("outputs.%s: %s", o->tun.name, log_ascii(err, "bad settings, run 'steer apply --dry-run' for the reason"));
         return 2;
     }
     int rc = load_nodes_file(g_t.sub_file, cnt, st);
@@ -144,7 +146,8 @@ int cmd_hysteria2_nodes(const struct pk_out *po, const char *out_name, int insec
     size_t cnt = 0;
     struct hy2_sub_stats st;
     int by_file = out_name && out_name[0] == '/';
-    if (!by_file && !po) { fprintf(stderr, LOG_W2 "выход %s: нужен --conf (steer hysteria2-nodes зовёт ядро)\n", out_name); return 2; }
+    if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer hysteria2-nodes зовёт ядро)\n",
+                                   out_name); return 2; }
     int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st);
     if (rc) return rc;
     if (!by_file) o = &g_t;
@@ -174,7 +177,8 @@ int cmd_hysteria2_probe(const struct pk_out *po, const char *out_name, int node,
     size_t cnt = 0;
     struct hy2_sub_stats st;
     int by_file = out_name && out_name[0] == '/';
-    if (!by_file && !po) { fprintf(stderr, LOG_W2 "выход %s: нужен --conf (steer hysteria2-probe зовёт ядро)\n", out_name); return 2; }
+    if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer hysteria2-probe зовёт ядро)\n",
+                                   out_name); return 2; }
     int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st);
     if (rc) return rc;
     if (!by_file) o = &g_t;
@@ -262,13 +266,13 @@ static void *geo_thread(void *arg) {
         if (geo_trace_exit(dev, &g_geo, why, sizeof(why),NULL,NULL) == 0) {
             __atomic_store_n(&g_geo_state, 1, __ATOMIC_RELEASE);
             if (node_cc(g_cur->name, cc) && strcmp(cc, g_geo.cc) != 0)
-                fprintf(stderr, LOG_W2 "узел %s назван страной %s, а выход виден из %s\n", g_cur->name, cc,
-                        g_geo.cc);
+                log_warn("node %s is named after country %s, but the exit is seen from %s", g_cur->name, cc,
+                         g_geo.cc);
             return NULL;
         }
         if (tries == 0) sleep(20);
     }
-    fprintf(stderr, LOG_I2 "страна выхода не определилась: %s\n", why);
+    log_info("exit country is unknown: %s", why_en(why));
     __atomic_store_n(&g_geo_state, 2, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -620,7 +624,7 @@ static void *nw_thread(void *arg) {
             path_failure = path_lost;
             fails = 0;
             nw_down(why);
-            fprintf(stderr, LOG_W2 "узел %s не отвечает: %s — проверяю узлы\n", cur->name, why);
+            log_warn("node %s does not answer: %s; checking the nodes", cur->name, why_en(why));
             due = nw_now_ms();
             retry = WATCH_RETRY_FIRST_MS;
             attempts = 0;
@@ -645,13 +649,13 @@ static void *nw_thread(void *arg) {
             g_nw.kick = 0;
             pthread_mutex_unlock(&g_nw.mu);
             nw_up(1);
-            fprintf(stderr, LOG_I2 "узел %s снова отвечает\n", cur->name);
+            log_info("node %s answers again", cur->name);
             due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
             continue;
         }
         if (w >= 0) {
-            fprintf(stderr, LOG_W2 "вместо %s ответил %s — выхожу, чтобы выбрать узел заново\n",
-                    cur->name, g_nw.nodes[w].name);
+            log_warn("node %s answered instead of %s, exiting to choose a node again", g_nw.nodes[w].name,
+                     cur->name);
             /* Only the winner of this DOWN round, after its own successful /auth.
              * No up and no winning node passed on: the replacement must probe anew. */
             if (getenv("STEER_SUPD")) evline_emit(EVLINE_HY2_RESELECT, (const char *)NULL);
@@ -700,8 +704,7 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
     pthread_attr_destroy(&a);
     if (err) {
         pthread_mutex_unlock(&g_nw.mu);
-        fprintf(stderr, LOG_W2 "поток слежки за узлом не создался (%s) — потерю узла клиент "
-                        "не заметит\n", strerror(err));
+        log_error("node watch thread not created (%s), a lost node will not be noticed", strerror(err));
         /* Готово устройство, не обязательно узел: без watch здоровье проверяет демон. */
         nw_up(0);
         return;
@@ -749,13 +752,11 @@ static void h2_ready(void *arg, const char *dev) {
     pthread_t st;
     int err = pthread_create(&st, NULL, state_thread, NULL);
     if (!err) pthread_detach(st);
-    else fprintf(stderr, LOG_W2 "поток состояния не создался (%s) — состояние и адрес узла "
-                                "не будут обновляться\n", strerror(err));
+    else log_warn("state thread not created (%s), state and node address will not be updated", strerror(err));
     watch_start(ra->nodes, ra->sel, ra->sel_n, ra->cur, ra->checked, dev);
     if (!ra->nodes[ra->cur].lazy && geo_dev[0]) start_geo();
     if (!evline_enabled())
-        fprintf(stderr, LOG_I2 "%s поднят; маршрут выхода к нему ставит демон — без демона "
-                        "таблица выхода не тронута\n", dev);
+        log_info("%s is up, the daemon sets the route to it", dev);
 }
 
 #ifdef STEER_HY2_INITIAL_READY_TEST
@@ -780,7 +781,7 @@ static void hy_race_start(void *arg, int id, size_t k, size_t n) {
     evline_emit("node", "n", EVLINE_INT, (long)k, "total", EVLINE_INT, (long)n, (const char *)NULL);
 }
 static void hy_race_fail(void *arg, int id, const char *why) {
-    fprintf(stderr, LOG_I2 "%s — %s\n", ((const struct hy2_node *)arg)[id].name, why);
+    log_info("node %s: %s", ((const struct hy2_node *)arg)[id].name, why_en(why));
 }
 
 /* На холодном старте гоняются только обычные узлы. Первый lazy остаётся
@@ -809,7 +810,7 @@ static int hy_choose(struct hy2_node *nodes, const int *sel, size_t n) {
         struct pool_race pr = { .n = n, .ids = sel, .probe = hy_race_probe, .arg = nodes,
                                 .on_start = hy_race_start, .on_fail = hy_race_fail };
         chosen = pool_race_first(&pr, why, sizeof why);
-        if (chosen >= 0) fprintf(stderr, LOG_I2 "выбран %s (%s)\n", nodes[chosen].name, why);
+        if (chosen >= 0) log_info("node %s chosen (%s)", nodes[chosen].name, why_en(why));
     }
     free(eager);
     return chosen >= 0 ? chosen : fallback;
@@ -837,14 +838,15 @@ int cmd_hysteria2(const struct pk_out *po) {
         h2_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет пригодных узлов hysteria2",
                     (const char *)NULL);
-        fprintf(stderr, LOG_W2 "в подписке нет пригодных узлов hysteria2 (пропущено %zu, чужих %zu)\n",
-                st.skipped, st.foreign);
+        log_error("no usable hysteria2 nodes in the subscription (skipped %zu, other protocols %zu)",
+                  st.skipped, st.foreign);
         for (size_t i = 0; i < st.reasons_n; i++)
-            fprintf(stderr, LOG_W2 "  %s — узлов %zu%s%s\n", st.reasons[i].reason, st.reasons[i].count,
-                    st.reasons[i].example[0] ? ", например " : "", st.reasons[i].example);
+            log_warn("nodes skipped: %zu%s%s; the reason is in 'steer hysteria2-nodes OUTPUT'",
+                     st.reasons[i].count, st.reasons[i].example[0] ? ", for example " : "",
+                     st.reasons[i].example);
         return 1;
     }
-    fprintf(stderr, LOG_I2 "узлов %zu (пропущено %zu, чужих %zu)\n", cnt, st.skipped, st.foreign);
+    log_info("nodes: %zu (skipped %zu, other protocols %zu)", cnt, st.skipped, st.foreign);
 
     size_t sel_cap;
     int *sel = sel_alloc(o, cnt, &sel_cap);          /* живёт до конца процесса: его читает сторож */
@@ -853,7 +855,7 @@ int cmd_hysteria2(const struct pk_out *po) {
         h2_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
         evline_emit("nonode", "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                     "total", EVLINE_INT, (long)cnt, (const char *)NULL);
-        fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — проверьте nodes\n", cnt);
+        log_error("none of the selected nodes is in the subscription (%zu usable in total), check nodes", cnt);
         return 1;
     }
     size_t before = sel_n;
@@ -862,15 +864,15 @@ int cmd_hysteria2(const struct pk_out *po) {
         h2_probe_report("all_excluded", 0, (int)before);
         evline_emit("excluded", "total", EVLINE_INT, (long)before, (const char *)NULL);
         evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude, exclude_name, only или only_name", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name, only или only_name — проверьте "
-                        "исключение и подписку\n", before);
+        log_error("all %zu candidate nodes are excluded by exclude, exclude_name, only or only_name; check them "
+                  "and the subscription", before);
         return 1;
     }
     int chosen = pk_node_named(o) ? sel[0] : hy_choose(nodes, sel, sel_n);
     if (chosen < 0) {
         h2_probe_report("failed", 0, (int)sel_n);
         evline_emit("down", "why", EVLINE_STR, "ни один узел подписки не отвечает", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "ни один узел подписки не отвечает\n");
+        log_error("no node of the subscription answers");
         return 1;
     }
     static struct ready_arg ra;

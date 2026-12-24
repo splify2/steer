@@ -26,10 +26,12 @@
 #include "jsonw.h"
 #include "pktun.h"
 #include "device_name.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_VLESS
 
 /* Без слова tunnel: подъём выхода и разбор подписки — это ещё не туннель. */
-#define LOG_W2 "steer[warn]: "
-#define LOG_I2 "steer[info]: "
 
 /* ---- подкоманда steer vless -------------------------------------------------
  *
@@ -52,7 +54,7 @@ static int load_nodes_file(const char *path, size_t *cnt, struct vless_sub_stats
      * sub.c: там же, где формат и разбирается, и там же, где это можно проверить стендом. */
     free(g_nodes);
     g_nodes = vless_load_sub(path, cnt, st);
-    if (!g_nodes) { fprintf(stderr, LOG_W2 "%s не читается\n", path); return 2; }
+    if (!g_nodes) { log_error("cannot read %s", path); return 2; }
     return 0;
 }
 
@@ -64,18 +66,17 @@ static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stats *st) {
     char err[400];
     if (strcmp(o->kind, "tunnel:vless") != 0) {
-        fprintf(stderr, LOG_W2 "выход %s не vless (kind %s)\n", o->tun.name, o->kind);
+        log_error("output %s is not vless (kind %s)", o->tun.name, o->kind);
         return 2;
     }
     if (pk_tun_load(o, &g_t, err, sizeof err) != 0 || pk_tun_check(&g_t, err, sizeof err) != 0) {
-        fprintf(stderr, LOG_W2 "outputs.%s: %s\n", o->tun.name, err);
+        log_error("outputs.%s: %s", o->tun.name, log_ascii(err, "bad settings, run 'steer apply --dry-run' for the reason"));
         return 2;
     }
     /* insecure выхода — ДО разбора подписки: от него зависит, пригодны ли узлы с allowInsecure. */
     vless_set_insecure(g_t.insecure);
     if (g_t.insecure)
-        fprintf(stderr, LOG_W2 "выход %s: insecure — сертификат узлов security=tls НЕ проверяется\n",
-                o->tun.name);
+        log_warn("output %s: insecure, certificates of nodes with security=tls are NOT checked", o->tun.name);
     int rc = load_nodes_file(g_t.sub_file, cnt, st);
     if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
     return rc;
@@ -200,7 +201,8 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
      * разбора, что в load_nodes, — поэтому перечень по файлу с флагом нумерует узлы ровно как выход
      * с `insecure: true`, а без флага — как выход без него. */
     if (by_file) vless_set_insecure(insecure);
-    if (!by_file && !po) { fprintf(stderr, LOG_W2 "выход %s: нужен --conf (steer vless-nodes зовёт ядро)\n", out_name); return 2; }
+    if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer vless-nodes зовёт ядро)\n",
+                                   out_name); return 2; }
     int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st);
     if (rc) return rc;
     if (!by_file) o = &g_t;
@@ -248,7 +250,8 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
      * не «как поднимется выход». */
     int by_file = out_name && out_name[0] == '/';
     if (by_file) vless_set_insecure(insecure);       /* как у vless-nodes: номера те же */
-    if (!by_file && !po) { fprintf(stderr, LOG_W2 "выход %s: нужен --conf (steer vless-probe зовёт ядро)\n", out_name); return 2; }
+    if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer vless-probe зовёт ядро)\n",
+                                   out_name); return 2; }
     int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st);
     if (rc) return rc;
     if (!by_file) o = &g_t;
@@ -359,8 +362,7 @@ static void vl_probe_report(const char *state, int node, int total) {
 static void vl_ready(void *arg, const char *dev) {
     (void)arg;
     if (!evline_enabled())
-        fprintf(stderr, LOG_I2 "%s поднят; маршрут выхода к нему ставит демон — без демона "
-                        "таблица выхода не тронута\n", dev);
+        log_info("%s is up, the daemon sets the route to it", dev);
 }
 
 /* Узел глазами пула: проверка — та же vless_probe, что при подъёме и у `vless-probe`. */
@@ -392,7 +394,7 @@ static void vl_race_start(void *arg, int id, size_t k, size_t n) {
     evline_emit("node", "n", EVLINE_INT, (long)k, "total", EVLINE_INT, (long)n, (const char *)NULL);
 }
 static void vl_race_fail(void *arg, int id, const char *why) {
-    fprintf(stderr, LOG_I2 "%s — %s\n", ((const struct vless_node *)arg)[id].name, why);
+    log_info("node %s: %s", ((const struct vless_node *)arg)[id].name, why_en(why));
 }
 
 /* insecure — в diag ядра (steer-api.md, 2.3): warn, пока ключ включён. Строка едет полем diag файла
@@ -428,25 +430,24 @@ int cmd_vless(const struct pk_out *po) {
         vl_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет пригодных узлов",
                      (const char *)NULL);
-        fprintf(stderr, LOG_W2 "в подписке нет пригодных узлов "
-                        "(пропущено %zu, чужих протоколов %zu)\n", st.skipped, st.foreign);
+        log_error("no usable nodes in the subscription (skipped %zu, other protocols %zu)", st.skipped,
+                  st.foreign);
         /* Причины — в журнал тоже, а не только в ubus: подъём выхода идёт из procd, и
          * человек, который смотрит logread, иначе видит ровно то же «пропущено 26» без
          * объяснения, из-за которого и завёлся splicicd#16. */
         for (size_t i = 0; i < st.reasons_n; i++)
-            fprintf(stderr, LOG_W2 "  %s — узлов %zu%s%s\n", st.reasons[i].reason,
-                    st.reasons[i].count, st.reasons[i].example[0] ? ", например " : "",
-                    st.reasons[i].example);
+            log_warn("nodes skipped: %zu%s%s; the reason is in 'steer vless-nodes OUTPUT'", st.reasons[i].count,
+                     st.reasons[i].example[0] ? ", for example " : "", st.reasons[i].example);
         return 1;
     }
-    fprintf(stderr, LOG_I2 "узлов %zu (пропущено %zu, чужих %zu)\n", cnt, st.skipped, st.foreign);
+    log_info("nodes: %zu (skipped %zu, other protocols %zu)", cnt, st.skipped, st.foreign);
 
     /* Кандидаты в порядке предпочтения. Пустой `nodes` (и прежнее `node: -1`) означает «вся
      * подписка», выбранное подмножество — только его узлы и только в написанном порядке. Одна
      * функция на подъём и на `vless-probe`: покажи диагностика другой порядок, она объясняла
      * бы не тот перебор, который случится (pk_node_list, src/plugkit/pktun.c). */
     int *sel = calloc(cnt + 1, sizeof(int));           /* кандидатов не больше узлов подписки */
-    if (!sel) { fprintf(stderr, LOG_W2 "нет памяти под список кандидатов\n"); return 1; }
+    if (!sel) { log_error("out of memory for the candidate list"); return 1; }
     size_t sel_n = pk_node_list(o, cnt, sel, cnt + 1);
     if (!sel_n) {
         /* Сюда попадают только выборы, целиком уехавшие за пределы подписки: она обновилась,
@@ -462,13 +463,12 @@ int cmd_vless(const struct pk_out *po) {
         evline_emit("nonode",
                      "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                      "total", EVLINE_INT, (long)cnt, (const char *)NULL);
-        fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — "
-                        "проверьте nodes\n", cnt);
+        log_error("none of the selected nodes is in the subscription (%zu usable in total), check nodes", cnt);
         return 1;
     }
     if (sel_n < o->chosen_n)
-        fprintf(stderr, LOG_W2 "узлов выбрано %zu, в подписке есть %zu — остальные номера "
-                        "вне подписки\n", o->chosen_n, sel_n);
+        log_warn("%zu nodes selected, %zu of them are in the subscription, the other numbers are outside it",
+                 o->chosen_n, sel_n);
     /* transport: — фильтр по транспорту узла. Не осталось никого — отказ со своей причиной, а
      * не перебор чего попало: человек написал `transport: ws`, и увести туннель на tcp-узел
      * значило бы молча сменить путь трафика (например, мимо CDN). */
@@ -478,8 +478,8 @@ int cmd_vless(const struct pk_out *po) {
         vl_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет узлов с транспортом из transport",
                     (const char *)NULL);
-        fprintf(stderr, LOG_W2 "среди %zu выбранных узлов нет ни одного с транспортом из "
-                        "transport — проверьте transport и подписку\n", before);
+        log_error("none of %zu selected nodes has a transport from transport, check transport and the "
+                  "subscription", before);
         return 1;
     }
     /* exclude, exclude_name — тот же довод: все кандидаты исключены — отказ со своей причиной, а
@@ -491,8 +491,8 @@ int cmd_vless(const struct pk_out *po) {
         evline_emit("excluded", "total", EVLINE_INT, (long)before, (const char *)NULL);
         evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude, exclude_name, only или only_name",
                     (const char *)NULL);
-        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name, only или only_name — "
-                        "проверьте исключение и подписку\n", before);
+        log_error("all %zu candidate nodes are excluded by exclude, exclude_name, only or only_name; check them "
+                  "and the subscription", before);
         return 1;
     }
 
@@ -523,14 +523,14 @@ int cmd_vless(const struct pk_out *po) {
         struct pool_race pr = { .n = sel_n, .ids = sel, .probe = vl_race_probe, .arg = g_nodes,
                                 .on_start = vl_race_start, .on_fail = vl_race_fail };
         chosen = pool_race_first(&pr, why, sizeof why);
-        if (chosen >= 0) fprintf(stderr, LOG_I2 "выбран %s (%s)\n", nodes[chosen].name, why);
+        if (chosen >= 0) log_info("node %s chosen (%s)", nodes[chosen].name, why_en(why));
     }
     if (chosen < 0) {
         vl_probe_report("failed", 0, (int)sel_n);
         char msg[POOL_START_REASON_CAP];
         const char *reason = pool_start_down(&startup, sel_n, msg);
         evline_emit("down", "why", EVLINE_STR, reason, (const char *)NULL);
-        fprintf(stderr, LOG_W2 "не удалось выбрать узел: %s\n", reason);
+        log_error("no node chosen: %s", why_en(reason));
         return 1;
     }
     /* Узел выбран — устройство сейчас появится, и дальше о состоянии выхода говорит само

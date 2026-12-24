@@ -18,9 +18,10 @@
 #include "spec.h"
 #include "marks.h"
 #include "wandev.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DAEMON
 
-#define LOG_I "steer[info] wan_dev: "
-#define LOG_W "steer[warn] wan_dev: "
 
 static struct {
     int fd;
@@ -71,7 +72,7 @@ void wandev_sync(int force) {
     if (same) { devs_free(d.v, d.n); return; }
     if (nfv_ifnames_write(NFD_INET, nft_table(), "wan_dev", (const char *const *)d.v, d.n) != 0) {
         if (errno != ENOENT)
-            fprintf(stderr, LOG_W "набор не переписан: %s\n", strerror(errno));
+            log_warn("wan_dev set not updated: %s", strerror(errno));
         devs_free(d.v, d.n);
         return;              /* следующее событие попробует снова */
     } else {
@@ -80,7 +81,7 @@ void wandev_sync(int force) {
         line[0] = '\0';
         for (size_t i = 0; i < d.n && o < sizeof(line); i++)
             o += (size_t)snprintf(line + o, sizeof(line) - o, "%s%s", i ? " " : "", d.v[i]);
-        if (!force) fprintf(stderr, LOG_I "WAN сменился: %s\n", d.n ? line : "нет маршрута по умолчанию");
+        if (!force) log_info("WAN changed: %s", d.n ? line : "no default route");
     }
     devs_free(W.cur, W.n);
     W.cur = d.v; W.n = d.n; W.known = 1;

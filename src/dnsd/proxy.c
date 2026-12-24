@@ -4,6 +4,9 @@
 #include "nftnl.h"
 #include "tabfmt.h"
 #include <sys/eventfd.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 #define MAX_PKT 4096
 
@@ -322,13 +325,11 @@ static void reload_rules(void) {
         /* Источники канала — списки, наборы .srs и их выбор (dch_rules_load, rules.c). */
         int missing = dch_rules_load(&g_dch[i], &fresh, &parts, &parts_n, &composite);
         if (missing)
-            fprintf(stderr, "steer dnsd: channel %s: источников не читается: %d\n",
-                    g_dch[i].set, missing);
+            log_warn("channel %s: %d lists cannot be read", g_dch[i].set, missing);
         if (missing && (g_dch[i].rules.n > 0 || g_dch[i].parts_n > 0)) {
             ruleset_free(&fresh);
             dch_parts_free(parts, parts_n);
-            fprintf(stderr, "steer dnsd: channel %s: оставлены прежние правила\n",
-                    g_dch[i].set);
+            log_warn("channel %s: keeping the previous rules", g_dch[i].set);
             continue;
         }
         ruleset_free(&g_dch[i].rules);
@@ -341,7 +342,7 @@ static void reload_rules(void) {
     for (size_t i = 0; i < g_dch_n; i++) {
         size_t n = g_dch[i].rules.n;
         for (size_t k = 0; k < g_dch[i].parts_n; k++) n += g_dch[i].parts[k].rules.n;
-        fprintf(stderr, "steer dnsd: channel %s: %zu rule(s)\n", g_dch[i].set, n);
+        log_debug("channel %s: %zu rules", g_dch[i].set, n);
     }
 }
 
@@ -352,8 +353,7 @@ static void apply_upstreams(void) {
     dup_apply(g_dup_cfg, g_dup_cfg_n);
     dcache_config(&g_dcache_cfg);
     if (g_dup_cfg_n || g_dcache_cfg.entries)
-        fprintf(stderr, "steer dnsd: апстримов со своим транспортом: %zu, кэш: %ld запис(ей)\n",
-                g_dup_cfg_n, g_dcache_cfg.entries);
+        log_info("upstreams with their own transport: %zu, cache: %ld entries", g_dup_cfg_n, g_dcache_cfg.entries);
 }
 
 /* Длинный сокет nf_tables (nftlk_open в run_proxy): 0 — открыт. */
@@ -381,14 +381,12 @@ static int g_nk_open = -1;
 
 static void reassert_done(size_t restored, size_t routed) {
     if (restored || routed)
-        fprintf(stderr, "steer dnsd: fake-IP: %zu map, %zu routes re-asserted\n",
-                restored, routed);
+        log_debug("fake-IP: %zu map entries, %zu set elements restored", restored, routed);
     /* Карта ядра расходилась с памятью (засев из отставшего файла) — заменено по памяти. */
     if (g_fakeip_fixed)
-        fprintf(stderr, "steer dnsd: fake-IP: в карте ядра у %zu имён стоял другой адрес — "
-                        "заменён на тот, что знает резолвер\n", g_fakeip_fixed);
+        log_info("fake-IP: %zu names had an outdated address in the kernel map, replaced", g_fakeip_fixed);
     size_t ri = realip_reassert();
-    if (ri) fprintf(stderr, "steer dnsd: real-ip: %zu element(s) re-asserted with remaining TTL\n", ri);
+    if (ri) log_debug("real-ip: %zu elements restored with their remaining TTL", ri);
 }
 
 static void reassert_step(void) {
@@ -419,11 +417,11 @@ static int table_frames(int rc) {
     int got=0;
     while (rc == 1 || rc == 2) {
         if (rc == 1) {
-            fprintf(stderr, "steer dnsd: таблица от демона: %zu доменных канал(ов)\n", g_dch_n);
+            log_info("table from the daemon: %zu domain channels", g_dch_n);
             g_rules_gen++;
             apply_upstreams();
         } else {
-            fprintf(stderr, "steer[warn] dnsd: таблица отклонена, сохранена прежняя\n");
+            log_error("table rejected, the previous one stays");
         }
         got=1;
         if (table_ack_emit(g_table_fd, rc) != 0) return 0;
@@ -431,7 +429,7 @@ static int table_frames(int rc) {
     }
     if (got) reassert_routes();
     if (rc < 0) {
-        fprintf(stderr, "steer[warn] dnsd: труба таблицы: испорченный текст\n");
+        log_error("table pipe: broken text");
         return 0;
     }
     return 1;
@@ -445,7 +443,7 @@ static int table_pipe_readable(void) {
         if (r < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
             if (errno == EINTR) continue;
-            fprintf(stderr, "steer[warn] dnsd: труба таблицы: %s\n", strerror(errno));
+            log_warn("table pipe: %s", strerror(errno));
             return 0;
         }
         if (r == 0) return 0;
@@ -479,15 +477,15 @@ static void table_pipe_lost(void) {
     tabfmt_feed_reset(&g_table_feed);  /* недописанная таблица умершего демона — не наша */
     if (!g_running) return;           /* SIGTERM уже пришёл: это остановка, а не пропажа */
     if (g_orphan_sec <= 0 || g_adopt_fd < 0) {
-        fprintf(stderr, "steer dnsd: труба таблицы закрыта родителем — выходим\n");
+        log_info("table pipe closed by the parent, exiting");
         g_running = 0;
         return;
     }
     g_orphan_since = mono_sec();
     if (!g_orphan_since) g_orphan_since = 1;
     stderr_rescue();            /* труба журнала procd могла уйти вместе с демоном (adopt.c) */
-    fprintf(stderr, "steer[warn] dnsd: демон пропал (труба таблицы закрыта) — отвечаю по "
-                    "последней таблице и жду нового демона %d с\n", g_orphan_sec);
+    log_warn("the daemon is gone (table pipe closed), answering from the last table, waiting %d s for a new "
+             "daemon", g_orphan_sec);
 }
 
 int table_pipe_take(int fd, long *waited) {
@@ -579,6 +577,31 @@ static void pending_qname(const struct pending *p, char *out, size_t cap) {
     if (!o && cap > 1) { out[0] = '.'; out[1] = 0; }
 }
 
+/* ВОПРОС В ЖУРНАЛЕ (DEBUG): кто и что спросил, какой канал совпал, что и за сколько отвечено. Имена и адреса
+ * клиентов — только на этом уровне (log.h). При выключенном DEBUG — чтение одного байта на ответ. */
+#define QLOG(p, ...) do { if (log_debug_on()) q_log(p, __VA_ARGS__); } while (0)
+__attribute__((format(printf, 2, 3), cold)) static void q_log(const struct pending *p, const char *fmt, ...) {
+    char name[MAX_HOSTNAME], who[INET6_ADDRSTRLEN] = "?", ty[12], what[256], ms[48] = "";
+    pending_qname(p, name, sizeof(name));
+    unsigned t = p->qlen >= 5 ? (unsigned)(p->q[p->qlen - 4] << 8 | p->q[p->qlen - 3]) : 0;
+    if (t == DNS_TYPE_A || t == DNS_TYPE_AAAA || t == DNS_TYPE_HTTPS || t == DNS_TYPE_SVCB)
+        snprintf(ty, sizeof(ty), "%s", t == DNS_TYPE_A ? "A" : t == DNS_TYPE_AAAA ? "AAAA" : t == DNS_TYPE_HTTPS ? "HTTPS" : "SVCB");
+    else snprintf(ty, sizeof(ty), "TYPE%u", t);
+    if (p->client.ss_family == AF_INET)
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)&p->client)->sin_addr, who, sizeof(who));
+    else if (p->client.ss_family == AF_INET6)
+        inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&p->client)->sin6_addr, who, sizeof(who));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(what, sizeof(what), fmt, ap);
+    va_end(ap);
+    if (p->cached) snprintf(ms, sizeof(ms), ", from cache");
+    else if (p->log_ms) snprintf(ms, sizeof(ms), ", %s, %lld ms", p->cup ? "own upstream" : "router DNS", (long long)(dup_now_ms() - p->log_ms));
+    const char *ch = p->hit >= 0 && p->rules_gen == g_rules_gen ? g_dch[p->hit].chan[0] ? g_dch[p->hit].chan : g_dch[p->hit].set : NULL;
+    log_debug("%s %s from %s: %s%s: %s%s%s", ty, name, who, ch ? "channel " : "", ch ? ch : "no channel", what, ms,
+              p->quiet ? " (map refresh)" : "");
+}
+
 /* ОТКАЗ ВМЕСТО ТИШИНЫ. Ожидание, на которое сверху не пришёл ответ за PENDING_TTL_SEC, или
  * вытесненное долей клиента, прежде снималось молча: клиент узнавал об этом только по своему
  * таймауту и до него не спрашивал снова, а страница стояла. SERVFAIL — честный ответ «сейчас не
@@ -613,9 +636,9 @@ static void pending_servfail(const struct pending *p) {
 
 static void pending_fail_note(const struct pending *p, int evicted) {
     if (evicted) g_fail_evict++; else g_fail_timeout++;
+    QLOG(p, "SERVFAIL, %s", evicted ? "evicted by the client quota" : "no answer from upstream");
     pending_qname(p, g_fail_name, sizeof(g_fail_name));
-    g_fail_path = p->sec ? (p->oth ? "сервер dns.other" : "апстрим канала")
-                         : "прежний путь (DNS роутера)";
+    g_fail_path = p->sec ? (p->oth ? "dns.other" : "channel upstream") : "router DNS";
 }
 
 /* После последнего вопроса цикл может заснуть без срока. Если со времени первой
@@ -625,9 +648,8 @@ static int pending_fail_report(time_t now) {
     if (!g_fail_timeout && !g_fail_evict) return -1;
     if (now < next) return (int)(next - now) * 1000;
     next = now + 60;
-    fprintf(stderr, "steer dnsd: за минуту без ответа сверху %lu вопрос(ов), вытеснено долей "
-                    "клиента %lu — клиентам ушёл SERVFAIL; последнее: %s через %s\n",
-            g_fail_timeout, g_fail_evict, g_fail_name, g_fail_path);
+    log_warn("no answer from upstream to %lu queries in a minute, %lu evicted by the client quota, clients got "
+             "SERVFAIL; last: %s via %s", g_fail_timeout, g_fail_evict, g_fail_name, g_fail_path);
     g_fail_timeout = g_fail_evict = 0;
     return -1;
 }
@@ -708,9 +730,8 @@ struct pending *pending_alloc(const struct sockaddr_storage *from) {
                     inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)from)->sin6_addr, who, sizeof(who));
                 else if (from->ss_family == AF_INET)
                     inet_ntop(AF_INET, &((const struct sockaddr_in *)from)->sin_addr, who, sizeof(who));
-                fprintf(stderr, "steer dnsd: клиент %s держит %d вопросов без ответа (его доля "
-                                "таблицы ожиданий из %d): новый вытесняет его же самый давний\n",
-                        who, PENDING_PER_CLIENT, MAX_PENDING);
+                log_warn("client %s has %d unanswered queries (its share of %d), a new query evicts its oldest "
+                         "one", who, PENDING_PER_CLIENT, MAX_PENDING);
             }
             pending_fail(own_old, 1);
             own_old->ckey = key;
@@ -762,7 +783,20 @@ static void pending_init(struct pending *p, const struct sockaddr_storage *from,
     p->client_len = fromlen;
     p->local = *local;
     p->have_local = have_local;
+    p->log_ms = log_debug_on() ? dup_now_ms() : 0;
+    p->cached = 0;
 }
+
+__attribute__((cold)) static void q_log_now(const struct sockaddr_storage *from, int hit, const uint8_t *buf, size_t n,
+                                             size_t qend, const char *what) {
+    struct pending p = {0};
+    p.hit = hit;
+    p.rules_gen = g_rules_gen;
+    p.client = *from;
+    pending_keep_question(&p, buf, n, qend);
+    q_log(&p, "%s", what);
+}
+#define QNOW(what) do { if (log_debug_on()) q_log_now(&from, hit, buf, (size_t)n, qend, what); } while (0)
 
 /* Каналы, которым принадлежит вопрос. Для A — только каналы с IPv4 (DCH_V4): канал «6» из
  * таблицы (без набора IPv4) ответ A не забирает. Остальные типы — все совпавшие. */
@@ -939,6 +973,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
             size_t len = build_rewritten_response(buf, qend, out, sizeof(out), 0, 0);
             if (len) {
                 out[3] = (uint8_t)((out[3] & 0xF0) | 5);   /* RCODE REFUSED */
+                QNOW("refused, the client asked not to forward");
                 reply_client(out, len, &from, fromlen, &local, have_local);
             }
             return 1;
@@ -947,6 +982,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
          * A — 0.0.0.0, AAAA — ::, остальное (HTTPS, SVCB, MX…) — пустой ответ. Соединение к
          * 0.0.0.0 падает у клиента сразу, без повторных запросов и запасного резолвера. */
         if (hit >= 0 && g_dch[hit].block) {
+            QNOW("blocked");
             uint8_t out[512];
             static const uint8_t zero6[16];
             size_t len = qtype == DNS_TYPE_A ? build_rewritten_response(buf, qend, out, sizeof(out), 1, 0)
@@ -970,6 +1006,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
             size_t len = build_rewritten_response(buf, qend, out, sizeof(out), 0, 0);
             if (len) {
                 make_response_flags(out);
+                QNOW("empty answer, this record type is not used by the channel");
                 reply_client(out, len, &from, fromlen, &local, have_local);
                 return 1;
             }
@@ -989,6 +1026,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
                     size_t len = build_rewritten_response6(buf, qend, out, sizeof(out), f6);
                     if (len) {
                         make_response_flags(out);
+                        QNOW("known fake IPv6, answered at once");
                         reply_client(out, len, &from, fromlen, &local, have_local);
                         fakeip_route_set6(lname, dch_fakeip_only(sets));
                         time_t now = time(NULL);
@@ -1020,6 +1058,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
                                                           1, g_fakeip.entries[at].addr);
                     if (len) {
                         make_response_flags(out);
+                        QNOW("known fake IP, answered at once");
                         reply_client(out, len, &from, fromlen, &local, have_local);
                         /* Маршрут переутверждается идемпотентно (fw4 reload
                          * смывает элементы наборов); дроссель внутри. */
@@ -1060,6 +1099,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
             /* Готовый ответ не занимает место и не вытесняет чужой вопрос. */
             struct pending cached = {0};
             pending_init(&cached, &from, fromlen, &local, have_local, hit, sets, quiet, buf, n, qend);
+            cached.cached = 1;
             upstream_answer(&cached, cbuf, (ssize_t)cn);
             return 1;
         }
@@ -1068,8 +1108,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
     if (!p) {
         static time_t said_full;
         if (warn_due(&said_full, time(NULL)))
-            fprintf(stderr, "steer dnsd: таблица ожиданий полна (%d мест): запросы "
-                            "не уходят наверх, клиентам SERVFAIL\n", MAX_PENDING);
+            log_error("query table is full (%d), queries are not sent, clients get SERVFAIL", MAX_PENDING);
         if (!quiet && qend) {
             struct pending refused = {0};
             pending_init(&refused, &from, fromlen, &local, have_local, hit, sets, 0, buf, n, qend);
@@ -1161,8 +1200,7 @@ static void forward_old(struct pending *p, uint8_t *buf, size_t n) {
         static time_t said_send;
         time_t now = time(NULL);
         if (warn_due(&said_send, now))
-            fprintf(stderr, "steer dnsd: запрос не ушёл наверх (127.0.0.1:%d): %s\n",
-                    g_up_port, strerror(errno));
+            log_warn("query not sent upstream (127.0.0.1:%d): %s", g_up_port, strerror(errno));
         if (p->qlen) pending_servfail(p);
         return;
     }
@@ -1202,8 +1240,7 @@ static int handle_upstream_response(int ufd) {
         static time_t said_recv;
         time_t now = time(NULL);
         if (warn_due(&said_recv, now))
-            fprintf(stderr, "steer dnsd: ошибка чтения ответа сверху (127.0.0.1:%d): %s\n",
-                    g_up_port, strerror(errno));
+            log_warn("cannot read the upstream answer (127.0.0.1:%d): %s", g_up_port, strerror(errno));
         return 1;
     }
     if (n < 12) return 1;                      /* короче заголовка DNS — не ответ */
@@ -1246,6 +1283,7 @@ static int handle_upstream_response(int ufd) {
  * держат секунды, и имя спросят снова, когда адрес найдётся. rc -2 — предел клиента: строка журнала
  * называет его адрес и число, не чаще раза в WARN_EVERY_SEC. */
 static void fakeip_refuse(struct pending *p, int rc) {
+    QLOG(p, "SERVFAIL, %s", rc == -2 ? "the client used its fake-IP limit" : "no free fake IP");
     if (rc == -2) {
         static time_t said;
         if (warn_due(&said, time(NULL))) {
@@ -1254,10 +1292,9 @@ static void fakeip_refuse(struct pending *p, int rc) {
                 inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&p->client)->sin6_addr, who, sizeof(who));
             else if (p->client.ss_family == AF_INET)
                 inet_ntop(AF_INET, &((const struct sockaddr_in *)&p->client)->sin_addr, who, sizeof(who));
-            fprintf(stderr, "steer dnsd: клиент %s занял свой предел fake-IP (%u адресов, все "
-                            "спрошены в последние %d с или держат соединения): его новые имена "
-                            "под правилами получают SERVFAIL\n", who, fakeip_per_client(),
-                    g_fakeip_idle);
+            log_warn("client %s used its fake-IP limit (%u addresses, all asked for in the last %d s or held by "
+                     "connections), its new names of channels get SERVFAIL", who, fakeip_per_client(),
+                     g_fakeip_idle);
         }
     }
     pending_servfail(p);
@@ -1298,6 +1335,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
      * например, NXDOMAIN на HTTPS превращался в успешный пустой ответ. */
     if (p->hit == -2 || (buf[2] & 2) || (buf[3] & 15) ||
         (p->hit == -1 && p->rules_gen == g_rules_gen)) {
+        QLOG(p, "passed as is, rcode %d%s", buf[3] & 15, buf[2] & 2 ? ", truncated" : "");
         if (!quiet)
             reply_client(buf, (size_t)n, &p->client, p->client_len, &p->local, p->have_local);
         return 1;
@@ -1359,6 +1397,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
         }
     }
     if (nips < 0 || hit < 0) {
+        QLOG(p, "passed as is%s", nips < 0 ? ", the answer cannot be parsed" : "");
         if (!quiet)
             reply_client(buf, (size_t)n, &p->client, p->client_len, &p->local, p->have_local);
         return 1;
@@ -1381,6 +1420,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
     if (qtype == DNS_TYPE_HTTPS || qtype == DNS_TYPE_SVCB ||
         (qtype == DNS_TYPE_AAAA && !dch_all_v6(sets)) ||
         (qtype == DNS_TYPE_A && dch_none_v4(sets))) {
+        QLOG(p, "empty answer, this record type is not used by the channel");
         if (!quiet) {
             uint8_t out[512];
             size_t len = build_rewritten_response(buf, qend, out, sizeof(out), 0, 0);
@@ -1396,6 +1436,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
      * become one entry, and if they belong to different channels the first one to be
      * resolved decides for both. */
     if (g_dch[hit].realip) {
+        QLOG(p, "real-ip, %d addresses to the channel sets", qtype == DNS_TYPE_AAAA ? n6 : qtype == DNS_TYPE_A ? nips : 0);
         /* Адреса кладутся в наборы ВСЕХ совпавших каналов реального адреса, а не
          * только первого: правило на устройство и правило на всю сеть спорят за одно
          * имя законно, и решать спор должен порядок цепочки. Каналы поддельного
@@ -1446,6 +1487,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
         if (n6 == 0) {
             static const uint8_t zero6[16];
             fakeip_entry_blocked(qname, 1);
+            QLOG(p, "blocked by the upstream (empty address)");
             if (!quiet) {
                 uint8_t out[512];
                 size_t len = build_rewritten_response6(buf, qend, out, sizeof(out), zero6);
@@ -1472,6 +1514,12 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
             fakeip_real_pick6(qname, ips6, n6, time(NULL), r6);
             fakeip6_of(fake_addr, f6);
             int maprc = nft_map_set_element6(g_fakeip6_map, f6, r6, known);
+            if (log_debug_on()) {
+                char f[INET6_ADDRSTRLEN] = "", rr[INET6_ADDRSTRLEN] = "";
+                inet_ntop(AF_INET6, f6, f, sizeof(f));
+                inet_ntop(AF_INET6, r6, rr, sizeof(rr));
+                q_log(p, "fake-ip %s -> %s, kernel map %s", f, rr, maprc ? "refused" : "ok");
+            }
             if (maprc == 0) {
                 g_map_fail_since = 0;
                 fakeip_entry_set_real6(qname, r6, time(NULL));
@@ -1488,8 +1536,8 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                 time_t now = time(NULL);
                 if (now - warned6 > 60) {
                     warned6 = now;
-                    fprintf(stderr, "steer dnsd: подмена IPv6 для %s не встала в ядро (rc=%d) — "
-                                    "клиенту отвечено без AAAA\n", qname, maprc);
+                    log_warn("IPv6 mapping not accepted by the kernel (rc %d), clients are answered without "
+                             "AAAA", maprc);
                 }
             }
         }
@@ -1511,6 +1559,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
         nips = answer_drop_empty4(ips, nips);
         if (nips == 0) {
             fakeip_entry_blocked(qname, 0);
+            QLOG(p, "blocked by the upstream (empty address)");
             if (!quiet) {
                 uint8_t out[512];
                 size_t len = build_rewritten_response(buf, qend, out, sizeof(out), 1, 0);
@@ -1541,8 +1590,8 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
             uint32_t known = fakeip_entry_known_real(qname);
             uint32_t real_host = fakeip_real_pick(qname, ips, nips, time(NULL));
             if (dbg())
-                fprintf(stderr, "nftlk-debug: matched qname=%s qtype=%u nips=%d fake=0x%08x real=0x%08x nlk_fd=%d\n",
-                        qname, qtype, nips, fake_addr, real_host, g_nlk_fd);
+                log_trace("matched qname=%s qtype=%u nips=%d fake=0x%08x real=0x%08x nlk_fd=%d", qname, qtype,
+                          nips, fake_addr, real_host, g_nlk_fd);
             /* DNAT map FIRST, synchronously, and ONLY hand the client the fake
              * IP once the kernel has acked the fake->real mapping. This is the
              * fix for the "locks up the router" symptom: previously the fake IP
@@ -1554,7 +1603,14 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
             int maprc = nft_map_set_element(g_fakeip_map, fake_addr, real_host,
                                             known);
             if (dbg())
-                fprintf(stderr, "nftlk-debug: nft_map_set_element -> %d\n", maprc);
+                log_trace("nft_map_set_element -> %d", maprc);
+            if (log_debug_on()) {
+                char f[INET_ADDRSTRLEN] = "", rr[INET_ADDRSTRLEN] = "";
+                uint32_t fn = htonl(fake_addr), rn = htonl(real_host);
+                inet_ntop(AF_INET, &fn, f, sizeof(f));
+                inet_ntop(AF_INET, &rn, rr, sizeof(rr));
+                q_log(p, "fake-ip %s -> %s, kernel map %s", f, rr, maprc ? "refused" : "ok");
+            }
             if (maprc == 0) {
                 g_map_fail_since = 0;               /* серия отказов ядра окончена */
                 /* Record the real backend so a post-restart rehydrate can rebuild
@@ -1602,9 +1658,8 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                 time_t now = time(NULL);
                 if (now - warned > 60) {
                     warned = now;
-                    fprintf(stderr, "steer dnsd: подмена для %s не встала в ядро (rc=%d) — "
-                                    "клиенту отвечено SERVFAIL, а не настоящим адресом\n",
-                            qname, maprc);
+                    log_warn("mapping not accepted by the kernel (rc %d), clients get SERVFAIL instead of the "
+                             "real address", maprc);
                 }
                 return 1;
             } else if (g_nlk_fd >= 0) {
@@ -1613,8 +1668,8 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                 time_t now = time(NULL);
                 if (now - warned_open > 60) {
                     warned_open = now;
-                    fprintf(stderr, "steer dnsd: подмена для %s не встала в ядро (rc=%d) — "
-                                    "клиенту отвечено настоящим адресом\n", qname, maprc);
+                    log_error("mapping not accepted by the kernel (rc %d), clients get the real address and "
+                              "bypass the channel", maprc);
                 }
             }
         }
@@ -2014,7 +2069,7 @@ static int tcpu_open(struct pending *p, const uint8_t *q, size_t n, const union 
     if (fd >= 0) close(fd);
     static time_t said;
     if (warn_due(&said, time(NULL)))
-        fprintf(stderr, "steer dnsd: запрос по TCP не ушёл наверх: %s — клиенту SERVFAIL\n", why);
+        log_warn("TCP query not sent upstream: %s, client gets SERVFAIL", why);
     pending_servfail(p);
     return -1;
 }
@@ -2150,6 +2205,7 @@ static void sec_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, 
             if (!ok) dpause_fail_at(&g_other_pause, p->other_sent_ms, dup_now_ms());
             else g_other_pause.fail++;
             g_other_fallback++;
+            QLOG(p, "dns.other %s, asking the router DNS", ok ? "refused" : "did not answer");
             uint8_t qb[MAX_PKT];
             pending_drop(p);
             p->sec = 0;
@@ -2170,9 +2226,10 @@ static void sec_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, 
     } else if (!ok) {
         pending_drop(p);
         p->sec = 0;
+        QLOG(p, "SERVFAIL, channel upstream did not answer");
         static time_t said;
         if (warn_due(&said, time(NULL)))
-            fprintf(stderr, "steer dnsd: апстрим канала не ответил — клиенту SERVFAIL\n");
+            log_warn("channel upstream did not answer, client gets SERVFAIL");
         pending_servfail(p);
     }
     g_tcp_cur = cur;
@@ -2218,8 +2275,7 @@ static void tcp_accept(void) {
             static time_t said;
             tcp_listen_pause(1);
             if (warn_due(&said, time(NULL)))
-                fprintf(stderr, "steer dnsd: соединений TCP %d, и все заняты — новые ждут в "
-                                "очереди\n", tcp_conn_max());
+                log_warn("%d TCP connections, all busy, new ones wait in the queue", tcp_conn_max());
             return;
         }
         struct sockaddr_storage peer;
@@ -2350,8 +2406,7 @@ static void tcp_listen_open(int port) {
         if (fd >= 0 && bind(fd, (struct sockaddr *)&a4, sizeof(a4)) != 0) { close(fd); fd = -1; }
     }
     if (fd < 0 || listen(fd, tcp_conn_max() > SOMAXCONN ? SOMAXCONN : tcp_conn_max()) != 0) {
-        fprintf(stderr, "steer dnsd: TCP на :%d не слушается (%s) — запросы по TCP пройдут "
-                        "мимо доменных каналов\n", port, strerror(errno));
+        log_warn("cannot listen on TCP port %d (%s), TCP queries bypass domain channels", port, strerror(errno));
         if (fd >= 0) close(fd);
         return;
     }
@@ -2419,27 +2474,27 @@ int run_proxy(int listen_port, int upstream_port) {
     }
     if (g_listen_fd < 0) {
         g_listen_fd = socket(AF_INET, SOCK_DGRAM, 0);
-        if (g_listen_fd < 0) { perror("socket"); goto done; }
+        if (g_listen_fd < 0) { log_error("socket: %s", strerror(errno)); goto done; }
         setsockopt(g_listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         struct sockaddr_in addr = {0};
         addr.sin_family = AF_INET;
         addr.sin_port = htons((uint16_t)listen_port);
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
         if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            perror("bind");
+            log_error("bind to port %d: %s", listen_port, strerror(errno));
             goto done;
         }
-        fprintf(stderr, "steer dnsd: в ядре Linux нет IPv6 — слушаю только IPv4\n");
+        log_info("no IPv6 in the kernel, listening on IPv4 only");
     }
     /* IPv4 PKTINFO нужен и на сокете двойного стека. */
     setsockopt(g_listen_fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
     dnsd_rcvbuf(g_listen_fd);
     /* Неблокирующий: цикл событий дочитывает очередь датаграмм до EAGAIN, и
      * готовность от epoll перестаёт быть обещанием, что recvmsg не повиснет. */
-    if (fcntl(g_listen_fd, F_SETFL, O_NONBLOCK) < 0) { perror("steer dnsd: неблокирующий режим"); goto done; }
+    if (fcntl(g_listen_fd, F_SETFL, O_NONBLOCK) < 0) { log_error("O_NONBLOCK: %s", strerror(errno)); goto done; }
     g_listen_port = listen_port;
     g_epfd = epoll_create1(0);
-    if (g_epfd < 0) { perror("epoll_create1"); goto done; }
+    if (g_epfd < 0) { log_error("epoll_create1: %s", strerror(errno)); goto done; }
     struct epoll_event ev = {0};
     ev.events = EPOLLIN;
     ev.data.ptr = NULL; /* NULL marks the listen socket */
@@ -2454,7 +2509,7 @@ int run_proxy(int listen_port, int upstream_port) {
      * — здесь труба заводится в epoll только ради СЛЕДУЮЩИХ. Неблокирующая по той же причине,
      * что и остальные сокеты цикла: готовность epoll не обещает, что read не заблокируется. */
     if (g_table_fd >= 0) {
-        if (fcntl(g_table_fd, F_SETFL, O_NONBLOCK) < 0) { perror("steer dnsd: неблокирующий режим"); goto done; }
+        if (fcntl(g_table_fd, F_SETFL, O_NONBLOCK) < 0) { log_error("O_NONBLOCK: %s", strerror(errno)); goto done; }
         struct epoll_event tev = {0};
         tev.events = EPOLLIN;
         tev.data.ptr = &g_table_fd;
@@ -2466,7 +2521,7 @@ int run_proxy(int listen_port, int upstream_port) {
      * «DNS иногда не работает». Неблокирующий, как и слушающий: готовность epoll не
      * гарантирует, что recv не заблокируется, а блокировка стоит всего цикла. */
     g_up_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (g_up_fd < 0) { perror("upstream socket"); goto done; }
+    if (g_up_fd < 0) { log_error("upstream socket: %s", strerror(errno)); goto done; }
     dnsd_rcvbuf(g_up_fd);
     struct sockaddr_in up = {0};
     up.sin_family = AF_INET;
@@ -2480,15 +2535,15 @@ int run_proxy(int listen_port, int upstream_port) {
     if (STEER_SELF_MARK) {
         unsigned mk = STEER_SELF_MARK;
         if (setsockopt(g_up_fd, SOL_SOCKET, SO_MARK, &mk, sizeof(mk)) != 0)
-            fprintf(stderr, "steer[warn] dnsd: SO_MARK на сокете наверх не встал (%s) — "
-                            "запросы наверх завернутся к резолверу по кругу\n", strerror(errno));
+            log_error("SO_MARK on the upstream socket failed (%s), upstream queries will loop back to dnsd",
+                      strerror(errno));
     }
     /* В режиме origdst серверы наверху разные — сокет не connect'нут (см. g_origdst). */
     if (!g_origdst && connect(g_up_fd, (struct sockaddr *)&up, sizeof(up)) != 0) {
-        perror("upstream connect");
+        log_error("upstream connect: %s", strerror(errno));
         goto done;
     }
-    if (fcntl(g_up_fd, F_SETFL, O_NONBLOCK) < 0) { perror("steer dnsd: неблокирующий режим"); goto done; }
+    if (fcntl(g_up_fd, F_SETFL, O_NONBLOCK) < 0) { log_error("O_NONBLOCK: %s", strerror(errno)); goto done; }
     struct epoll_event uev = {0};
     uev.events = EPOLLIN;
     uev.data.ptr = &g_up_fd;            /* не NULL — значит это ответ сверху */
@@ -2547,7 +2602,7 @@ int run_proxy(int listen_port, int upstream_port) {
     }
 
     g_signal_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (g_signal_fd < 0) { perror("steer dnsd: eventfd для сигналов"); goto done; }
+    if (g_signal_fd < 0) { log_error("eventfd: %s", strerror(errno)); goto done; }
     struct epoll_event sev = { .events = EPOLLIN, .data.ptr = (void *)&g_signal_fd };
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_signal_fd, &sev) != 0) goto ep_error;
     signal(SIGHUP, on_signal);
@@ -2589,10 +2644,8 @@ int run_proxy(int listen_port, int upstream_port) {
     if (g_origdst) snprintf(upd, sizeof(upd), "original destination (else 127.0.0.1:%d)",
                             upstream_port);
     else snprintf(upd, sizeof(upd), "127.0.0.1:%d", upstream_port);
-    fprintf(stderr, "steer dnsd: listening on :%d -> upstream %s "
-            "(netlink:%s fakeip:%zu loaded, %zu map rehydrated, %zu routes restored)\n",
-            listen_port, upd, nk_open == 0 ? "ok" : "FAILED",
-            g_fakeip.n, restored, routed);
+    log_info("listening on :%d, upstream %s (netlink %s, fake-IP: %zu loaded, %zu in the map, %zu set elements "
+             "restored)", listen_port, upd, nk_open == 0 ? "ok" : "FAILED", g_fakeip.n, restored, routed);
 
     struct epoll_event events[32];
     time_t last_reap = 0;
@@ -2632,11 +2685,13 @@ int run_proxy(int listen_port, int upstream_port) {
             if (left <= 0) {
                 /* Службу, скорее всего, остановили: труба журнала procd закрыта (adopt.c). */
                 stderr_rescue();
-                fprintf(stderr, "steer[warn] dnsd: нового демона нет %d с — выхожу\n", g_orphan_sec);
+                log_warn("no new daemon in %d s, exiting", g_orphan_sec);
                 break;
             }
             if (timeout < 0 || timeout > (int)left * 1000) timeout = (int)left * 1000;
         }
+        int lf = log_flush();          /* отложенные строки журнала (log.h) */
+        if (lf >= 0 && (timeout < 0 || timeout > lf)) timeout = lf;
         if (fakeip_rehydrate_active()) timeout = 0; /* проход восстановления не кончен */
         int n = epoll_wait(g_epfd, events, 32, timeout);
         reassert_step();
@@ -2669,10 +2724,6 @@ int run_proxy(int listen_port, int upstream_port) {
                 adopt_accept();
             } else if (events[i].data.ptr == &g_adopt_conn || events[i].data.ptr == &g_adopt_owner) {
                 adopt_conn_event(events[i].data.ptr);
-            } else if (events[i].data.ptr == &g_slog_rd) {
-                /* Строки stderr после stderr_rescue — в syslog (adopt.c). Труба могла уйти в
-                 * этой же пачке (adopt раньше по массиву) — тогда событие прежней пустое. */
-                if (g_slog_rd >= 0) slog_pump();
             } else if (tcp_event(events[i].data.ptr, events[i].events)) {
                 /* соединение TCP — клиента или наверх; всё сделано внутри */
             } else if (dup_event(events[i].data.ptr, events[i].events)) {
@@ -2696,7 +2747,7 @@ int run_proxy(int listen_port, int upstream_port) {
     goto done;
 
 ep_error:
-    fprintf(stderr, "steer dnsd: не удалось добавить дескриптор в epoll: %s\n", strerror(errno));
+    log_error("cannot add a descriptor to epoll: %s", strerror(errno));
 done:
     if (g_signal_fd >= 0) {
         int fd = g_signal_fd;
@@ -2719,10 +2770,6 @@ done:
     g_ct_fd = g_listen_fd = g_up_fd = g_table_fd = g_nlk_fd = -1;
     /* EOF подтверждает преемнику, что порт уже свободен (dnsd_retire_orphan). */
     adopt_close();
-    /* Последняя строка резолвера без демона («… — выхожу») записана прямо перед выходом из
-     * цикла и лежит в трубе stderr → syslog непрочитанной: дочитать её здесь (adopt.c), после
-     * всего, что при уборке ещё могло что-то сказать. */
-    slog_stop();
     if (g_epfd >= 0) close(g_epfd);
     g_epfd = -1;
     for (size_t i = 0; i < g_dch_n; i++) {

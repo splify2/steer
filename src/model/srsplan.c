@@ -304,7 +304,8 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
         struct err fe = {0};
         sets[fi] = NULL;
         if (srs_open(c->srs_files[fi], &sets[fi], &fe) != 0) {
-            warn_add(pl, "%s — его элементы в канал «%s» не попадут", fe.msg, r->name);
+            warn_add(pl, "srs: %s: %s; channel \"%s\" does not get its items", c->srs_files[fi],
+                     srs_why(), r->name);
             continue;
         }
         const struct srs_set *s = sets[fi];
@@ -368,21 +369,17 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
             if (!it) goto oom;
             *it = tmp;
         }
-        if (v6) warn_add(pl, "srs: %s: подсети IPv6 правил с условиями (клиент, приложение, "
-                         "исключения) пропущены — такие правила работают по IPv4",
+        if (v6) warn_add(pl, "srs: %s: IPv6 subnets of rules with conditions (client, app, exclusions) "
+                         "are skipped, such rules work over IPv4",
                          c->srs_files[fi]);
         if (nitems == before && !v6 && !pkg_far && !pkg_unknown && !src_local)
-            warn_add(pl, "srs: %s: в наборе нет ни имён, ни подсетей — канал «%s» из него ничего "
-                     "не поймает", c->srs_files[fi], r->name);
+            warn_add(pl, "srs: %s: no names and no subnets, channel \"%s\" gets nothing from it", c->srs_files[fi], r->name);
         if (pkg_far)
-            warn_add(pl, "srs: %s: правила про приложения сняты — канал «%s» не на само "
-                     "устройство, у пакетов его клиентов приложения нет", c->srs_files[fi], r->name);
+            warn_add(pl, "srs: %s: app rules are skipped, channel \"%s\" serves clients, not this device", c->srs_files[fi], r->name);
         if (pkg_unknown)
-            warn_add(pl, "srs: %s: приложений из набора на устройстве нет (%d) — их правила не "
-                     "действуют", c->srs_files[fi], pkg_unknown);
+            warn_add(pl, "srs: %s: %d apps of the set are not installed, their rules have no effect", c->srs_files[fi], pkg_unknown);
         if (src_local)
-            warn_add(pl, "srs: %s: правила про клиентов (source_ip_cidr) сняты — канал на само "
-                     "устройство", c->srs_files[fi]);
+            warn_add(pl, "srs: %s: client rules (source_ip_cidr) are skipped, the channel serves this device", c->srs_files[fi]);
     }
 
     /* Общие клаузы: варианты сужения. */
@@ -422,8 +419,8 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
                 n += items[i].cl->n_v4 + items[i].cl->n_v6;
         }
         if (n > SRS_MIXED_MAX) {
-            warn_add(pl, "канал «%s»: у списка смешанное сужение, но элементов %zu (больше %d) — "
-                     "вместо одного составного набора канал поделён по сужению", r->name, n,
+            warn_add(pl, "channel \"%s\": mixed narrowing with %zu items (over %d), "
+                     "split into several sets", r->name, n,
                      SRS_MIXED_MAX);
             concat = 0;
         }
@@ -495,7 +492,7 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
         }
         if (k == pl->n) {
             if (next_id >= 100) {
-                warn_add(pl, "канал «%s»: правил с особыми условиями больше 99 — остальные сняты",
+                warn_add(pl, "channel \"%s\": more than 99 rules with special conditions, the rest are skipped",
                          r->name);
                 continue;
             }

@@ -19,8 +19,10 @@
 #include "loop.h"
 #include "foprobe.h"
 #include "sockmark.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_FAILOVER
 
-#define LOG_W "steer[warn] failover: "
 
 /* Фильтр сырого сокета ICMP (linux/icmp.h). Заголовок ядра рядом с netinet/ip_icmp.h
  * определяет struct icmphdr второй раз, поэтому число — здесь. */
@@ -305,9 +307,8 @@ struct foprobe *foprobe_icmp(struct loop *l, const char *dev, const char *src, c
     if (kind == PK_PING) {
         if (!g_ping_told) {
             g_ping_told = 1;
-            fprintf(stderr, LOG_W "проба ICMP из процесса недоступна (сырой сокет: %s; ping-сокет: "
-                            "%s) — проверяю внешним ping, процесс на каждую пробу\n",
-                    g_why_raw[0] ? g_why_raw : "-", g_why_dgram[0] ? g_why_dgram : "-");
+            log_warn("in-process ICMP probe unavailable (raw socket: %s; ping socket: %s), using external ping",
+                     g_why_raw[0] ? g_why_raw : "-", g_why_dgram[0] ? g_why_dgram : "-");
         }
         /* Те же запросы и тот же срок: ping шлёт их раз в секунду и ждёт ответа на последний
          * -W секунд; код 0 — пришёл хотя бы один ответ (и у busybox, и у iputils). */

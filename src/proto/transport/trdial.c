@@ -27,6 +27,9 @@
 #include "transport.h"
 #include "sockmark.h"
 #include "thrstack.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 /* ---- установление TCP: ВСЕ адреса узла, а не первый ---------------------------
  *
@@ -367,9 +370,8 @@ static int via_forbids(const struct tr_addr *a) {
     if (!g_sock_mark_req || a->ss.ss_family != AF_INET6) return 0;
     static int told;
     if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
-        fprintf(stderr, "steer[warn] via: адрес узла по IPv6 пропущен — через выход-цель туннель "
-                        "идёт только по IPv4 (без этого он ушёл бы мимо цели); нужен адрес IPv4 "
-                        "или имя с записью A\n");
+        log_warn("via: IPv6 node address skipped, a tunnel through a target output works over IPv4 only "
+                 "(otherwise it would bypass the target); use an IPv4 address or a name with an A record");
     }
     return 1;
 }
@@ -390,9 +392,8 @@ static int attempt_start(const struct tr_addr *ip, int *done) {
     if (steer_sock_mark(fd, g_sock_mark) != 0 && g_sock_mark_req) {
         static int told;
         if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
-            fprintf(stderr, "steer[warn] via: метка 0x%08x на сокет к узлу не встала (%s) — "
-                            "соединение не открываю: без метки оно ушло бы мимо выхода via\n",
-                    g_sock_mark, strerror(errno));
+            log_error("via: cannot set mark 0x%08x on the node socket (%s), connection not opened: without the "
+                      "mark it would bypass the via output", g_sock_mark, strerror(errno));
         }
         close(fd);
         return TR_ECONNECT;
@@ -426,7 +427,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
     unsigned next = 0;   /* следующий адрес к запуску */
     unsigned dead = 0;   /* сколько адресов отвалилось */
     unsigned refused = 0; /* сколько из них явно отказали */
-    int64_t deadline = now_ms() + (long long)timeout_s * 1000;
+    int64_t begin = now_ms(), deadline = begin + (long long)timeout_s * 1000;
     int64_t stagger_at = 0;
     int win = -1;
 
@@ -493,18 +494,16 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
     if (win < 0) {
         for (unsigned i = 0; i < nf; i++) close(fd[i]);
         /* Сообщение называет масштаб: «ни один из N адресов» — это про имя узла, а не
-         * про сеть, и лечится сменой узла, а не настройкой роутера. Приставка «steer vless»
-         * — прежняя: по ней журнал читают, а соединяется этим путём пока только VLESS. */
+         * про сеть, и лечится сменой узла, а не настройкой роутера. */
         char hb[100];
         unsigned quiet;
         if (deadlog_fail(host, port, now_ms(), &quiet)) {
             if (quiet)
-                fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u; "
-                                "с прошлой строки ещё %u раз)\n",
-                        host_log(host, hb, sizeof(hb)), port, an, dead, quiet);
+                log_warn("%s:%u: no address answered (%u addresses, %u failed; %u more times since the last "
+                         "line)", host_log(host, hb, sizeof(hb)), port, an, dead, quiet);
             else
-                fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u)\n",
-                        host_log(host, hb, sizeof(hb)), port, an, dead);
+                log_warn("%s:%u: no address answered (%u addresses, %u failed)", host_log(host, hb, sizeof(hb)),
+                         port, an, dead);
         }
         /* Не считаем отказ доказанным, если хотя бы один адрес не проверен,
          * молчит или недостижим по локальному пути. */
@@ -512,12 +511,16 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
     }
     if (dead) {
         char hb[100];
-        fprintf(stderr, "steer vless: %s:%u — соединился, пропущено мёртвых адресов: %u из %u\n",
-                host_log(host, hb, sizeof(hb)), port, dead, an);
+        log_info("%s:%u: connected, dead addresses skipped: %u of %u", host_log(host, hb, sizeof(hb)), port,
+                 dead, an);
+    }
+    if (log_debug_on()) {
+        char hb[100];
+        log_debug("%s:%u: TCP connected in %lld ms", host_log(host, hb, sizeof(hb)), port, (long long)(now_ms() - begin));
     }
     if (deadlog_ok(host, port)) {
         char hb[100];
-        fprintf(stderr, "steer vless: %s:%u — снова отвечает\n", host_log(host, hb, sizeof(hb)), port);
+        log_info("%s:%u answers again", host_log(host, hb, sizeof(hb)), port);
     }
     sock_ready(win, timeout_s);
     return win;
@@ -625,8 +628,8 @@ static void watch_start(void) {
     pthread_attr_destroy(&a);
     g_watch_ok = err == 0;
     if (err)
-        fprintf(stderr, "steer[warn] транспорт: поток присмотра за сроком установления не создался (%s) — "
-                        "рукопожатие с узлом ограничено только сроком каждого чтения\n", strerror(err));
+        log_warn("connect deadline thread not created (%s), a node handshake is limited only by the timeout of "
+                 "each read", strerror(err));
 }
 
 void tr_watch_begin(int total_ms) {

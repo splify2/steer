@@ -12,6 +12,9 @@
 #include "err.h"
 #include "registry.h"
 #include "plugin.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SPEC
 
 int steerd_init(struct steerd *d, struct loop *l, const char *spec_path, const char *state_dir) {
     memset(d, 0, sizeof(*d));
@@ -73,7 +76,7 @@ int steerd_load(struct steerd *d) {
     /* Подготовка спеки (хуки плагинов, kinds/plugprep.c) — при старте и reload; сбой не роняет
      * остальное: выходы, которым подготовка нужна, остаются недоступными и живут по on_fail. */
     if (spec_prepare(d->spec_path, &e) < 0) {
-        fprintf(stderr, "steer[warn] подготовка спеки: %s\n", e.msg);
+        log_warn("preparing the spec: %s", err_reason(&e));
         e.msg[0] = e.code[0] = e.args[0] = '\0';
     }
     /* Тот же порядок, что у cmd_status: разбор, метки из реестра, группы. */

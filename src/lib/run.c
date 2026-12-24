@@ -12,6 +12,9 @@
 
 #include "monotime.h"
 #include "run.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_STEER
 
 /* СРОК КОМАНДЫ. Сюда ходят nft, ip и tc из демона — из его единственного цикла событий: применение
  * спеки, сторож выходов, починка правил. Прежде run ждал ребёнка без срока, и nft, повисший на
@@ -90,8 +93,7 @@ int run(const char *const argv[]) {
     if (late) {
         kill(-p, SIGKILL);
         kill(p, SIGKILL);
-        fprintf(stderr, "steer[warn] команда «%s» не ответила за %ld с — снята\n", argv[0],
-                limit / 1000 + (limit % 1000 != 0));
+        log_warn("command %s did not finish in %ld s, killed", argv[0], limit / 1000 + (limit % 1000 != 0));
     }
     int st;
     while (waitpid(p, &st, 0) < 0)

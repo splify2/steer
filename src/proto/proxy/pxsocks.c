@@ -19,6 +19,9 @@
 #include "pxdial.h"
 #include "pxwire.h"
 #include "stack.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
 struct socks_sess {
     uint8_t header_sent;
@@ -60,7 +63,7 @@ static int sk_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
         static __thread time_t said;
         time_t now = stack_now_s();
         if (now - said >= 10) { said = now;
-            fprintf(stderr, "steer[warn]: socks4 не знает UDP — датаграммы узла %s не пойдут\n", n->name); }
+            log_warn("socks4 has no UDP, datagrams of node %s will not pass", n->name); }
         return -1;
     }
     return 0;
@@ -230,7 +233,7 @@ static void udp_partial_note(const char *who) {
     time_t now = stack_now_s();
     if (now - said < 10) return;
     said = now;
-    fprintf(stderr, "steer[warn]: %s: буфер UDP полон — остаток пачки датаграмм потерян\n", who);
+    log_warn("%s: UDP buffer is full, the rest of the datagram batch is lost", who);
 }
 
 static int sk_send(const void *ctx, void *sess, const struct flow_key *k, int udp,

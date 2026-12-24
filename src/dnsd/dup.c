@@ -69,6 +69,9 @@
 #include "doh3.h"
 #include "dupq.h"
 #include "sockmark.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DNSD
 
 /* Обёртка QUIC — через шов dupq.h, слабыми ссылками, как и TLS ниже: в статической базовой сборке
  * (без src/proto/quic) DoQ-апстрим отвечает причиной в status, а сборка не падает. В разделяемой
@@ -250,6 +253,7 @@ static int tls_proto(const struct dup *up) {
     return up->cfg.u.proto == DNSP_DOT || up->cfg.u.proto == DNSP_DOH;
 }
 
+static const char *proto_name(int p);
 static void up_err(struct dup *up, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void up_err(struct dup *up, const char *fmt, ...) {
     va_list ap;
@@ -257,6 +261,8 @@ static void up_err(struct dup *up, const char *fmt, ...) {
     vsnprintf(up->err, sizeof(up->err), fmt, ap);
     va_end(ap);
     up->err_ms = now_ms();
+    log_debug("upstream %s (%s): %s", up->cfg.u.host[0] ? up->cfg.u.host : up->cfg.u.name, proto_name(up->cfg.u.proto),
+              log_ascii(up->err, "error, the text is in 'steer dns-log' under upstreams"));
 }
 
 static int same_question(const struct dreq *r, const uint8_t *a, size_t an) {
@@ -297,6 +303,9 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
             if (c->busy > 0) c->busy--;
         }
     }
+    log_debug("upstream %s (%s): %s after %lld ms%s", up->cfg.u.host[0] ? up->cfg.u.host : up->cfg.u.name,
+              proto_name(up->cfg.u.proto), !cb ? "query cancelled" : ans ? "answered" : "no usable answer",
+              (long long)(now_ms() - r->t0), r->tries ? ", with a retry" : "");
     uint8_t *rx = r->rx;            /* ans при DoQ и DoH/h2 лежит внутри него: освободить после обратного вызова */
     r->rx = NULL;
     req_release(r);
@@ -656,6 +665,7 @@ static void up_backoff(struct dup *up) {
     up->backoff_ms = up->backoff_ms ? up->backoff_ms * 2 : 1000;
     if (up->backoff_ms > DUP_BACKOFF_MAX) up->backoff_ms = DUP_BACKOFF_MAX;
     up->retry_at_ms = now_ms() + up->backoff_ms;
+    log_debug("upstream %s: next connection attempt in %ld ms", up->cfg.u.host, (long)up->backoff_ms);
 }
 
 /* СОЕДИНЕНИЕ TCP, ЗА КОТОРЫМ СЛЕДИТ ЯДРО. Путь к серверу пропадает молча (запись NAT истекла, адрес
@@ -855,6 +865,7 @@ static void dial_event_cb(struct dial *d) {
                                  * поддерживать; настоящее число придёт кадром и заменит это */
     c->h2_win = c->h2_iwin = H2D_WINDOW_DEFAULT;
     if (up->cfg.u.proto == DNSP_DOH) up->hproto = d->h2 ? 2 : 1;
+    log_debug("upstream %s (%s): connected", up->cfg.u.host, proto_name(up->cfg.u.proto));
     up->backoff_ms = 0;
     up->retry_at_ms = 0;
     up->err[0] = '\0';
@@ -1941,7 +1952,7 @@ failed:
     g_dups_n = 0;
     free(nw);
     free(taken);
-    fprintf(stderr, "steer dnsd: не хватило памяти на таблицу апстримов, апстримы отключены\n");
+    log_error("out of memory for upstreams, all of them are off");
 }
 
 int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {

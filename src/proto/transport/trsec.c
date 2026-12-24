@@ -25,6 +25,10 @@
 #include "roots.h"
 #include "certverify.h"
 #include "ech.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TLS
 
 /* security=none — голый поток, без TLS вообще. Полезен в доверенной сети, и именно поэтому он
  * не «частный случай reality», а отдельная ветка: ставить TLS там, где его нет, значило бы
@@ -256,9 +260,8 @@ static void nopq_remember(const struct tr_node *n, const char *sni,
     e->until = nopq_now() + tr_nopq_ttl_s;
     if (!e->logged) {
         e->logged = 1;
-        fprintf(stderr, "steer[warn] узел %s:%u не ответил на длинный ClientHello — дальше короткий, "
-                "без постквантового обмена (раз в %ld мин пробуем снова)\n",
-                n->host, (unsigned)n->port, tr_nopq_ttl_s / 60);
+        log_warn("node %s:%u did not answer a long ClientHello, a short one without post-quantum exchange is "
+                 "used from now on (retried every %ld min)", n->host, (unsigned)n->port, tr_nopq_ttl_s / 60);
     }
     pthread_mutex_unlock(&g_nopq_mu);
 }
@@ -272,7 +275,17 @@ static int link_try(struct tr_link *l, const struct tr_node *n, const char *alpn
     /* На отказе рукопожатия — один close, а не tr_link_close, как было и прежде: за собой в
      * куче на отказе убирает сам tls13_handshake_auth, и это держит стенд vlessmatch под
      * AddressSanitizer — по отдельной проверке кучи на каждую ветвь отказа. */
+    struct timespec a, b;
+    int dbg = log_debug_on();
+    if (dbg) clock_gettime(CLOCK_MONOTONIC, &a);
     int rc = tr_security(n->security)->handshake(l, n, alpn);
+    if (dbg) {
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        log_debug("%s:%u: %s handshake %s%s in %lld ms%s", n->host, (unsigned)n->port, n->security,
+                  rc ? "failed: " : "done", rc ? why_en(transport_strerror(rc)) : "",
+                  (long long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000,
+                  nopq ? " (short ClientHello)" : "");
+    }
     if (rc) { close(fd); l->fd = -1; return rc; }
     return 0;
 }

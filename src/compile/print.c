@@ -16,8 +16,10 @@
 #include "spec.h"
 #include "srs.h"
 #include "ir.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_APPLY
 
-#define LOG_W "steer[warn] apply: "
 
 /* Elements come straight from the list files: the fitter (steer-aggregate) has
  * already decided what fits, and re-parsing them here would only add a second place
@@ -30,7 +32,7 @@ static size_t emit_elements(FILE *f, const char *path, size_t already, int fam) 
      * можно только гонкой — список удалили между проверкой и генерацией. Ронять из-за неё
      * весь набор правил незачем: пропадут адреса одного списка, и про это будет сказано. */
     if (!in) {
-        fprintf(stderr, LOG_W "%s: список исчез во время сборки набора правил\n", path);
+        log_error("%s: the list disappeared while the ruleset was built", path);
         return 0;
     }
     char line[512];
@@ -79,8 +81,7 @@ static size_t emit_srs(FILE *f, const char *path, const struct ir_srs *src, size
     /* Не отказ: разбор набора уже прошёл (check_address_lists), и сюда попадают только гонкой —
      * файл заменили между проверкой и печатью. Пропадут подсети одного набора, про это сказано. */
     if (srs_walk(src->set, SRS_EL_CIDR, src->sel, srs_pr_cb, &p, &e) != 0)
-        fprintf(stderr, LOG_W "%s — его подсети в набор правил не попали\n",
-                e.msg[0] ? e.msg : path);
+        log_error("%s: %s; its subnets are not in the ruleset", path, srs_why());
     return p.n - already;
 }
 
@@ -220,7 +221,7 @@ static void mx_print(FILE *f, const struct mx *m, uint64_t lo, uint64_t hi, cons
         box = l4_union_alloc(ms, k, &nb);
         free(ms);
     }
-    if (!box) { fprintf(stderr, LOG_W "составной набор: нет памяти на ящики сужений\n"); return; }
+    if (!box) { log_error("combined set: out of memory"); return; }
     char at[40], bt[48];
     addr_text((uint32_t)lo, (uint32_t)hi, at, sizeof(at));
     for (size_t j = 0; j < nb; j++) {
@@ -282,13 +283,12 @@ static void emit_mixed(FILE *f, const struct ir_mixed *mix, const struct ir_seed
             struct mx_srs c = { &m, s->eff };
             struct err e = {0};
             if (srs_walk(s->set, SRS_EL_CIDR, s->sel, mx_srs_cb, &c, &e) != 0)
-                fprintf(stderr, LOG_W "%s — его подсети в набор правил не попали\n",
-                        e.msg[0] ? e.msg : s->path);
+                log_error("%s: %s; its subnets are not in the ruleset", s->path, srs_why());
             continue;
         }
         FILE *in = fopen(s->path, "r");
         if (!in) {
-            fprintf(stderr, LOG_W "%s: список исчез во время сборки набора правил\n", s->path);
+            log_error("%s: the list disappeared while the ruleset was built", s->path);
             continue;
         }
         int l4 = mx_l4(&m, s->l4);
@@ -303,13 +303,13 @@ static void emit_mixed(FILE *f, const struct ir_mixed *mix, const struct ir_seed
     }
     mx_add_seed4(&m, seed, nseed);
     if (m.over)
-        fprintf(stderr, LOG_W "составной набор: не хватило памяти на варианты сужения\n");
+        log_error("combined set: out of memory for narrowing variants");
     qsort(m.ev, m.n, sizeof(m.ev[0]), ev_cmp);
     size_t nw = act_words(m.nl4);
     int *cnt = calloc(m.nl4 ? m.nl4 : 1, sizeof(*cnt));
     uint64_t *act = calloc(2 * nw, sizeof(*act)), *pact = act ? act + nw : NULL;
     if (!cnt || !act) {
-        fprintf(stderr, LOG_W "составной набор: нет памяти — элементы не напечатаны\n");
+        log_error("combined set: out of memory, elements are not loaded");
         free(cnt); free(act); free(m.ev); free(m.l4s);
         return;
     }
@@ -487,7 +487,7 @@ static void mx6_print(FILE *f, const struct mx *lm, struct a128 lo, struct a128 
         box = l4_union_alloc(ms, k, &nb);
         free(ms);
     }
-    if (!box) { fprintf(stderr, LOG_W "составной набор: нет памяти на ящики сужений\n"); return; }
+    if (!box) { log_error("combined set: out of memory"); return; }
     char at[2 * INET6_ADDRSTRLEN + 8], bt[48];
     addr6_text(lo, hi, at, sizeof(at));
     for (size_t j = 0; j < nb; j++) {
@@ -526,13 +526,12 @@ static void emit_mixed6(FILE *f, const struct ir_mixed *mix, const struct ir_see
             struct mx6_srs c = { &m, s->eff };
             struct err e = {0};
             if (srs_walk(s->set, SRS_EL_CIDR, s->sel, mx6_srs_cb, &c, &e) != 0)
-                fprintf(stderr, LOG_W "%s — его подсети в набор правил не попали\n",
-                        e.msg[0] ? e.msg : s->path);
+                log_error("%s: %s; its subnets are not in the ruleset", s->path, srs_why());
             continue;
         }
         FILE *in = fopen(s->path, "r");
         if (!in) {
-            fprintf(stderr, LOG_W "%s: список исчез во время сборки набора правил\n", s->path);
+            log_error("%s: the list disappeared while the ruleset was built", s->path);
             continue;
         }
         int l4 = mx_l4(&m.lm, s->l4);
@@ -551,13 +550,13 @@ static void emit_mixed6(FILE *f, const struct ir_mixed *mix, const struct ir_see
         for (size_t k = 0; k < seed[i].l4_n; k++) mx6_add(&m, a, a, mx_l4(&m.lm, seed[i].l4[k]));
     }
     if (m.lm.over)
-        fprintf(stderr, LOG_W "составной набор: не хватило памяти на варианты сужения\n");
+        log_error("combined set: out of memory for narrowing variants");
     qsort(m.ev, m.n, sizeof(m.ev[0]), ev6_cmp);
     size_t nw = act_words(m.lm.nl4);
     int *cnt = calloc(m.lm.nl4 ? m.lm.nl4 : 1, sizeof(*cnt));
     uint64_t *act = calloc(2 * nw, sizeof(*act)), *pact = act ? act + nw : NULL;
     if (!cnt || !act) {
-        fprintf(stderr, LOG_W "составной набор: нет памяти — элементы не напечатаны\n");
+        log_error("combined set: out of memory, elements are not loaded");
         free(cnt); free(act); free(m.ev); free(m.lm.l4s);
         return;
     }

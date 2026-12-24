@@ -34,6 +34,9 @@
 #include "tls13_offered.h"
 #include "wipe.h"
 #include "rxdrain.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TLS
 
 RXDRAIN_DEFINE;
 
@@ -545,7 +548,7 @@ static int negotiate_server_hello(struct hs_secrets *sec, struct tls13 *t,
      * первый; тот же порядок у Go и BoringSSL). Обычный X25519 — просто 32 байта. */
     size_t ecdhe_n = 32;
     if (have_kem) {
-        if (getenv("STEER_PQ_TRACE")) fprintf(stderr, "steer[pq]: сервер выбрал X25519MLKEM768\n");
+        if (getenv("STEER_PQ_TRACE")) log_trace("server chose X25519MLKEM768");
         if (sc_mlkem768_decaps(sec->ecdhe, auth->mlkem_dk, kem_ct) != 0) return TLS13_ECRYPTO;
         if (x25519_shared_ext(our_priv, server_pub, sec->ecdhe + SC_MLKEM768_SS) != 0) return TLS13_ECRYPTO;
         ecdhe_n = sizeof(sec->ecdhe);

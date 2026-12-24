@@ -146,6 +146,7 @@
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #ifdef __BIONIC__
 #include <sys/system_properties.h>
 #endif
@@ -170,11 +171,15 @@
 #include "jsonw.h"
 #include "ownerlease.h"
 #include "ownergate.h"
+#include "module.h"
 #include "xsipc.h"
 #include "plugso.h"
 #include "wandev.h"
 #include "nftdump.h"
 #include "torrent.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DAEMON
 
 /* Путь сокета по умолчанию — путь платформы (ctl_sock, src/platform/platform.h). */
 
@@ -231,11 +236,6 @@
 #define CTL_SUB_SNDBUF  (16 * 1024)
 #define CTL_AID_SYSTEM  1000
 #define CTL_USER_RANGE  100000   /* AID_USER_OFFSET: uid = пользователь * 100000 + приложение */
-
-/* daemon.h заводит LOG_W с меткой apply; у сокета своя метка. */
-#undef LOG_W
-#define LOG_W "steer[warn] ctl: "
-#define LOG_I "steer[info] ctl: "
 
 struct ctl_conf {
     const char *sock;
@@ -583,6 +583,7 @@ enum ctl_argkind {
     CA_KEYID,     /* номер ключа usign: ровно 16 знаков hex */
     CA_REPO,      /* имя репозитория: [A-Za-z0-9_.-], не с «-»/«.», до 64 знаков */
     CA_ONOFF,     /* on или off */
+    CA_LEVEL,     /* уровни журнала: «debug:dnsd,failover», части через «;» (log.h) */
     CA_JOBID,     /* номер задания менеджера: [0-9-], до 32 знаков */
 };
 
@@ -691,6 +692,7 @@ struct conn {
     int watch;                /* сторожу внеочередной проход */
     int committed;            /* apply-commit запускался */
     int rcode;                /* код reload */
+    int64_t t0;               /* начало применения — для журнала */
     int boot;                 /* применение при старте (--apply): соединения нет, итог — в журнал */
     int repair;               /* починка правил (rulewd.c): соединения нет, итог — в журнал */
     /* Починка набора правил по сверке прохода сторожа (srv_resync): reload без соединения.
@@ -776,6 +778,7 @@ static void st_repair(struct conn *c);
 static void st_plugin(struct conn *c);
 static void st_plugin_reload(struct conn *c);
 static void mem_plugin_event(struct conn *c, struct cbuf *r);
+static void mem_log_level(struct conn *c, struct cbuf *r);
 
 /* ТАБЛИЦА — единственное, что сервер умеет. Команда, которой здесь нет, не исполняется ни в
  * каком виде: слова запроса никогда не становятся именем подкоманды, в argv идут только
@@ -814,6 +817,9 @@ static const struct ctl_cmd CTL_CMDS[] = {
     {"put-file",    NULL, ctl_do_put_file, NULL, CTL_FILE_MAX, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 0},
     {"list-files",  NULL, ctl_do_list_files, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"rm-file",     NULL, ctl_do_rm_file, NULL, 0, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 1},
+    /* Уровень журнала — сразу у демона и всех помощников (log.h: общая страница); save — и после перезапуска. */
+    {"log-level",   NULL, mem_log_level, NULL, 0, 0, 2,
+        {{CA_LEVEL, NULL, NULL, 0, 0}, {CA_LIT, "--save", "save", 0, 0}}, 0, 0, 0},
     {"subscribe",   NULL, NULL, st_subscribe, 0, 0, 0, {{0}}, 0, 0, 0},
     /* Выбор члена группы pick: manual (docs/ctl.md): в процессе, без apply — изменяющая, идёт по
      * одной с apply и reload (они пишут те же таблицы). */
@@ -951,6 +957,8 @@ static const char *ctl_arg_bad(const struct ctl_arg *a, const char *w) {
         return NULL;
     case CA_ONOFF:
         return strcmp(w, "on") && strcmp(w, "off") ? "нужно on или off" : NULL;
+    case CA_LEVEL:
+        return !n || n > 200 || strspn(w, "abcdefghijklmnopqrstuvwxyz0123456789:,;") != n ? "неверный уровень журнала" : NULL;
     case CA_JOBID:
         if (!n || n > 32 || strspn(w, "0123456789-") != n || w[0] == '-') return "недопустимый номер задания";
         return NULL;
@@ -1291,7 +1299,10 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDONLY);
         if (nul >= 0) dup2(nul, 0);
+        /* fd 2 команды — ответ: её журнал идёт, куда шёл журнал демона, и копией в ответ (log.h). */
+        int was2 = fcntl(2, F_DUPFD, 10);
         if (dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
+        log_reply(was2 >= 0 ? was2 : 0, 1);
         /* Сигналы цикла заблокированы, SIGPIPE игнорируется — и то и другое наследуется
          * через exec, а подкоманды рассчитывают на обычное поведение. */
         loop_child_reset();
@@ -1305,6 +1316,7 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
                 if (mx < 0 || mx > 1048576) mx = 1048576;
                 for (int fd = 3; fd < mx; fd++) close(fd);
             }
+            log_reply(2, 0);
             int rc = report_run(c, stdout);
             _exit(fflush(stdout) == 0 ? rc : 1);
         }
@@ -1322,7 +1334,7 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
             _exit(plugin_cmd_exec(pc, argc - 2, (char **)argv + 2));
         }
         execv(s->cf.exe, argv);
-        dprintf(2, LOG_W "не запустить %s: %s\n", s->cf.exe, strerror(errno));
+        log_write(LOG_AT(LC_DAEMON, LL_ERROR), "cannot start %s: %s", s->cf.exe, strerror(errno));
         _exit(127);
     }
     free(pmem);
@@ -1498,7 +1510,7 @@ static FILE *mem_begin(struct mem_run *m) {
             if (m->saved >= 0) close(m->saved);
             close(m->fd);
             m->saved = m->fd = -1;
-        }
+        } else log_reply(m->saved, 0);
     }
     return m->f;
 }
@@ -1515,6 +1527,7 @@ static void mem_end(struct mem_run *m, struct cbuf *r, int code) {
     fflush(stderr);
     if (m->saved >= 0) {
         dup2(m->saved, 2);
+        log_reply(-1, 0);
         close(m->saved);
         char buf[16384];
         ssize_t k;
@@ -1977,7 +1990,7 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
         if (watch || ch.helpers_n) watchd_spec_changed(s->watch);
     } else {
         changed_json(&cj, d, NULL);
-        fprintf(stderr, LOG_W "спека не прочитана (%s): %s\n", by, s->d.err);
+        log_error("spec not loaded (%s): %s", by, err_reason3(s->d.err, s->d.err_code, s->d.err_args));
         char m[2304], f[3400];
         steerd_json_str(m, sizeof(m), s->d.err);
         size_t fn = (size_t)snprintf(f, sizeof(f), ",\"by\":\"%s\",\"message\":%s", by, m);
@@ -2039,6 +2052,34 @@ static void st_check(struct conn *c) {
 
 static void reload_begin(struct conn *c);
 
+/* Вывод ребёнка, которому некому ответить (старт, починка), — в журнал. Свои строки журнала он записал сам;
+ * отказ — строкой JSON с кодом (STEER_ERR_JSON), русский текст перед ней её повторяет; остальное — вывод nft и ip. */
+static void log_child(const struct cbuf *b) {
+    const char *p = b && b->p ? b->p : "", *end = p + (b && b->p ? b->n : 0);
+    int coded = 0;
+    for (const char *l = p, *nl; l < end; l = nl + 1) {
+        nl = memchr(l, '\n', (size_t)(end - l));
+        if (!nl) nl = end;
+        int n = (int)(nl - l);
+        if (n > 1500) n = 1500;
+        char s[1501];
+        memcpy(s, l, (size_t)n);
+        s[n] = '\0';
+        if (!n || log_is_line(s, (size_t)n)) continue;
+        char *k = !strncmp(s, "{\"ok\":false", 11) ? strstr(s, ",\"code\":\"") : NULL;
+        if (k) {
+            k += 9;
+            char *q = strchr(k, '"'), *a = q ? strstr(q, "\"args\":") : NULL;
+            if (q) *q = '\0';
+            size_t al = a ? strlen(a += 7) : 0;
+            if (al && a[al - 1] == '}') a[al - 1] = '\0';
+            log_error("reason: %s %s", k, a ? a : "");
+            coded = 1;
+        } else if (*log_ascii(s, "")) log_warn("%s", s);
+        else if (!coded && !memmem(l, (size_t)(end - l), "\"code\":", 7)) log_warn("reason: see 'steer apply --dry-run'");
+    }
+}
+
 /* ---- apply-сверка: план и применение ----------------------------------------------------------
  *
  * Устройство и доводы — в шапке recon.c. Здесь — шаги на цикле демона: ребёнок `apply-plan`
@@ -2053,6 +2094,7 @@ static int plan_start(struct conn *c, const char *path, int start, job_done_fn d
     char *av[13], nb[16];
     size_t n = 0;
     steerd_spec_fp(plat_spec_resolve(path),c->plan_source);
+    c->t0 = loop_now_ms();
     s->plan_at = loop_now_ms();     /* после него устройства раздачи план уже видел (srv_kcheck) */
     av[n++] = s->cf.exe;
     av[n++] = "apply-plan";
@@ -2097,7 +2139,7 @@ static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     /* Спека в памяти — последняя применённая: по ней сверка знает, как должна стоять
      * маршрутизация выходов, чья подпись не изменилась; память сторожа — какие из них в отказе. */
     if (recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff)) {
-        cb_str(&c->perr, LOG_W "нет памяти для сверки маршрутов\n");
+        cb_str(&c->perr, "steer: нет памяти для сверки маршрутов\n");
         done(c, -1);
         return;
     }
@@ -2105,6 +2147,16 @@ static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     if (c->diff.watch) c->watch = 1;
     c->committed = 0;
     int unchanged = !recon_diff_any(&c->diff);
+    if (log_debug_on()) {
+        char l[600];
+        size_t o = (size_t)snprintf(l, sizeof(l), "ruleset %s, awg %s, masquerade %s, stale marks %zu, routes",
+                                    c->diff.ruleset ? "changed" : "same", c->diff.awg ? "changed" : "same",
+                                    c->diff.masq ? "changed" : "same", c->diff.drop_n);
+        if (!c->diff.route_n) snprintf(l + o, sizeof(l) - o, " same");
+        for (size_t i = 0; i < c->diff.route_n && o < sizeof(l); i++)
+            o += (size_t)snprintf(l + o, sizeof(l) - o, "%s%s", i ? "," : " ", c->diff.route[i]);
+        log_debug("plan ready in %lld ms: %s", (long long)(loop_now_ms() - c->t0), l);
+    }
     /* busy запрещает начать новый проход, но уже идущий мог бы записать старый
      * выбор и маршруты поверх работы ребёнка. При пустой сверке его не трогаем. */
     if (!unchanged || c->watch) watchd_preempt(s->watch);
@@ -2236,9 +2288,8 @@ static void apply_committed(struct conn *c, int code) {
             rolled = unlink(spec) == 0;
         }
         if (rolled) ctl_fsync_dir(spec);
-        else cb_str(&err, LOG_W "прежнюю спеку вернуть не удалось — на диске новая\n");
-        fprintf(stderr, LOG_W "apply отвергнут (код %d)%s\n", code,
-                rolled ? " — прежняя спека возвращена" : "");
+        else cb_str(&err, "steer: прежнюю спеку вернуть не удалось — на диске новая\n");
+        log_error("apply rejected (code %d)%s", code, rolled ? ", the previous spec is restored" : "");
         resp_run(&c->resp, code < 0 ? 127 : code, &out, &err);
         resp_bool(&c->resp, "saved", !rolled);
         resp_bool(&c->resp, "applied", 0);
@@ -2255,7 +2306,8 @@ static void apply_committed(struct conn *c, int code) {
         return;
     }
     recon_applied(&s->rec, &c->plan, &c->diff, &c->kern);
-    fprintf(stderr, LOG_I "спека применена%s\n", c->committed ? "" : " (в ядре менять нечего)");
+    log_info("spec applied in %lld ms%s", (long long)(loop_now_ms() - c->t0),
+             c->committed ? "" : ", nothing to change in the kernel");
     resp_run(&c->resp, 0, &out, &err);
     free(out.p);
     free(err.p);
@@ -2453,25 +2505,21 @@ static void reload_done(struct conn *c) {
 /* Голова ответа reload: код (не 0 — ядро не приняло набор или план не прошёл, причина в
  * stderr), выключатель. Дальше — прежние шаги reload. */
 static void reload_head(struct conn *c, int enabled, struct cbuf *err) {
+    if ((c->boot || c->resync) && c->rcode != 0) log_child(err);
     if (c->boot) {
         if (c->rcode != 0)
-            fprintf(stderr, LOG_W "применение при старте не прошло (код %d) — повторю%s%.*s", c->rcode,
-                    err && err->n ? ":\n" : "\n", err ? (int)err->n : 0,
-                    err && err->p ? err->p : "");
+            log_error("apply at startup failed (code %d), will retry", c->rcode);
         else if (enabled && c->srv->boot_try)
-            fprintf(stderr, LOG_I "спека применена при старте — с попытки %d\n", c->srv->boot_try + 1);
+            log_info("spec applied at startup in %lld ms, attempt %d", (long long)(loop_now_ms() - c->t0), c->srv->boot_try + 1);
         else if (enabled)
-            fprintf(stderr, LOG_I "спека применена при старте\n");
+            log_info("spec applied at startup in %lld ms", (long long)(loop_now_ms() - c->t0));
     }
     if (c->resync) {
         if (c->rcode != 0)
-            fprintf(stderr, LOG_W "набор правил вернуть не удалось (код %d)%s%.*s", c->rcode,
-                    err && err->n ? ":\n" : "\n", err ? (int)err->n : 0,
-                    err && err->p ? err->p : "");
+            log_error("cannot restore the ruleset (code %d)", c->rcode);
         else if (enabled)
-            fprintf(stderr, LOG_I "набор правил сверен с ядром %s%s\n",
-                    c->resync == RESYNC_LAN ? "по новому устройству раздачи" : "проходом сторожа",
-                    c->diff.ruleset ? " — поставлен заново" : " — менять уже нечего");
+            log_info("ruleset checked against the kernel after %s: %s", c->resync == RESYNC_LAN ? "a LAN device "
+                     "change" : "a watchdog pass", c->diff.ruleset ? "loaded again" : "nothing to change");
     }
     cb_fmt(&c->resp, ",\"code\":%d", c->rcode);
     if (c->rcode != 0) {
@@ -2493,7 +2541,7 @@ static void reload_committed(struct conn *c, int code) {
         recon_forget(&c->srv->rec);
         c->rcode = code < 0 ? 127 : code;
         recon_diff_free(&c->diff);
-        fprintf(stderr, LOG_W "reload: применение не прошло (код %d)\n", code);
+        log_error("reload failed (code %d)", code);
     } else {
         recon_applied(&c->srv->rec, &c->plan, &c->diff, &c->kern);
     }
@@ -2530,7 +2578,7 @@ static void st_reload(struct conn *c) {
     }
     if (plan_start(c, c->srv->cf.spec, 1, reload_planned) != 0) {
         struct cbuf e = {0};
-        cb_str(&e, LOG_W "не удалось запустить ядро\n");
+        cb_str(&e, "steer: не удалось запустить ядро\n");
         c->rcode = 127;
         c->watch = 1;
         recon_diff_free(&c->diff);
@@ -2647,7 +2695,7 @@ static void ctl_do_put_file(struct conn *c, struct cbuf *r) {
         return;
     }
     ctl_fsync_dir(path);
-    fprintf(stderr, LOG_I "положен файл %s (%zu байт)\n", name, q->body_n);
+    log_info("file %s stored (%zu bytes)", name, q->body_n);
     cb_fmt(r, ",\"code\":0,\"name\":");
     cb_jstr(r, name);
     cb_fmt(r, ",\"size\":%zu,\"path\":", q->body_n);
@@ -2776,7 +2824,7 @@ static void ctl_do_rm_file(struct conn *c, struct cbuf *r) {
         } else {
             if (removed) {
                 ctl_fsync_dir(path);
-                fprintf(stderr, LOG_I "убран файл %s\n", name);
+                log_info("file %s removed", name);
             }
             cb_str(r, ",\"code\":0,\"name\":");
             cb_jstr(r, name);
@@ -2875,8 +2923,7 @@ static void sub_push(struct steerd_sub *sb, const char *line, size_t n) {
     struct conn *c = sb->arg;
     size_t pending = c->resp.n - c->off;
     if (pending + n > CTL_SUBQ_MAX) {
-        fprintf(stderr, LOG_W "подписчик не забирает события (в очереди %zu байт) — отключён\n",
-                pending);
+        log_warn("a subscriber does not read events (%zu bytes queued), disconnected", pending);
         conn_free(c);
         return;
     }
@@ -3010,6 +3057,82 @@ static void st_plugin_reload(struct conn *c) {
     st_reload(c);
 }
 
+/* Файл уровня журнала рядом со спекой: одна строка тем же языком, что у команды. */
+static void log_level_path(char *b, size_t n) { snprintf(b, n, "%s/log-level", steer_keep_dir()); }
+
+static void mem_log_level(struct conn *c, struct cbuf *r) {
+    char lv[512], bad[64], path[PATH_MAX], tmp[PATH_MAX];
+    if (c->q.argc) {
+        if (log_set(c->q.argv[0], bad, sizeof(bad)) != 0) {
+            char m[256];
+            snprintf(m, sizeof(m), "неизвестный уровень или компонент журнала: %s", bad);
+            resp_error(r, "bad-arg", m);
+            return;
+        }
+        log_write(LOG_AT(LC_STEER, LL_INFO), "log level: %s", log_get(lv, sizeof(lv)));
+        if (c->q.argc > 1) {
+            log_level_path(path, sizeof(path));
+            size_t n = strlen(log_get(lv, sizeof(lv) - 1));
+            lv[n++] = '\n';
+            if (ctl_write_tmp(path, lv, n, tmp, sizeof(tmp)) != 0 || rename(tmp, path) != 0) {
+                log_error("cannot write %s: %s", path, strerror(errno));
+                resp_error(r, "internal", "уровень изменён, но не сохранён");
+                return;
+            }
+            ctl_fsync_dir(path);
+        }
+    }
+    cb_str(r, ",\"code\":0,\"stdout\":");
+    size_t n = strlen(log_get(lv, sizeof(lv) - 1));
+    lv[n++] = '\n';
+    cb_json(r, lv, n);
+    cb_str(r, ",\"stderr\":\"\"");
+}
+
+/* Журнал демона: страница уровней детям, сохранённый уровень (STEER_LOG_LEVEL важнее) и кто запустился. */
+static void log_start(const struct ctl_conf *cf) {
+    char path[PATH_MAX], lv[512], bad[64];
+    struct cbuf b = {0};
+    log_share();
+    log_level_path(path, sizeof(path));
+    const char *e = getenv("STEER_LOG_LEVEL");
+    if ((!e || !*e) && ctl_read_file(path, &b, 400) == 1 && b.n && log_set(b.p, bad, sizeof(bad)) != 0)
+        log_warn("%s: unknown level or component \"%s\", using info", path, bad);
+    free(b.p);
+    struct utsname u;
+    if (uname(&u) != 0) memset(&u, 0, sizeof(u));
+    log_write(LOG_AT(LC_STEER, LL_INFO), "steer %s started: platform %s, %s, Linux %s, spec %s, log level %s to %s",
+              steer_engine_version(), plat()->name, u.machine, u.release, plat_spec_resolve(cf->spec),
+              log_get(lv, sizeof(lv)), log_target_name());
+}
+
+static void log_start_details(void) {
+    char on[800] = "", *t = on;
+    for (size_t i = 0; i < plugin_n(); i++) {
+        const struct plugin *p = plugin_at(i);
+        if (!p->enabled) {
+            log_write(LOG_AT(LC_PLUGIN, LL_WARN), "%s %s is not used: %s", p->id, p->version ? p->version : "-",
+                      log_ascii(p->why, "see 'steer plugin status'"));
+            continue;
+        }
+        size_t left = sizeof(on) - (size_t)(t - on);
+        int k = snprintf(t, left, "%s%s %s", t == on ? "" : ", ", p->id, p->version ? p->version : "-");
+        if (k > 0) t += (size_t)k < left ? (size_t)k : left - 1;
+    }
+    if (*on) log_write(LOG_AT(LC_PLUGIN, LL_INFO), "enabled: %s", on);
+    if (!log_debug_on()) return;
+    static const char *const F[] = { "/proc/net/if_inet6", "/dev/net/tun", "/proc/net/nf_conntrack",
+                                     "/sys/module/nf_flow_table", "/sys/module/wireguard", "/sys/module/amneziawg",
+                                     "/sys/module/nft_tproxy", "/sys/module/nft_queue", "/sys/module/tls", NULL };
+    char l[512];
+    size_t o = 0;
+    l[0] = '\0';
+    for (int i = 0; F[i] && o < sizeof(l); i++)
+        o += (size_t)snprintf(l + o, sizeof(l) - o, "%s%s %s", i ? ", " : "", strrchr(F[i], '/') + 1,
+                              access(F[i], F_OK) == 0 ? "yes" : "no");
+    log_debug("kernel: %s", l);
+}
+
 /* plugin-event: тело — объект JSON от менеджера; подписчикам уходит событие `plugin` с полями id,
  * state, version, from, why, by (steer-api.md, 4.1). Прочие поля тела не пересылаются. */
 static void mem_plugin_event(struct conn *c, struct cbuf *r) {
@@ -3031,7 +3154,7 @@ static void mem_plugin_event(struct conn *c, struct cbuf *r) {
         else cb_str(&f, "null");
     }
     cb_put(&f, "", 0);
-    fprintf(stderr, LOG_I "плагин %s: %s\n", id->str, st->str);
+    log_write(LOG_AT(LC_PLUGIN, LL_INFO), "%s: %s", id->str, st->str);
     steerd_emit(&c->srv->d, "plugin", f.p);
     free(f.p);
     ydoc_free(d);
@@ -3070,7 +3193,7 @@ static long plugauto_delay_ms(int fired) {
             close(fd);
             if (busy) {
                 if (!busy_reported)
-                    fprintf(stderr, LOG_I "фоновое обновление плагинов отложено — менеджер занят\n");
+                    log_info("background plugin update postponed, the manager is busy");
                 busy_reported = 1;
                 return 60000L;
             }
@@ -3111,8 +3234,8 @@ static void plugauto_exit(struct loop *l, pid_t pid, int status, void *arg) {
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         /* При занятом менеджере или ошибке записи auto.next остаётся в прошлом. */
         if (ms < PLUGAUTO_RETRY_MS) ms = PLUGAUTO_RETRY_MS;
-        fprintf(stderr, LOG_W "фоновое обновление плагинов не прошло (код %d) — подробности в steer plugin status\n",
-                WIFEXITED(status) ? WEXITSTATUS(status) : 128);
+        log_warn("background plugin update failed (code %d), see 'steer plugin status'", WIFEXITED(status) ?
+                 WEXITSTATUS(status) : 128);
     }
     if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, ms);
 }
@@ -3483,21 +3606,19 @@ static void srv_deny_log(struct ctl_srv *s, const char *who) {
     int64_t now = loop_now_ms();
     if (!s->deny_win || now - s->deny_win >= CTL_DENY_WIN_MS) {
         if (s->deny_more > 1)
-            fprintf(stderr, LOG_W "отказ: и ещё %lu таких за %ld с — строки о них опущены\n",
-                    s->deny_more - 1, CTL_DENY_WIN_MS / 1000);
+            log_warn("denied: %lu more in the last %ld s", s->deny_more - 1, CTL_DENY_WIN_MS / 1000);
         s->deny_win = now ? now : 1;
         s->deny_n = 0;
         s->deny_more = 0;
     }
     if (s->deny_n < CTL_DENY_LOG) {
         s->deny_n++;
-        fprintf(stderr, LOG_W "отказ: %s\n", who);
+        log_warn("denied: %s", who);
         return;
     }
     /* Первый сверх предела называется (кто стучится — видно по нему), остальные только считаются. */
     if (!s->deny_more++)
-        fprintf(stderr, LOG_W "отказ: %s — отказов больше %d за минуту, дальше считаю молча\n", who,
-                CTL_DENY_LOG);
+        log_warn("denied: %s; over %d per minute, counting the rest silently", who, CTL_DENY_LOG);
 }
 
 /* За одно пробуждение принимается не больше CTL_ACCEPT_BURST соединений: приём без предела держал
@@ -3691,7 +3812,7 @@ static void srv_term(struct loop *l, int signo, void *arg) {
      * — погасить его значило бы оставить клиентов без DNS до нового демона. Остановка (файла
      * просьбы нет) гасит и его: правила следом снимает `steerd down`. */
     if (srv_restart_mark(1)) {
-        fprintf(stderr, "steer[info] daemon: перезапуск службы — резолвер оставлен новому демону\n");
+        log_info("service restart: dnsd is left for the new daemon");
         supd_stop_keep_dnsd(s->d.sup);
     } else {
         supd_stop(s->d.sup);
@@ -3765,8 +3886,7 @@ static void boot_retry_arm(struct ctl_srv *s) {
     const char *e = getenv("STEER_BOOT_RETRY_MS");          /* шов стенда: пауза первой попытки */
     if (e && *e && s->boot_try == 0) s->boot_pause_ms = atol(e) > 0 ? atol(e) : s->boot_pause_ms;
     s->boot_try++;
-    fprintf(stderr, LOG_I "стартовое применение: попытка %d через %ld с\n", s->boot_try + 1,
-            (s->boot_pause_ms + 999) / 1000);
+    log_info("startup apply: attempt %d in %ld s", s->boot_try + 1, (s->boot_pause_ms + 999) / 1000);
     loop_timer_set(s->boot_tm, s->boot_pause_ms);
 }
 
@@ -3813,13 +3933,12 @@ static void repair_done(struct conn *c, int code) {
     struct job *j = &c->job;
     int masq = plat()->iptables_masq != 0;
     if (code != 0 || j->timed_out) {
-        cb_utf8_trim(&j->err);
-        fprintf(stderr, LOG_W "правила выходов (%s) вернуть не удалось (код %d)%s%.*s", c->tmp,
-                code, j->err.n ? ":\n" : "\n", (int)j->err.n, j->err.p ? j->err.p : "");
+        log_error("cannot restore output rules (%s), code %d", c->tmp, code);
+        log_child(&j->err);
     } else {
-        fprintf(stderr, LOG_I "правила выходов сняты снаружи — возвращены: %s%s\n", c->tmp,
-                masq ? " (и masquerade)" : "");
-        if (j->err.n) fprintf(stderr, "%.*s", (int)j->err.n, j->err.p);
+        log_info("output rules were removed by someone else, restored: %s%s", c->tmp, masq ? " (and "
+                 "masquerade)" : "");
+        if (j->err.n) log_child(&j->err);
         repaired_emit(s, c->tmp, masq);
     }
     conn_reply(c);
@@ -3832,10 +3951,9 @@ static void repair_done(struct conn *c, int code) {
  * правил в этом случае никто не снимал, и строка о них была бы неправдой. */
 static void srv_restored(void *arg, const char *all, const char *rules, const char *bs6) {
     struct ctl_srv *s = arg;
-    if (rules[0]) fprintf(stderr, LOG_I "правила выходов сняты снаружи — возвращены: %s\n", rules);
+    if (rules[0]) log_info("output rules were removed by someone else, restored: %s", rules);
     if (bs6[0])
-        fprintf(stderr, LOG_I "запрет IPv6 в таблице выхода снят (вместе с lo или снаружи) — "
-                        "возвращён: %s\n", bs6);
+        log_info("IPv6 block in the output table was removed (with lo or by someone else), restored: %s", bs6);
     repaired_emit(s, all, 0);
 }
 
@@ -3861,7 +3979,7 @@ static void st_repair(struct conn *c) {
     av[n++] = "--masq-ensure";
     av[n] = NULL;
     if (job_start(c, av, 60, CTL_ERR_MAX, CTL_ERR_MAX, repair_done) != 0) {
-        fprintf(stderr, LOG_W "правила выходов (%s): не удалось запустить ядро\n", miss);
+        log_error("output rules (%s): cannot start steer", miss);
         conn_reply(c);
     }
     free(miss);
@@ -4004,21 +4122,20 @@ static void srv_kcheck(void *arg) {
          * чинить, в общем счёте починок. Таблица есть (отвергнут новый набор, стоит прежний) —
          * трогать нечего. */
         if (!s->d.have || nfd_table_exists(NFD_INET, nft_table()) || !srv_table_flushed(s)) return;
-        why = "ядро steer включено и спека есть, а набора правил в ядре Linux нет";
+        why = "steer is on and has a spec, but its table is missing";
         drift = 1;
     } else {
         drift = recon_kernel_drift(&s->rec, &why);
     }
     if (drift == 2 && srv_table_flushed(s)) {
-        why = "таблицы ядра steer нет в ядре Linux, а правила выходов стоят — её снял кто-то другой";
+        why = "the steer table is missing while output rules are in place, someone removed it";
         drift = 1;
     }
     if (drift != 1) return;
     int64_t now = loop_now_ms();
     int lan = s->lan_at && s->lan_at >= s->plan_at;
     if (lan && srv_lan_budget(s)) {
-        fprintf(stderr, LOG_W "проход сторожа: набор правил в ядре разошёлся с поставленным (%s) "
-                              "после пересоздания устройства раздачи — сверка в очереди\n", why);
+        log_warn("ruleset in the kernel differs (%s) after a LAN device was recreated, checking it", why);
         srv_resync(s, RESYNC_LAN);
         return;
     }
@@ -4027,15 +4144,13 @@ static void srv_kcheck(void *arg) {
     if (oldest && now - oldest < RESYNC_WINDOW_MS) {
         if (s->resync_said != oldest) {
             s->resync_said = oldest;
-            fprintf(stderr, LOG_W "проход сторожа: набор правил в ядре разошёлся с поставленным (%s), "
-                    "но починок по сверке уже %d за %ld мин — следующая через %ld с\n", why,
-                    RESYNC_BURST, RESYNC_WINDOW_MS / 60000L,
-                    (long)((oldest + RESYNC_WINDOW_MS - now + 999) / 1000));
+            log_warn("ruleset in the kernel differs (%s), but it was repaired %d times in %ld min already, next "
+                     "repair in %ld s", why, RESYNC_BURST, RESYNC_WINDOW_MS / 60000L,
+                     (long)((oldest + RESYNC_WINDOW_MS - now + 999) / 1000));
         }
         return;
     }
-    fprintf(stderr, LOG_W "проход сторожа: набор правил в ядре разошёлся с поставленным (%s) — "
-                          "сверка в очереди\n", why);
+    log_warn("ruleset in the kernel differs (%s), checking it", why);
     srv_resync(s, RESYNC_PASS);
 }
 
@@ -4077,9 +4192,8 @@ static int srv_lan_budget(struct ctl_srv *s) {
     if (s->lan_n >= LAN_RESYNC_BURST) {
         if (s->lan_said != s->lan_win) {
             s->lan_said = s->lan_win;
-            fprintf(stderr, LOG_W "устройства раздачи пересоздают снова и снова (%d раз за %ld мин) — "
-                    "дальше цепочку ingress вернёт проход сторожа, не чаще трёх раз за %ld мин\n",
-                    LAN_RESYNC_BURST, RESYNC_WINDOW_MS / 60000L, RESYNC_WINDOW_MS / 60000L);
+            log_warn("LAN devices are recreated again and again (%d times in %ld min), the ingress chain is "
+                     "restored by the watchdog pass from now on", LAN_RESYNC_BURST, RESYNC_WINDOW_MS / 60000L);
         }
         return 0;
     }
@@ -4093,7 +4207,7 @@ static void srv_lan_timer(struct loop *l, struct loop_timer *t, void *arg) {
     if (!s->on || !s->d.have || !s->rec.valid) return;
     if (srv_resync_pending(s)) { s->lan_again = 1; return; }
     if (!srv_lan_budget(s)) return;
-    fprintf(stderr, LOG_I "устройство раздачи появилось заново — набор правил сверяется с ядром\n");
+    log_info("LAN device appeared again, checking the ruleset");
     srv_resync(s, RESYNC_LAN);
 }
 
@@ -4150,7 +4264,7 @@ static int ctl_listen(const struct ctl_conf *cf, ino_t *ino) {
     if (t >= 0) {
         if (connect(t, (struct sockaddr *)&a, sizeof(a)) == 0) {
             close(t);
-            fprintf(stderr, LOG_W "на %s уже отвечает другой сервер — второй не нужен\n", cf->sock);
+            log_error("another daemon already answers on %s", cf->sock);
             exit(1);
         }
         close(t);
@@ -4158,7 +4272,7 @@ static int ctl_listen(const struct ctl_conf *cf, ino_t *ino) {
     unlink(cf->sock);
 
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (s < 0) { fprintf(stderr, LOG_W "socket: %s\n", strerror(errno)); exit(1); }
+    if (s < 0) { log_error("socket: %s", strerror(errno)); exit(1); }
     /* Права 0666 — с рождения, через umask, а не chmod после bind: так нет мгновения, когда
      * файл уже есть, а права у него чужие. Открыто по правам файла нарочно: у приложения свой
      * uid и своя группа, которых заранее не знать, а пускает его не DAC, а SELinux (connectto
@@ -4167,11 +4281,11 @@ static int ctl_listen(const struct ctl_conf *cf, ino_t *ino) {
     int rc = bind(s, (struct sockaddr *)&a, sizeof(a));
     umask(old);
     if (rc != 0) {
-        fprintf(stderr, LOG_W "не занять %s: %s\n", cf->sock, strerror(errno));
+        log_error("cannot bind %s: %s", cf->sock, strerror(errno));
         exit(1);
     }
     if (listen(s, 16) != 0) {
-        fprintf(stderr, LOG_W "listen: %s\n", strerror(errno));
+        log_error("listen: %s", strerror(errno));
         exit(1);
     }
     struct stat sb;
@@ -4259,7 +4373,7 @@ int ctl_serve_main(int argc, char **argv) {
         ctl_bad_flag("daemon", "неизвестный флаг", f);
     }
     ssize_t el = readlink("/proc/self/exe", cf->exe, sizeof(cf->exe) - 1);
-    if (el <= 0) { fprintf(stderr, LOG_W "не найти свой исполняемый файл\n"); return 1; }
+    if (el <= 0) { log_error("cannot find own executable: %s", strerror(errno)); return 1; }
     cf->exe[el] = '\0';
     /* Команды в процессе (status, conns, dns-log) читают каталог состояния сами — тот же,
      * что подкомандам передаётся флагом. */
@@ -4271,21 +4385,22 @@ int ctl_serve_main(int argc, char **argv) {
      * игнорируется ещё и ради записи, которую делает код в процессе. Детям он возвращается
      * (loop_child_reset). */
     signal(SIGPIPE, SIG_IGN);
+    log_start(cf);
     srv_restart_mark(1);         /* просьба адресована прежнему демону; этому её пришлют заново */
     S.l = loop_new();
-    if (!S.l) { fprintf(stderr, LOG_W "цикл событий: %s\n", strerror(errno)); return 1; }
+    if (!S.l) { log_error("event loop: %s", strerror(errno)); return 1; }
     S.lfd = ctl_listen(cf, &S.ino);
     /* После ctl_listen: живой соседний сервер там уже дал бы отказ стартовать, и временные
      * файлы его обработчиков не тронуты. */
     ctl_lists_sweep(cf->lists_dir);
     recon_init(&S.rec);
     if (steerd_init(&S.d, S.l, cf->spec, cf->state_dir) != 0) {
-        fprintf(stderr, LOG_W "нет памяти под спеку\n");
+        log_error("out of memory for the spec");
         return 1;
     }
     /* Спека не прочиталась — демон всё равно работает: apply через сокет её и исправляет, а
      * status до тех пор отвечает тем же отказом, что подкоманда. */
-    if (steerd_load(&S.d) != 0) fprintf(stderr, LOG_W "спека не прочитана: %s\n", S.d.err);
+    if (steerd_load(&S.d) != 0) log_error("spec not loaded: %s", err_reason3(S.d.err, S.d.err_code, S.d.err_args));
     S.d.owner_gate=phase_gate;S.d.owner_gate_arg=&S;
     S.lease_fd = -1;
     S.lease_tm = loop_timer_new(S.l, lease_tick, &S);
@@ -4293,7 +4408,7 @@ int ctl_serve_main(int argc, char **argv) {
     S.accept_tm = loop_timer_new(S.l, srv_accept_resume, &S);
     S.boot_tm = loop_timer_new(S.l, boot_retry, &S);
     if (!S.accept_tm || loop_fd_add(S.l, S.lfd, EPOLLIN, srv_accept, &S) != 0) {
-        fprintf(stderr, LOG_W "цикл событий: %s\n", strerror(errno));
+        log_error("event loop: %s", strerror(errno));
         return 1;
     }
     loop_signal(S.l, SIGTERM, srv_term, &S);
@@ -4311,27 +4426,28 @@ int ctl_serve_main(int argc, char **argv) {
         S.lan_tm = loop_timer_new(S.l, srv_lan_timer, &S);
         /* С --apply первый проход — после стартового применения (watchd_release в reload_done). */
         S.watch = watchd_start(&S.d, &wc, S.on, cf->apply && S.d.have);
-        if (!S.watch) { fprintf(stderr, LOG_W "сторож: нет памяти\n"); return 1; }
+        if (!S.watch) { log_error("watchdog: out of memory"); return 1; }
         S.snap_tm = loop_timer_new(S.l, srv_snap, &S);
         if (S.snap_tm && S.on) loop_timer_set(S.snap_tm, CTL_SNAP_MS);
         struct rulewd_conf rc = { .busy = srv_rules_busy, .held = srv_rules_held, .repair = srv_repair,
                                   .restored = srv_restored, .arg = &S };
         S.rules = rulewd_start(&S.d, &rc, S.on);
-        if (!S.rules) { fprintf(stderr, LOG_W "страж правил: нет памяти\n"); return 1; }
+        if (!S.rules) { log_error("rule guard: out of memory"); return 1; }
     }
     if (cf->supervise) {
         struct supd_conf sc = { ctl_enabled, cf->dnsd_flags };
-        if (!supd_start(&S.d, &sc)) { fprintf(stderr, LOG_W "супервизор: нет памяти\n"); return 1; }
+        if (!supd_start(&S.d, &sc)) { log_error("supervisor: out of memory"); return 1; }
     }
     /* .so-плагины (steer-abi): после супервизора, чтобы host_v1 видел и спеку, и сторожа, и помощников. */
     plugso_boot(&S.d);
     plugauto_start(&S);
     if (wandev_start(S.l, queue_path_changed, &S.d) != 0)
-        fprintf(stderr, LOG_W "события маршрутов недоступны — @wan_dev обновляется только при apply\n");
-    fprintf(stderr, LOG_I "слушаю %s%s%s\n", cf->sock, cf->watch ? ", сторожу выходы" : "",
-            cf->supervise ? ", держу помощников" : "");
+        log_warn("route events unavailable, @wan_dev is updated on apply only");
+    log_info("listening on %s%s%s", cf->sock, cf->watch ? ", watching outputs" : "", cf->supervise ? ", running "
+             "helpers" : "");
+    log_start_details();
     if (cf->apply) {
-        if (!S.d.have) fprintf(stderr, LOG_W "спеки нет — применять при старте нечего\n");
+        if (!S.d.have) log_warn("no spec, nothing to apply at startup");
         else if (boot_apply(&S) != 0) watchd_release(S.watch);
     }
     int rc = loop_run(S.l);

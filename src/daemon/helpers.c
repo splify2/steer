@@ -23,6 +23,9 @@
 #include "helpers.h"
 #include "../lib/monotime.h"
 #include "plugin.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SUPERVISE
 
 int64_t helpers_now_ms(void) { return steer_mono_ms(); }
 
@@ -96,15 +99,15 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
             /* Постоянный отказ: помощник не попадёт в цикл перезапусков. У группы
              * device — выбор маршрута, а не имя устройства её помощника. */
             if (out_has_device(o) && !out_group(o) && device_name_reserved(o->device)) {
-                fprintf(stderr, "steer[warn] supervise: " DEVICE_RESERVED_MSG "\n", o->name, o->device);
+                log_warn("output %s: device name \"%s\" is reserved by Linux; set another one with the device "
+                         "key", o->name, o->device);
                 continue;
             }
             if (kd->helper(sp, o, &hp) != 0) { kind_helper_free(&hp); continue; }
             /* Помощник плагина читает {conf} (steer-api.md, 1.4): файл кладётся здесь, до запуска, при
              * каждом сборе помощников — его содержимое входит и в подпись перезапуска (plugin.c). */
             if (hp.conf_path && plugin_conf_write(sp, o) != 0)
-                fprintf(stderr, "steer[warn] %s: файл настройки выхода %s не записан: %s\n", o->name,
-                        hp.conf_path, strerror(errno));
+                log_error("output %s: cannot write its config %s: %s", o->name, hp.conf_path, strerror(errno));
             if (hp.marks && need_marks) *need_marks = 1;
             if (k >= max) { kind_helper_free(&hp); continue; }
             struct helper *h = &out[k];
@@ -358,8 +361,7 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
             h->delay_ms = HELPERS_DELAY_MS;
             h->next_ms = 0;
             if (!h->gone)
-                fprintf(stderr, "steer[info] supervise: %s — %s, поднимаю заново\n",
-                        hname(h, nb, sizeof(nb)), "параметры выхода изменились");
+                log_info("%s: output settings changed, restarting", hname(h, nb, sizeof(nb)));
             return h;
         }
         /* Проработал дольше минуты — пауза снова пять секунд. Эта пауза и ждётся сейчас, а
@@ -376,21 +378,21 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
                           WIFEXITED(st) && WEXITSTATUS(st) == 0;
         if (h->hy2_reselect && (!h->st.restarts || lived >= HELPERS_STABLE_MS)) {
             h->next_ms = 0;
-            fprintf(stderr, "steer[info] supervise: %s — подтверждён запасной узел, запускаю перевыбор\n",
-                    hname(h, nb, sizeof(nb)));
+            log_info("%s: a spare node is confirmed, selecting a node again", hname(h, nb, sizeof(nb)));
             return h;
         }
         if (h->delay_ms > cap) h->delay_ms = cap;
         h->next_ms = now + h->delay_ms;
         if (!h->gone && st == -1)
-            fprintf(stderr, "steer[warn] supervise: %s: соединение с подхваченным процессом закрыто — перезапуск через %ld с\n",
-                    hname(h, nb, sizeof(nb)), h->delay_ms / 1000);
+            log_warn("%s: connection to the adopted process closed, restart in %ld s", hname(h, nb, sizeof(nb)),
+                     h->delay_ms / 1000);
         else if (!h->gone)
-            fprintf(stderr, "steer[warn] supervise: %s вышел (%s %d) — перезапуск "
-                            "через %ld с\n", hname(h, nb, sizeof(nb)),
-                    WIFEXITED(st) ? "код" : "сигнал",
-                    WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st),
-                    h->delay_ms / 1000);
+            log_warn("%s exited (%s %d) after %lld s, restart in %ld s", hname(h, nb, sizeof(nb)),
+                     WIFEXITED(st) ? "code" : "signal", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st),
+                     (long long)(lived / 1000), h->delay_ms / 1000);
+        else
+            log_info("%s stopped (%s %d)", hname(h, nb, sizeof(nb)), WIFEXITED(st) ? "code" : "signal",
+                     WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
         if (lived < HELPERS_STABLE_MS && h->delay_ms < cap)
             h->delay_ms = h->delay_ms * 2 > cap ? cap : h->delay_ms * 2;
         return h;
@@ -429,8 +431,7 @@ void helper_started(struct helper *h, pid_t pid) {
     h->pid = pid;
     h->started_ms = helpers_now_ms();
     char nb[48];
-    fprintf(stderr, "steer[info] supervise: %s запущен (pid %d)\n", hname(h, nb, sizeof(nb)),
-            (int)pid);
+    log_info("%s started (pid %d)", hname(h, nb, sizeof(nb)), (int)pid);
 }
 
 const char **helper_argv(const struct helper *h, const char *exe, const char *self, int seam,

@@ -33,6 +33,9 @@
 #include "spec.h"
 #include "state.h"
 #include "watchd.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PLUGIN
 
 const char *steer_engine_version(void);
 
@@ -200,17 +203,15 @@ static void crash_record(const struct plugso *p, const char *fn, const char *sig
         ssize_t r = write(g_crash_fd, buf, (size_t)(w - buf));
         (void)r;
     }
-    /* Человеку — в журнал демона (stderr). */
+    /* Человеку — в журнал демона. */
     char msg[640], *m = msg, *me = msg + sizeof msg - 2;
-    m = put_raw(m, me, "steer[err] plugin: ");
+    m = put_raw(m, me, "ERROR plugin: ");
     m = put_s(m, me, p->id);
-    m = put_raw(m, me, " упал: ");
+    m = put_raw(m, me, " crashed: ");
     m = put_s(m, me, fn ? fn : "-");
     if (m < me) *m++ = ' ';
     m = put_s(m, me, sig);
-    *m++ = '\n';
-    ssize_t r = write(2, msg, (size_t)(m - msg));
-    (void)r;
+    log_crash(msg, (size_t)(m - msg));
 }
 
 static uintptr_t pc_of(const void *uc) {
@@ -313,8 +314,7 @@ static void arm_crash_machinery(const char *rootdir) {
     if (ok) pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     int rc = pthread_create(&th, ok ? &at : NULL, watchdog, NULL);
     if (rc != 0)
-        fprintf(stderr, "steer[warn] plugin: сторожевой поток не создан: %s — зависание плагина не будет замечено\n",
-                strerror(rc));
+        log_warn("watchdog thread not started: %s; a hung plugin will not be noticed", strerror(rc));
     if (ok) pthread_attr_destroy(&at);
     g_armed = 1;
 }
@@ -508,13 +508,11 @@ static const struct spec *cur_spec(void) {
 }
 
 static void h_vlog(struct steer_host *h, int level, const char *fmt, va_list ap) {
-    const char *lv = level <= STEER_LOG_ERR ? "error: " : level == STEER_LOG_WARN ? "warn: " :
-                     level >= STEER_LOG_DEBUG ? "debug: " : "";
-    char line[2048];
-    int k = snprintf(line, sizeof line, "steer[%s] %s", P(h)->id, lv);
-    if (k < 0 || (size_t)k >= sizeof line) return;
-    vsnprintf(line + k, sizeof line - (size_t)k, fmt, ap);
-    fprintf(stderr, "%s\n", line);
+    /* Имя плагина — в начало формата: слова плагина идут как есть. '%' в id не бывает (plugin_id_ok). */
+    char f[1024];
+    if ((size_t)snprintf(f, sizeof f, "%s: %s", P(h)->id, fmt) >= sizeof f) return;
+    log_vwrite(LOG_AT(LC_PLUGIN, level <= STEER_LOG_ERR ? LL_ERROR : level == STEER_LOG_WARN ? LL_WARN :
+               level >= STEER_LOG_DEBUG ? LL_DEBUG : LL_INFO), f, ap);
 }
 static void h_log(struct steer_host *h, int level, const char *fmt, ...) {
     va_list ap;
@@ -1384,15 +1382,17 @@ void plugso_boot(struct steerd *d) {
             s = t + 1;
         }
         if (k != 4) {
-            fprintf(stderr, "steer[warn] plugin: %s: строка «%s» не годится (нужно: id версия каталог путь)\n", path, l);
+            log_warn("%s: bad line \"%s\" (expected: id version directory path)", path, l);
             continue;
         }
         char why[512];
         struct plugso *p = NULL;
         if (plugso_load(f[0], *f[1] ? f[1] : NULL, f[2], f[3], &p, why, sizeof why) == 0)
-            fprintf(stderr, "steer[info] plugin: %s %s загружен (.so)\n", f[0], f[1]);
+            log_info("%s %s loaded (.so)", f[0], f[1]);
         else
-            fprintf(stderr, "steer[warn] plugin: %s: %s\n", f[0], why);
+            log_error("%s not loaded: %s", f[0], plugso_supported(NULL, 0) != 0 ?
+                      "this steerd is a static build, it cannot load .so plugins" :
+                      log_ascii(why, "see plugins[].why in 'steer status'"));
     }
     free(txt);
 }

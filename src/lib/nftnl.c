@@ -7,12 +7,18 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_NFT
 
 /* SPLIFY_DNSD_DEBUG решается один раз: getenv — линейный проход по environ с
  * strncmp на каждую переменную, а спрашивали его до восьми раз на один
  * запрос — только чтобы решить «не печатать». Окружение демона после старта
  * не меняется, так что кэшировать ответ безопасно. */
 static int g_debug = -1;
+/* Подробности netlink: SPLIFY_DNSD_DEBUG — мимо уровня журнала, иначе на DEBUG компонента nft. */
+#define NL_DBG(...) do { if (dbg()) log_trace(__VA_ARGS__); else log_debug(__VA_ARGS__); } while (0)
+
 int dbg(void) {
     if (g_debug < 0) g_debug = getenv("SPLIFY_DNSD_DEBUG") != NULL;
     return g_debug;
@@ -280,13 +286,12 @@ static size_t nftlk_elem_build(uint8_t *buf, size_t cap, uint32_t seq,
     nfg->res_id       = 0; /* res_id encodes the hw protocol family; 0 = any */
 
     if (dbg()) {
-        fprintf(stderr, "nftlk: fam_str='%s' -> nfgen_family=%u, total=%u bytes, hex:",
-                fam_str, nfg->nfgen_family, nh->nlmsg_len);
+        log_trace("fam_str='%s' -> nfgen_family=%u, total=%u bytes", fam_str, nfg->nfgen_family, nh->nlmsg_len);
+        char hex[16 * 3 + 1];
         for (uint32_t i = 0; i < nh->nlmsg_len; i++) {
-            if (i % 16 == 0) fprintf(stderr, "\n  ");
-            fprintf(stderr, "%02x ", buf[i]);
+            snprintf(hex + i % 16 * 3, 4, "%02x ", buf[i]);
+            if (i % 16 == 15 || i + 1 == nh->nlmsg_len) log_trace("  %s", hex);
         }
-        fprintf(stderr, "\n");
     }
 
     return nh->nlmsg_len;
@@ -326,7 +331,7 @@ static int nftlk_txn(uint8_t *const msgs[], const size_t lens[], int n,
         sent = sendmsg(g_nlk_fd, &msg, 0);
     } while (sent < 0 && errno == EINTR);
     if (sent < 0) {
-        if (dbg()) fprintf(stderr, "nftlk: sendmsg fail errno=%d\n", errno);
+        NL_DBG("sendmsg failed: %s", strerror(errno));
         return -1;
     }
 
@@ -341,7 +346,7 @@ static int nftlk_txn(uint8_t *const msgs[], const size_t lens[], int n,
     while (got < n) {
         ssize_t r = nl_recv_packet(g_nlk_fd, rbuf, sizeof(rbuf));
         if (r < (ssize_t)NLMSG_HDRLEN) {
-            if (dbg()) fprintf(stderr, "nftlk: ack recv short/timeout r=%zd errno=%d\n", r, errno);
+            NL_DBG("no acknowledgement from the kernel (r=%zd, %s)", r, strerror(errno));
             return -1; /* timeout / truncated */
         }
         ssize_t left = r;
@@ -351,14 +356,13 @@ static int nftlk_txn(uint8_t *const msgs[], const size_t lens[], int n,
             if (rh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) return -1;
             struct nlmsgerr *e = NLMSG_DATA(rh);
             if (rh->nlmsg_seq == first_seq - 1 && e->error != 0) {
-                if (dbg()) fprintf(stderr, "nftlk: batch refused error=%d\n", e->error);
+                NL_DBG("batch refused: %s", strerror(-e->error));
                 return -1;
             }
             uint32_t i = rh->nlmsg_seq - first_seq;
             if (i >= (uint32_t)n || seen[i]) {
-                if (dbg())
-                    fprintf(stderr, "nftlk: stale ack seq=%u (want %u..%u), ignoring\n",
-                            rh->nlmsg_seq, first_seq, first_seq + (uint32_t)n - 1);
+                NL_DBG("stale ack seq=%u (want %u..%u), ignored", rh->nlmsg_seq, first_seq,
+                           first_seq + (uint32_t)n - 1);
                 continue;
             }
             seen[i] = 1;
@@ -394,9 +398,12 @@ static int elem_msg(uint16_t nft_msg_type, const char *table, const char *obj_na
     uint8_t *msgs[1] = { buf };
     int err = 0;
     if (nftlk_txn(msgs, &len, 1, seq, &err) != 0) return -ETIMEDOUT;
-    if (err != 0 && dbg())
-        fprintf(stderr, "nftlk: kernel ack error=%d (%s) for %s/%s\n",
-                err, strerror(-err), table, obj_name);
+    if (log_debug_on() || (err != 0 && dbg())) {
+        char a[INET6_ADDRSTRLEN] = "?";
+        if (alen == 4 || alen == 16) inet_ntop(alen == 4 ? AF_INET : AF_INET6, key_net, a, sizeof(a));
+        NL_DBG("%s %s in %s: %s", nft_msg_type == NFT_MSG_NEWSETELEM ? "add" : "delete", a, obj_name,
+               err ? strerror(-err) : "ok");
+    }
     return err;
 }
 
@@ -447,8 +454,8 @@ static int add_element(const char *set_name, const void *key_net, size_t alen, u
          * доезжала до интерфейса вовсе: журнал там собирается как `logread | grep steer`,
          * а подстроки steer в ней не было. При этом сообщение важное — доменная
          * маршрутизация не наполняется. */
-        fprintf(stderr, "steer[warn] dnsd: %s не принял элемент-интервал (-EINVAL) — "
-                        "набор объявлен без `flags interval`?\n", set_name);
+        log_warn("set %s refused an interval element (EINVAL), was it declared without 'flags interval'?",
+                 set_name);
     nft_last_add_rc = rc;
     return (rc == 0 || rc == -EEXIST) ? 0 : -1;
 }
@@ -548,9 +555,8 @@ static int concat_element(int add, const char *set_name, const uint8_t *key,
         uint8_t *msgs[1] = { buf };
         if (nftlk_txn(msgs, &len, 1, seq, &err) != 0) return -1;
     }
-    if (err != 0 && dbg())
-        fprintf(stderr, "nftlk: concat element %s %s: error=%d (%s)\n", add ? "add" : "del",
-                set_name, err, strerror(-err));
+    if (err != 0)
+        NL_DBG("%s element %s: %s", set_name, add ? "add" : "delete", strerror(-err));
     if (add) return (err == 0 || err == -EEXIST) ? 0 : -1;
     return (err == 0 || err == -ENOENT) ? 0 : -1;
 }
@@ -633,9 +639,7 @@ static int put_element(const char *table, const char *name, const void *k, const
         int errs[2] = { 0, 0 };
         if (nftlk_txn(msgs, lens, 2, seq, errs) != 0) return -ETIMEDOUT;
         if (errs[0] == 0 && errs[1] == 0) return 0;   /* committed: new value in place */
-        if (dbg())
-            fprintf(stderr, "nftlk: element update rolled back del=%d add=%d\n",
-                    errs[0], errs[1]);
+        NL_DBG("element update rolled back: delete %d, add %d", errs[0], errs[1]);
         /* Rolled back. Only a missing old element is worth a retry (see above);
          * anything else leaves the old mapping in place and fails the update. */
         if (errs[0] != -ENOENT) return errs[0] ? errs[0] : errs[1];
@@ -996,7 +1000,7 @@ int nft_elem_carve(const char *set, const uint8_t *key, size_t alen, const uint8
     if (nftlk_txn(msgs, lens, n, seq, errs) != 0) return -ETIMEDOUT;
     for (int i = 0; i < n; i++)
         if (errs[i]) {
-            if (dbg()) fprintf(stderr, "nftlk: carve %s: part %d error=%d\n", set, i, errs[i]);
+            NL_DBG("carve %s: part %d: %s", set, i, strerror(-errs[i]));
             return errs[i];
         }
     return 0;

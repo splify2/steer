@@ -294,7 +294,7 @@ int main(int argc, char **argv) {
     }
     /* Эти две исполняет демон, а посылает клиент steer (src/client/main.c). Сюда они доходят,
      * только если движок позвали напрямую или клиент не нашёл демона своей спеки. */
-    if (!strcmp(cmd, "reload") || !strcmp(cmd, "subscribe")) {
+    if (!strcmp(cmd, "reload") || !strcmp(cmd, "subscribe") || !strcmp(cmd, "log-level")) {
         fprintf(stderr, "steer: команду %s исполняет демон ядра (steerd daemon), а посылает "
                         "ему клиент steer\n", cmd);
         return 2;

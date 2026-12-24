@@ -16,11 +16,15 @@
  * стоит прежнего, туннель без ICMP отвечает за секунду с небольшим, а срок отказа остаётся 6 с. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "loop.h"
 #include "foprobe.h"
 #include "urltest.h"
 #include "foalive.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_FAILOVER
 
 /* По два адреса у разных владельцев: один бывает закрыт именно в этом туннеле. */
 static const char *const ECHO[] = { "1.1.1.1", "8.8.8.8" };
@@ -45,6 +49,7 @@ struct foalive {
     struct urltest *http;
     struct loop_timer *tm;
     size_t echo_i, http_i;
+    int64_t t0;
     int http_on;
 };
 
@@ -55,7 +60,14 @@ static void a_free(struct foalive *a) {
     free(a);
 }
 
+static int64_t alive_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void a_finish(struct foalive *a, int ok) {
+    log_debug("probe %s: %s after %lld ms", a->dev, ok ? "alive" : "no answer to ICMP and HTTP", (long long)(alive_ms() - a->t0));
     foalive_cb cb = a->cb;
     void *arg = a->arg;
     a_free(a);
@@ -72,6 +84,7 @@ static int echo_next(struct foalive *a) {
         a->echo = foprobe_icmp(a->l, a->dev, a->src, ECHO[a->echo_i], ECHO_TIMEOUT_MS, ECHO_TRIES,
                                echo_cb, a, &ok);
         if (a->echo) return 0;
+        log_debug("probe %s: ICMP %s: %s", a->dev, ECHO[a->echo_i], ok ? "answered" : "not sent");
         if (ok) return 1;
     }
     return 0;
@@ -84,6 +97,7 @@ static int http_next(struct foalive *a) {
         a->http = urltest_start_pinned(a->l, HTTP[a->http_i].url, HTTP[a->http_i].ip, a->src, a->dev,
                                        HTTP_TIMEOUT_MS, http_cb, a, &ms);
         if (a->http) return 0;
+        log_debug("probe %s: HTTP %s at %s: %s", a->dev, HTTP[a->http_i].url, HTTP[a->http_i].ip, ms >= 0 ? "ok" : urltest_why());
         if (ms >= 0) return 1;
     }
     return 0;
@@ -102,8 +116,9 @@ static void a_step(struct foalive *a, int answered) {
 }
 
 static void echo_cb(void *arg, int ok, int ms) {
-    (void)ms;
     struct foalive *a = arg;
+    if (ok) log_debug("probe %s: ICMP %s: answered in %d ms", a->dev, ECHO[a->echo_i], ms);
+    else log_debug("probe %s: ICMP %s: no answer in %d ms", a->dev, ECHO[a->echo_i], ECHO_TIMEOUT_MS);
     a->echo = NULL;
     a->echo_i++;
     a_step(a, ok || echo_next(a));
@@ -111,6 +126,8 @@ static void echo_cb(void *arg, int ok, int ms) {
 
 static void http_cb(void *arg, int ms) {
     struct foalive *a = arg;
+    if (ms >= 0) log_debug("probe %s: HTTP %s at %s: 204 in %d ms", a->dev, HTTP[a->http_i].url, HTTP[a->http_i].ip, ms);
+    else log_debug("probe %s: HTTP %s at %s: %s", a->dev, HTTP[a->http_i].url, HTTP[a->http_i].ip, urltest_why());
     a->http = NULL;
     a->http_i++;
     a_step(a, ms >= 0 || http_next(a));
@@ -128,6 +145,7 @@ struct foalive *foalive_start(struct loop *l, const char *dev, const char *src, 
     struct foalive *a = calloc(1, sizeof(*a));
     if (!a) return NULL;
     a->l = l;
+    a->t0 = alive_ms();
     snprintf(a->dev, sizeof(a->dev), "%s", dev);
     snprintf(a->src, sizeof(a->src), "%s", src);
     a->cb = cb;

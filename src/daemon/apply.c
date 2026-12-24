@@ -39,6 +39,9 @@
 #include "nftdump.h"
 #include "rtnl.h"
 #include "torrent.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_APPLY
 
 static void iptables_masq_drop_all(void);   /* ниже, у apply_routing */
 static int table_has_default(int table);    /* ниже, у apply-commit */
@@ -370,8 +373,7 @@ void iptables_masq_ensure(const struct spec *sp) {
                                   "-o", mk_o->device, "-m", "mark", "--mark", mk,
                                   "-j", "MASQUERADE", NULL };
             if (run(add) == 0)
-                fprintf(stderr, "steer[info] failover: masquerade%s на %s возвращён\n",
-                        ti ? " IPv6" : "", mk_o->device);
+                log_info("output %s: masquerade%s on %s restored", mk_o->name, ti ? " (IPv6)" : "", mk_o->device);
         }
     }
 }
@@ -384,9 +386,8 @@ static void iptables_masq_sync(const struct spec *sp) {
         int tn = masq_tools(o, tools);
         if (!tn) continue;
         if (out_route6(o) && tn < 2)
-            fprintf(stderr, LOG_W "output %s: в ядре нет nat для ip6tables — IPv6 через туннель "
-                            "не пойдёт (сервер не примет чужой адрес), но и напрямую не "
-                            "уйдёт\n", o->name);
+            log_warn("output %s: the kernel has no nat for ip6tables, IPv6 will not work through the tunnel",
+                     o->name);
         char mk[32];
         snprintf(mk, sizeof(mk), "0x%x/0x%x", o->mark, STEER_MARK_MASK);
         size_t mn = out_members_n(sp, o);
@@ -397,8 +398,7 @@ static void iptables_masq_sync(const struct spec *sp) {
                                   "-o", mo->device, "-m", "mark", "--mark", mk,
                                   "-j", "MASQUERADE", NULL };
             if (run(add) != 0)
-                fprintf(stderr, LOG_W "output %s: masquerade на %s не встал (%s)\n",
-                        o->name, mo->device, tools[ti]);
+                log_error("output %s: cannot set masquerade on %s (%s)", o->name, mo->device, tools[ti]);
         }
     }
 }
@@ -438,14 +438,13 @@ static int apply_routing_one(const struct output *o, int watch_start) {
      * правила не было, появившееся должно найти в таблице устройство, а не пустоту. */
     enum table_bind_result rc = table_bind(o, o->device);
     if (rule_ensure(o->mark, o->table)) {
-        fprintf(stderr, LOG_W "output %s: правило IPv4 не подтверждено\n", o->name);
+        log_error("output %s: IPv4 rule is not confirmed by the kernel", o->name);
         return 1;
     }
     if (rc != TABLE_MAIN_FAILED && route6_bind(o, o->device)) return 1;
     if (rc == TABLE_BACKSTOP_FAILED) return 1;
     if (rc == TABLE_MAIN_FAILED) {
-        fprintf(stderr, LOG_W "выход %s: не проложить маршрут через %s — устройство поднято?\n",
-                o->name, o->device);
+        log_warn("output %s: cannot set a route via %s, is the device up?", o->name, o->device);
         /* Пустая таблица — это не «нет маршрута», а «ищи дальше»: помеченный
          * пакет провалится в следующую таблицу и уйдёт напрямую, то есть ровно
          * туда, куда его не пускали. При on_fail=drop окно между apply и первым
@@ -455,8 +454,7 @@ static int apply_routing_one(const struct output *o, int watch_start) {
             int rc4 = table_bind(o, NULL);
             int rc6 = route6_bind(o, NULL);
             if (rc4 || rc6) return 1;
-            fprintf(stderr, LOG_W "output %s: трафик остановлен до появления "
-                            "рабочего устройства (on_fail=drop)\n", o->name);
+            log_warn("output %s: traffic is blocked until a working device appears (on_fail=drop)", o->name);
         } else {
             /* direct/zapret: таблица пуста, пакет уйдёт напрямую — значит и через общий
              * обход, как обычный (см. out_failopen_capable в spec.h). Отметка ложится в
@@ -480,6 +478,19 @@ static int apply_routing_one(const struct output *o, int watch_start) {
     return 0;
 }
 
+static int64_t apply_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* DEBUG: шаг применения, начатый в t, кончился. Возврат — начало следующего. */
+static int64_t stage(const char *what, int64_t t) {
+    int64_t n = apply_ms();
+    log_debug("%s: %lld ms", what, (long long)(n - t));
+    return n;
+}
+
 static int apply_routing(const struct spec *sp) {
     for (size_t i = 0; i < sp->out_n; i++)
         if (apply_routing_one(&sp->out[i], 0)) return 1;
@@ -496,7 +507,7 @@ static int nft_table_exists(const char *fam) {
 }
 
 static void report_reserved_device(const char *out, const char *dev) {
-    fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", out, dev);
+    log_warn("output %s: device name \"%s\" is reserved by Linux; set another one with the device key", out, dev);
 }
 
 /* IPv6 ОТ ХОСТА — что не так, вслух при apply (подробно и с приговором — diag, `ipv6_host`).
@@ -507,21 +518,18 @@ static void report_v6_host(const struct spec *sp) {
     for (size_t i = 0; i < sp->out_n; i++) {
         const struct output *o = &sp->out[i];
         if ((o->ipv6 == OUT_V6_ROUTED || o->ipv6 == OUT_V6_NAT) && out_ipv6_mode(o) != o->ipv6)
-            fprintf(stderr, LOG_W "output %s: ipv6: %s на этой платформе не действует — раздачей "
-                            "IPv6 владеет Android, IPv6 выхода идёт как без ключа\n", o->name,
-                    o->ipv6 == OUT_V6_ROUTED ? "routed" : "nat");
+            log_warn("output %s: ipv6: %s has no effect on this platform, Android owns IPv6 for the LAN",
+                     o->name, o->ipv6 == OUT_V6_ROUTED ? "routed" : "nat");
     }
     const struct output *d = spec_v6_donor(sp);
     if (!d || d->v6pfx_given || d->v6pfx.len) return;
     struct v6pfx p;
     if (v6donor_derive(sp, d, &p) < 0)
-        fprintf(stderr, LOG_W "output %s: ipv6: routed — префиксов, из которых у LAN адреса, "
-                        "несколько, и который из них от хоста, не узнать: задайте prefix: у выхода\n",
-                d->name);
+        log_warn("output %s: ipv6: routed: the LAN has addresses from several prefixes and the one given by the "
+                 "host is unknown; set prefix: for this output", d->name);
     else
-        fprintf(stderr, LOG_W "output %s: ipv6: routed — у LAN нет адреса из префикса хоста: задайте "
-                        "ip6prefix у интерфейса %s и ip6assign у LAN (или prefix: у выхода)\n",
-                d->name, d->device);
+        log_warn("output %s: ipv6: routed: the LAN has no address from the host prefix; set ip6prefix on "
+                 "interface %s and ip6assign on the LAN, or prefix: for this output", d->name, d->device);
 }
 
 /* ---- apply: общее начало, одна транзакция, конец ---------------------------------------
@@ -548,9 +556,12 @@ static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr,
      * без плагина тоже отказ (LOAD_STRICT). Без strict — запуск и перезагрузка: сбой подготовки не
      * роняет остальное, выходы, которые не подготовлены, уходят в on_fail как недоступные. Подготовка
      * нужна и разбору без хуков — ничего не делает, пока хуков нет ни у одного плагина. */
-    if (full && spec_prepare(spec, &e) < 0) {
+    int64_t t = apply_ms();
+    int prc = full ? spec_prepare(spec, &e) : 0;
+    if (full) t = stage("plugin hooks and spec preparation", t);
+    if (prc < 0) {
         if (strict) err_die(&e);
-        fprintf(stderr, "steer[warn] подготовка спеки: %s\n", e.msg);
+        log_warn("preparing the spec: %s", err_reason(&e));
         e.msg[0] = '\0';
     }
     if (load_spec_mode(spec, cfg, &e, strict ? LOAD_STRICT : LOAD_PREPARED) < 0) err_die(&e);
@@ -558,6 +569,8 @@ static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr,
      * вытеснять из него метки работающих выходов, пока его только проверяют. */
     registry_snapshot();
     if (registry_plan(cfg, &e) < 0) err_die(&e);
+    log_debug("spec %s: %zu channels, %zu outputs", spec ? spec : "-", cfg->rule_n, cfg->out_n);
+    t = stage("spec read", t);
     tcp_redir_learn(cfg);
     if (!full) {
         outputs_adopt_active(cfg);
@@ -591,6 +604,7 @@ static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr,
      * Значит человек узнает про не тот список сразу при сохранении, а не потом, когда
      * apply молча не подействует. */
     if (check_address_lists(gr, &e) < 0) err_die(&e);
+    stage("channels and lists compiled", t);
 }
 
 /* ЗАСЕВ НАБОРОВ КАНАЛОВ fake-IP — вокруг печати текста для ядра (доводы — в шапке
@@ -621,9 +635,8 @@ static void seed_begin(const struct spec *cfg, const struct groups *gr, int flus
     if (snprintf(path, sizeof(path), "%s/fakeip.state", steer_state_dir()) >= (int)sizeof(path))
         return;
     if (fpseed_build(cfg, path) != 0) {
-        fprintf(stderr, LOG_W "fake-IP: засев наборов каналов не собран (нет памяти) — карта "
-                        "подмены тоже не засевается: до таблицы резолверу соединения к поддельным "
-                        "адресам ждут, а не уходят мимо выхода\n");
+        log_error("fake-IP: out of memory for seeding the sets; connections to fake addresses wait until the "
+                  "resolver gets its table");
         g_print_state_seed = 0;
         return;
     }
@@ -690,10 +703,44 @@ static int generate(const struct spec *sp, const struct groups *gr, FILE *f, int
     return rc;
 }
 
+/* Отвергнутый набор — ещё раз проверкой, ради слов nft: первые строки в журнал. */
+static void nft_say(const char *file) {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0) dup2(nul, 1);
+        dup2(p[1], 2);
+        execlp("nft", "nft", "-c", "-f", file, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    char b[900];
+    size_t n = 0;
+    int64_t end = apply_ms() + 10000;
+    while (pid > 0 && n < sizeof(b) - 1) {
+        struct pollfd f = { .fd = p[0], .events = POLLIN };
+        int64_t left = end - apply_ms();
+        if (left <= 0 || poll(&f, 1, (int)left) <= 0) break;
+        ssize_t k = read(p[0], b + n, sizeof(b) - 1 - n);
+        if (k <= 0) break;
+        n += (size_t)k;
+    }
+    close(p[0]);
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    b[n] = '\0';
+    if (n) log_error("nft: %s", b);
+}
+
 /* Одна транзакция: файл «добавить — удалить — новая таблица», nft -f.
  * 0 — ядро приняло; 1 — отвергло (прежняя таблица стоит, причина в журнале). */
 static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     struct err e = {0};
+    int64_t t = apply_ms();
     char tmp[256];
     steer_tmp_template(tmp, sizeof(tmp), "steer-ruleset");
     int fd = mkstemp(tmp);
@@ -761,12 +808,19 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     if (fclose(f) != 0 || bad || grc != 0) {
         unlink(tmp);
         if (grc != 0) err_die(&e);
-        fprintf(stderr, LOG_W "не записать набор правил во временный файл, прежний остаётся\n");
+        log_error("cannot write the ruleset to a temporary file (%s), the previous ruleset stays",
+                  strerror(errno));
         return 1;
     }
 
     const char *load[] = { "nft", "-f", tmp, NULL };
+    long size = 0;
+    struct stat sb;
+    if (log_debug_on() && stat(tmp, &sb) == 0) size = (long)sb.st_size;
+    t = stage("ruleset generated", t);
     int rc = run(load);
+    log_debug("nft -f: %s, code %d, %ld bytes, %lld ms", rc ? "rejected" : "accepted", rc, size,
+              (long long)(apply_ms() - t));
     if (rc != 0) {
         /* Отвергнутый набор остаётся для разбора — ОДНИМ файлом с постоянным именем, который
          * следующий отказ перезаписывает. Раньше оставался файл mkstemp на каждый отказ: повтор
@@ -780,10 +834,8 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
             strcpy(x, ".rejected");
             if (rename(tmp, kept) == 0) name = kept;
         }
-        fprintf(stderr, LOG_W "nft отверг набор правил, прежний остаётся (файл набора: %s)\n",
-                name);
-        const char *check[] = { "nft", "-c", "-f", name, NULL };
-        run(check);
+        log_error("nft rejected the ruleset, the previous one stays (rejected file: %s)", name);
+        nft_say(name);
         return 1;
     }
     fwcheck_reset_cache();  /* Отчёты читают применённый ruleset, не снимок генератора. */
@@ -834,7 +886,8 @@ static void apply_offload(const struct spec *cfg, const struct groups *gr) {
     int torrent = torrent_used(gr, 0);
     fw4_offload_update(torrent || plugin_queue_used(cfg));
     if (torrent && firewall_flow_offload_unguarded())
-        fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
+        log_warn("the torrent policy may not work: flow offload in fw4 is on and its rules cannot be bypassed; "
+                 "see 'steer diag'");
 }
 
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */
@@ -917,8 +970,11 @@ int cmd_apply(const char *spec, int dry) {
      * туннеля не отменяет применённых правил: его таблица получит то же, что у любого выхода
      * без устройства (blackhole при on_fail=drop), а причина уже названа в журнале. */
     evict_reassigned_marks(&cfg);
+    int64_t t = apply_ms();
     awg_apply_all(&cfg);
+    t = stage("awg devices", t);
     if (apply_routing(&cfg)) { free(reg); return 1; }
+    stage("routes and rules", t);
     if (ruleset_load(&cfg, &gr) != 0) { free(reg); return 1; }
     registry_publish(&cfg, reg);
     free(reg);
@@ -1196,11 +1252,18 @@ int cmd_apply_commit(int argc, char **argv) {
      * и только потом набор правил — чтобы новая метка не существовала без своего правила. Этим
      * путём идёт и старт демона (--apply: первый apply применяет всё). */
     if (a.ruleset) evict_reassigned_marks(&cfg);
-    if (a.awg) awg_apply_all(&cfg);
+    log_debug("commit: ruleset %d, awg %d, masquerade %d, routes [%s], drop [%s], rules [%s]", a.ruleset, a.awg, a.masq,
+              a.route ? a.route : "", a.drop ? a.drop : "", a.rule ? a.rule : "");
+    int64_t t = apply_ms();
+    if (a.awg) {
+        awg_apply_all(&cfg);
+        t = stage("awg devices", t);
+    }
     for (size_t i = 0; i < cfg.out_n; i++)
         if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i], a.start)) {
             free(reg); return 1;
         }
+    if (a.route) stage("routes and rules", t);
     if (a.ruleset) {
         counters_load();
         if (ruleset_load(&cfg, &gr) != 0) { free(reg); return 1; }

@@ -607,15 +607,9 @@ int table_pipe_take(int fd, long *waited);
 /* proxy.c: просьба `steerd down` (adopt.c) — выйти, если хозяина нет. 0 — хозяина нет, резолвер
  * выходит (цикл кончится на этом обороте); -1 — хозяин жив (труба открыта), резолвер остаётся. */
 int table_pipe_release(void);
-/* adopt.c: stderr резолвера сломан (труба журнала procd закрыта: службу остановили, а резолвер
- * пережил демона) — fd 2 становится своей трубой, чьи строки уходят в syslog (/dev/log, шов
- * STEER_SYSLOG_SOCK) с заголовком syslog(3); syslog нет — /dev/null. g_slog_rd — конец чтения
- * этой трубы в epoll (событие — slog_pump); slog_stop — дочитать и убрать (выход резолвера,
- * fd 2 заменён stderr нового демона). */
-extern int g_slog_rd;
+/* adopt.c: stderr резолвера сломан (труба журнала procd закрыта: службу остановили, а резолвер пережил
+ * демона) — журнал уходит в syslog, fd 2 — в /dev/null. */
 void stderr_rescue(void);
-void slog_pump(void);
-void slog_stop(void);
 
 /* Раскладка ответа SO_PEERCRED — своя, по той же причине, что dnsd_in6_pktinfo: struct ucred
  * libc показывает только с _GNU_SOURCE, а файлы резолвера включают стенды со своим порядком
@@ -725,6 +719,8 @@ struct pending {
     uint32_t sgen;
     uint8_t cput;
     unsigned cup;
+    int64_t log_ms;     /* начало вопроса для журнала DEBUG; 0 — журнал был выключен */
+    uint8_t cached;     /* ответ из кэша — для журнала */
     uint64_t cache_gen; /* table whose upstream index was used for this question */
     /* Имя вне правил ушло на сервер `dns.other`: не ответит — вопрос уходит прежним путём
      * (proxy.c, sec_done), а не SERVFAIL клиенту. */

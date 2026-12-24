@@ -41,6 +41,9 @@
 
 #include "tun.h"
 #include "platform.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 /* Заголовок разгрузки virtio, тот самый, который принимает IFF_VNET_HDR.
  *
@@ -185,15 +188,14 @@ static void queue_noqueue(const char *name) {
 out:
     close(s);
     if (err)
-        fprintf(stderr, "steer[info] tunnel: %s: дисциплина очереди осталась ядерной (%s) — на каждую из очередей "
-                        "устройства ядро держит свою память\n", name, strerror(err));
+        log_info("%s: kernel queue discipline kept (%s), the kernel holds separate memory for every device "
+                 "queue", name, strerror(err));
 }
 
 int tun_adopt_fd(struct tun_dev *d, int fd) {
     int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (copy < 0) {
-        fprintf(stderr, "steer[warn] tunnel: устройство хоста (дескриптор %d) не взялось: %s\n", fd,
-                strerror(errno));
+        log_error("cannot take the host device (fd %d): %s", fd, strerror(errno));
         return TUN_ESETUP;
     }
     memset(d, 0, sizeof(*d));
@@ -287,23 +289,20 @@ int tun_open(struct tun_dev *d, int max_queues, const char *name) {
      * ни строки, и «туннель не поднялся» выглядело как «туннель просто не работает». */
     if (g_open_stage == 1 && (g_open_errno == ENOENT || g_open_errno == ENXIO ||
                               g_open_errno == ENODEV)) {
-        fprintf(stderr, "steer[warn] tunnel: нет %s (%s) — %s\n", plat()->tun_dev,
-                strerror(g_open_errno), plat()->tun_hint);
+        log_error("no %s (%s): %s", plat()->tun_dev, strerror(g_open_errno), plat_tun_hint_en());
         return TUN_ENODEV;
     }
     if (g_open_stage == 3) {
-        fprintf(stderr, "steer[warn] tunnel: ядро создало устройство с другим именем: "
-                "просили %s, получили %s%s\n", name, g_open_got,
-                strlen(name) >= IFNAMSIZ
-                    ? " — имя длиннее предела ядра (IFNAMSIZ, 15 значащих символов)" : "");
+        log_error("the kernel created a device with another name: asked for %s, got %s%s", name, g_open_got,
+                  strlen(name) >= IFNAMSIZ ? " (the name is longer than 15 characters)" : "");
         return TUN_ESETUP;
     }
     if (g_open_stage == 2) {
-        fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (отказал TUNSETIFF, флаги 0x%04x)\n",
-                name, strerror(g_open_errno), (unsigned)g_open_flags);
+        log_error("cannot create device %s: %s (TUNSETIFF refused, flags 0x%04x)", name, strerror(g_open_errno),
+                  (unsigned)g_open_flags);
     } else {
-        fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (не открылся %s)\n",
-                name, strerror(g_open_errno ? g_open_errno : EINVAL), plat()->tun_dev);
+        log_error("cannot create device %s: %s (cannot open %s)", name, strerror(g_open_errno ? g_open_errno :
+                  EINVAL), plat()->tun_dev);
     }
     return TUN_ESETUP;
 }
@@ -731,8 +730,8 @@ static int tun_writev(const struct tun_dev *d, struct iovec *iov, int n) {
         time_t now = time(NULL);
         if (!g_wq.dropped++ || now - said >= 10) {
             said = now;
-            fprintf(stderr, "steer[warn] tunnel: очередь записи в устройство полна (%u КиБ) — датаграммы "
-                            "клиенту отбрасываются; всего отброшено %llu\n", TUN_WQ_MAX >> 10, g_wq.dropped);
+            log_warn("device write queue is full (%u KiB), datagrams to the client are dropped, %llu in total",
+                     TUN_WQ_MAX >> 10, g_wq.dropped);
         }
         return 0;
     }
@@ -1418,8 +1417,8 @@ int udp_write_batch(const struct tun_dev *d, int v6, const uint8_t *src, const u
     struct iovec iov[3] = { { &vh, sizeof vh }, { h, ihl + 8 }, { (void *)(uintptr_t)data, total } };
     if (tun_writev(d, iov, 3) == 0) return 0;
     if (gso && errno == EINVAL && !__atomic_exchange_n(&g_uso_off, 1, __ATOMIC_RELAXED))
-        fprintf(stderr, "steer[info] tunnel: ядро не принимает пачки UDP в устройство (USO, нужно 6.2+) — "
-                        "датаграммы клиенту по одной\n");
+        log_info("the kernel takes no UDP batches into the device (USO needs 6.2+), datagrams are written one by "
+                 "one");
     return gso && errno == EINVAL ? -2 : -1;
 }
 
@@ -1565,7 +1564,7 @@ static void steer_prog_build(struct bpf_prog_buf *b, unsigned nq) {
 int tun_steer_attach(int fd, unsigned nq, char *why, size_t why_n) {
     if (why_n) why[0] = 0;
     if (getenv("STEER_TUN_NOSTEER")) {
-        snprintf(why, why_n, "выключена (STEER_TUN_NOSTEER)");
+        snprintf(why, why_n, "disabled (STEER_TUN_NOSTEER)");
         return -1;
     }
     static struct bpf_prog_buf b;
@@ -1597,14 +1596,14 @@ int tun_steer_attach(int fd, unsigned nq, char *why, size_t why_n) {
             if (!nl) break;
             s = nl + 1;
         }
-        snprintf(why, why_n, "программа не загрузилась: %s%s%s", strerror(e), *last ? " — " : "", last);
+        snprintf(why, why_n, "the steering program did not load: %s%s%s", strerror(e), *last ? ": " : "", last);
         return -1;
     }
     int rc = ioctl(fd, TUNSETSTEERINGEBPF, &pfd);
     int e = errno;
     close(pfd);    /* устройство держит свою ссылку на программу */
     if (rc != 0) {
-        snprintf(why, why_n, "устройство её не приняло (TUNSETSTEERINGEBPF): %s", strerror(e));
+        snprintf(why, why_n, "the device refused the steering program (TUNSETSTEERINGEBPF): %s", strerror(e));
         return -1;
     }
     return 0;

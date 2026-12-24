@@ -106,6 +106,10 @@
 #include "latscore.h"
 #include "peerpath.h"
 #include "watchretry.h"
+#include "log.h"
+#include "../proto/whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_TUNNEL
 
 /* Имя раздачи `by` для status и описания. Своя копия трёх строк kinds/group.c (group_by_name), а не
  * вызов: стек живёт и в библиотеке-плагине net1, которая с реестром видов ядра не связана
@@ -127,8 +131,6 @@ static const char *pl_by_name(int b) {
  * страны у них нет. */
 extern __typeof__(geo_trace_exit) geo_trace_exit __attribute__((weak));
 
-#define PL_LOG_W "steer[warn]: "
-#define PL_LOG_I "steer[info]: "
 
 #define PL_CONFIRM_S   3
 #define PL_RETRY_S     15
@@ -472,7 +474,7 @@ static void pl_publish_locked(void) {
         pl_down_event(why);
     }
     if (!idx) {
-        if (!g_pl.oom_count) fprintf(stderr, PL_LOG_W "нет памяти под снимок активных узлов — повторим публикацию\n");
+        if (!g_pl.oom_count) log_warn("out of memory for the active node snapshot, will publish it again");
         if (ni != g_pl.oom_count) pl_active_incomplete(ni);
         g_pl.oom_count = ni;
         g_pl.pub_n = -1;        /* даже возврат к прежнему составу должен снять incomplete */
@@ -644,6 +646,7 @@ static void race_unref(struct race_ctx *rc) {
 static void race_probe_one(struct race_ctx *rc, int id) {
     char why[256];
     why[0] = '\0';
+    uint64_t t0 = pl_now_ms();
     int ok = rc->probe(rc->arg, id, why, sizeof why) == 0;
     pthread_mutex_lock(&rc->mu);
     rc->running--;
@@ -659,6 +662,7 @@ static void race_probe_one(struct race_ctx *rc, int id) {
     }
     pthread_cond_broadcast(&rc->cv);
     pthread_mutex_unlock(&rc->mu);
+    log_debug("node #%d checked: %s, %lld ms", id, ok ? "ok" : why_en(why), (long long)(pl_now_ms() - t0));
     if (!ok && rc->on_fail) rc->on_fail(rc->arg, id, why);
 }
 
@@ -977,13 +981,12 @@ static int pl_refill(int i, int own) {
     if (c >= 0) {
         if (!r.installed) return 1;
         if (c == r.prev)
-            fprintf(stderr, PL_LOG_I "узел %s снова отвечает\n", g_pl.cf.proto->name(pl_node(c)));
+            log_info("node %s answers again", g_pl.cf.proto->name(pl_node(c)));
         else if (r.prev >= 0)
-            fprintf(stderr, PL_LOG_W "узел %s не отвечает — вместо него %s\n",
-                    g_pl.cf.proto->name(pl_node(r.prev)), g_pl.cf.proto->name(pl_node(c)));
+            log_warn("node %s does not answer, using %s instead", g_pl.cf.proto->name(pl_node(r.prev)),
+                     g_pl.cf.proto->name(pl_node(c)));
         else
-            fprintf(stderr, PL_LOG_I "активный узел %d из %d: %s\n", i + 1, g_pl.n,
-                    g_pl.cf.proto->name(pl_node(c)));
+            log_info("active node %d of %d: %s", i + 1, g_pl.n, g_pl.cf.proto->name(pl_node(c)));
         if (c != r.prev) stack_nodes_changed();
         pl_publish();
         return 1;
@@ -1010,6 +1013,7 @@ static int pl_refill(int i, int own) {
     pthread_mutex_unlock(&g_pl.mu);
     if (missed) pl_publish_locked();
     pthread_mutex_unlock(&g_pub_mu);
+    log_debug("slot %d: no node answers, last reason: %s", i + 1, why_en(why));
     return !missed;
 }
 
@@ -1046,12 +1050,21 @@ static void pl_check(int i) {
     sl->kick = sl->lost = sl->replace_now = 0;
     if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
-    if (node < 0 || !up) { pl_refill(i, !replace); return; }
+    log_flush();
+    if (node < 0 || !up) {
+        log_debug("slot %d has no working node, looking for one", i + 1);
+        pl_refill(i, !replace);
+        return;
+    }
+    uint64_t t0 = pl_now_ms();
 
     char why[256];
     struct pl_check_gen guard = { sl, gen };
     int rc = health ? g_pl.watch.health(pl_node(node), PL_TIMEOUT_S, why, sizeof why, pl_check_cancel, &guard)
                     : pl_probe(node, why, sizeof why);
+    log_debug("node %s checked%s: %s, %lld ms", g_pl.cf.proto->name(pl_node(node)),
+              lost ? " (its connection was lost)" : kicked ? " (connections fail in a row)" : "",
+              rc == 0 ? "ok" : why_en(why), (long long)(pl_now_ms() - t0));
     pthread_mutex_lock(&g_pl.mu);
     /* Один поток проверок; доставку за время пробы отличаем даже в той же мс,
      * не отключая обычное ограничение частоты записи rx_at на каждом сегменте. */
@@ -1096,8 +1109,8 @@ static void pl_check(int i) {
     }
     pl_dead(sl, i, node, unproven, why);
     pthread_mutex_unlock(&g_pl.mu);
-    fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
-            g_pl.cf.proto->name(pl_node(node)), why);
+    log_warn("node %s does not answer: %s; looking for a replacement", g_pl.cf.proto->name(pl_node(node)),
+             why_en(why));
     stack_nodes_changed();
     /* Сразу — замена среди свободных; отказавший узел — в следующем круге. */
     pl_refill(i, 0);
@@ -1130,8 +1143,8 @@ static void pl_path_commit(int i, int node, unsigned gen, struct peer_path cur, 
     }
     pthread_mutex_unlock(&g_pl.mu);
     if (dead) {
-        fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
-                g_pl.cf.proto->name(pl_node(node)), why);
+        log_warn("node %s does not answer: %s; looking for a replacement", g_pl.cf.proto->name(pl_node(node)),
+                 why_en(why));
         stack_nodes_changed();
         pl_publish();
     }
@@ -1456,15 +1469,15 @@ static void pl_lat_rebalance(void) {
         int old = sl->node;
         if (nmsg < 4) {
             if (old >= 0 && wms != INT32_MAX)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %s: %d мс → %s: %d мс (новые соединения)",
+                snprintf(msg[nmsg++], sizeof msg[0], "node %s: %d ms -> %s: %d ms (new connections)",
                          g_pl.cf.proto->name(pl_node(old)), wms, g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else if (old >= 0)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %s не ответил на замер — новые соединения на "
-                         "%s: %d мс", g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(best)),
+                snprintf(msg[nmsg++], sizeof msg[0], "node %s did not answer the latency check, new connections go to "
+                         "%s: %d ms", g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else
-                snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %s, %d мс", ws + 1, g_pl.n,
+                snprintf(msg[nmsg++], sizeof msg[0], "active node %d of %d: %s, %d ms", ws + 1, g_pl.n,
                          g_pl.cf.proto->name(pl_node(best)), pl_lat_of(best));
         }
         pl_slot_set(sl, best, 1);
@@ -1486,7 +1499,7 @@ static void pl_lat_rebalance(void) {
     }
     pthread_mutex_unlock(&g_pl.mu);
     free(x.worst);
-    for (int i = 0; i < nmsg; i++) fprintf(stderr, PL_LOG_I "%s\n", msg[i]);
+    for (int i = 0; i < nmsg; i++) log_info("%s", msg[i]);
     if (changed) {
         peer_watch_kick(&g_peerwatch);
         stack_nodes_changed();      /* запасные связи к прежнему узлу — выбросить */
@@ -1553,7 +1566,7 @@ static void pl_describe(const void *ctx, char *out, size_t n) {
     }
     pthread_mutex_unlock(&g_pl.mu);
     if (g_pl.cf.active > 1 && w < n)
-        snprintf(out + w, n - w, " — активных %d, раздача %s", g_pl.cf.active, pl_by_name(g_pl.cf.by));
+        snprintf(out + w, n - w, ", %d active, by %s", g_pl.cf.active, pl_by_name(g_pl.cf.by));
 }
 
 static const char *pl_strerror(int rc) { return g_pl.in->strerror(rc); }
@@ -1831,14 +1844,13 @@ static void pl_ready_cb(void *arg, const char *dev) {
     int err = pthread_create(&t, &a, pl_thread, NULL);
     pthread_attr_destroy(&a);
     if (err) {
-        fprintf(stderr, PL_LOG_W "поток слежки за узлами не создался (%s) — потерю узла клиент не "
-                        "заметит\n", strerror(err));
+        log_error("node watch thread not created (%s), a lost node will not be noticed", strerror(err));
     }
     g_pl.watch_failed = err != 0;
     pl_publish_locked();
     pthread_mutex_unlock(&g_pub_mu);
     if (g_pl.cf.pick == POOL_PICK_LATENCY && pl_lat_start() != 0)
-        fprintf(stderr, PL_LOG_W "поток замера узлов не создался — узлы выбираются по порядку\n");
+        log_warn("node latency thread not created, nodes are taken in order");
     if (r->ready) r->ready(r->arg, dev);
 }
 
@@ -1896,7 +1908,7 @@ static const struct dialer *pool_setup_watch(const struct pool_cfg *pc,
     g_pl.smp = malloc((g_pl.lat_n ? g_pl.lat_n : 1) * PL_LAT_SAMPLES * sizeof *g_pl.smp);
     g_pl.lst = calloc(g_pl.lat_n ? g_pl.lat_n : 1, sizeof *g_pl.lst);
     if (!g_pl.lat || !g_pl.dead_at || !g_pl.smp || !g_pl.lst) {
-        fprintf(stderr, PL_LOG_W "нет памяти под замеры узлов\n");
+        log_warn("out of memory for node latency");
         return NULL;
     }
     for (size_t k = 0; k < g_pl.lat_n; k++) g_pl.lat[k] = -2;
@@ -1907,15 +1919,15 @@ static const struct dialer *pool_setup_watch(const struct pool_cfg *pc,
     /* Слотов — не больше кандидатов: держать активными больше узлов, чем их есть, нечем. */
     g_pl.n = g_pl.cf.active;
     if ((size_t)g_pl.n > pc->sel_n) {
-        fprintf(stderr, PL_LOG_W "активных узлов просили %d, а кандидатов %zu — активны все\n",
-                g_pl.cf.active, pc->sel_n);
+        log_warn("%d active nodes requested, only %zu candidates, all of them are active", g_pl.cf.active,
+                 pc->sel_n);
         g_pl.n = (int)pc->sel_n;
     }
     if (g_pl.n < 1) g_pl.n = 1;
     g_pl.slot = calloc((size_t)g_pl.n, sizeof *g_pl.slot);
     free(g_pl.live);
     g_pl.live = malloc((size_t)g_pl.n * sizeof *g_pl.live);
-    if (!g_pl.slot || !g_pl.live) { fprintf(stderr, PL_LOG_W "нет памяти под слоты узлов\n"); return NULL; }
+    if (!g_pl.slot || !g_pl.live) { log_error("out of memory for node slots"); return NULL; }
     uint64_t now = pl_now_ms();
     for (int i = 0; i < g_pl.n; i++) {
         g_pl.slot[i].node = -1;
@@ -2010,7 +2022,7 @@ int pool_run_with_extensions(const struct tun_out *o, const struct pool_cfg *pc,
                              stack_ready_fn ready, void *arg) {
     struct pool_watch_extensions cfg;
     if (pl_watch_copy(&cfg, watch) != 0) {
-        fprintf(stderr, PL_LOG_W "неподдерживаемая версия или размер расширения сторожа пула\n");
+        log_error("unsupported version or size of the pool watch extension");
         return 1;
     }
     if (!ext && !watch) return pool_run(o, pc, ready, arg);

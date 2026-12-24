@@ -15,6 +15,9 @@
 #include <unistd.h>
 #include <linux/netlink.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_DAEMON
 
 /* ---- соединения движка: `steer conns` (команда conns управляющего сокета) --------------
  *
@@ -209,7 +212,7 @@ int ctnl_conns_print(FILE *out) {
     int dfd = ctnl_socket();
     uint8_t *buf = malloc(CTNL_RCVBUF);
     if (dfd < 0 || !buf) {
-        fprintf(stderr, "steer[warn] conns: нет сокета ctnetlink (%s)\n", strerror(errno));
+        fprintf(stderr, "steer: conns: нет сокета ctnetlink (%s)\n", strerror(errno));
         if (dfd >= 0) close(dfd);
         free(buf);
         return 1;
@@ -230,7 +233,7 @@ int ctnl_conns_print(FILE *out) {
     close(dfd);
     free(buf);
     if (rc != 0) {
-        fprintf(stderr, "steer[warn] conns: conntrack не ответил на дамп — нет модуля "
+        fprintf(stderr, "steer: conns: conntrack не ответил на дамп — нет модуля "
                         "nf_conntrack_netlink или прав\n");
         free(mem);
         return 1;
@@ -266,7 +269,6 @@ int ctnl_conns_print(FILE *out) {
  * Привязка выхода сторожем (failover.c, bind_device) — отдельный случай: там правило то
  * же, меняется устройство. */
 
-#define LOG_I "steer[info] ctl: "
 
 struct rr_rule {
     char key[40];
@@ -486,27 +488,27 @@ static const char *rr_evict_filtered(const struct spec *sp, const struct groups 
         const struct output *o = out_by_name(sp, g->out);
         unsigned *m = NULL;
         size_t mn = 0;
-        if (rr_marks_of(sp, o, &m, &mn, 0) < 0) why = "нет памяти для меток";
+        if (rr_marks_of(sp, o, &m, &mn, 0) < 0) why = "out of memory for marks";
         int hit = 0;
         for (size_t k = 0; k < mn; k++) hit |= m[k] == mark;
         free(m);
         if (why || !hit) continue;
-        if (!group_has_set(g)) { why = "у группы нет набора назначений"; break; }
+        if (!group_has_set(g)) { why = "the group has no destination set"; break; }
         char s6[80];
         group_set6_name(g, s6, sizeof(s6));
         /* В памяти демона файлы списков не пересчитаны: даже при нулевом addrs6
          * двойник может быть в ядре. Читаем оба, требуем все заведомо созданные. */
         if (rr_load_set(&iv, g->name, 4, 0) < 0 || rr_load_set(&iv, s6, 16, !group_has_set6(g)) < 0)
-            why = "не удалось прочитать набор назначений";
+            why = "cannot read the destination set";
     }
-    if (!why && !iv.n4 && !iv.n6) why = "нет адресов для сохранения";
+    if (!why && !iv.n4 && !iv.n6) why = "no addresses to keep";
     if (!why) {
         if (iv.n4) qsort(iv.v4, iv.n4, sizeof(*iv.v4), rr_iv_cmp);
         if (iv.n6) qsort(iv.v6, iv.n6, sizeof(*iv.v6), rr_iv_cmp);
         rr_iv_ready(iv.v4, iv.n4);
         rr_iv_ready(iv.v6, iv.n6);
         *evicted = ctnl_evict_mark_keep(mark, spec_mark_write_mask(sp), rr_keep, &iv);
-        if (*evicted < 0) why = "ошибка снятия по наборам";
+        if (*evicted < 0) why = "dropping by sets failed";
     }
     free(iv.v4);
     free(iv.v6);
@@ -556,8 +558,8 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
             oom = rr_mark_add(&cand, &cand_n, r->marks[k]) < 0;
         }
         if (nl < sizeof(names) - 1)
-            nl += (size_t)snprintf(names + nl, sizeof(names) - nl, "%s%s → %s", nl ? ", " : "",
-                                   r->key[0] == 'n' ? r->key + 2 : r->key, nr ? nr->out : "—");
+            nl += (size_t)snprintf(names + nl, sizeof(names) - nl, "%s%s -> %s", nl ? ", " : "",
+                                   r->key[0] == 'n' ? r->key + 2 : r->key, nr ? nr->out : "-");
         if (nl >= sizeof(names)) nl = sizeof(names) - 1;
     }
     for (size_t i = 0; i < cand_n && !oom; i++) {
@@ -569,25 +571,24 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
             if (old->owners[k].mark == m) { owner = out_by_name(sp, old->owners[k].name); break; }
         if (!owner || owner->mark != m) continue;
         int n = -1;
-        const char *how = "целиком";
+        const char *how = "by mark";
         if (rr_mark_has(pin, pin_n, m)) {
             const char *why = rr_evict_filtered(sp, gr, m, &n);
             if (why) {
-                fprintf(stderr, LOG_I "смена выхода правил (%s): метку 0x%08x целиком не снимаем — %s\n",
-                        names, m, why);
+                log_info("rule output changed (%s): not dropping all connections with mark 0x%08x: %s", names,
+                         m, why);
                 continue;
             }
-            how = "по наборам";
+            how = "by sets";
         } else {
             n = ctnl_evict_mark(m, spec_mark_write_mask(sp));
         }
         if (n < 0) {
             conntrack_evict(m, spec_mark_write_mask(sp)); /* запасной путь — внешний conntrack */
-            fprintf(stderr, LOG_I "смена выхода правил (%s): соединения метки 0x%08x сняты "
-                            "внешним conntrack\n", names, m);
+            log_info("rule output changed (%s): connections with mark 0x%08x dropped by the conntrack tool",
+                     names, m);
         } else if (n > 0) {
-            fprintf(stderr, LOG_I "смена выхода правил (%s): снято соединений метки 0x%08x — %d "
-                            "(%s)\n", names, m, n, how);
+            log_info("rule output changed (%s): dropped %d connections with mark 0x%08x (%s)", names, n, m, how);
         }
     }
     free(cand);

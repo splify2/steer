@@ -142,7 +142,7 @@ int xs_ratelog(struct xs_ratelog *r, long long now, long long every_ms, unsigned
 
 const char *xs_held_str(unsigned long long held, char *buf, size_t cap) {
     if (!held) return "";
-    snprintf(buf, cap, " (и ещё %llu таких же за последние %d с)", held, XS_LOG_EVERY_MS / 1000);
+    snprintf(buf, cap, " (and %llu more in the last %d s)", held, XS_LOG_EVERY_MS / 1000);
     return buf;
 }
 

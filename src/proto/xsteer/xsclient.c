@@ -54,9 +54,11 @@
 #include "xscmd.h"
 #include "platform.h"
 #include "err.h"
+#include "log.h"
+#include "../whyen.h"
+#undef LOG_COMP
+#define LOG_COMP LC_XSTEER
 
-#define LOG_W "steer[warn] xsteer: "
-#define LOG_I "steer[info] xsteer: "
 
 /* Пачка на приёме: до XSC_BATCH сегментов за один системный вызов. Шестнадцать, как в
  * obfs.c, и по той же причине — пачка больше упирается уже не в вызовы, а в задержку. */
@@ -532,10 +534,12 @@ static struct spoke_stats g_stats[XS_CONNS_MAX];
 
 static void engine_log(const struct spoke *s,int warn,int code,const char *why) {
     char line[384];
-    snprintf(line,sizeof line,"xsteer %s #%d [%d] %s",s->quic ? "QUIC" : "TCP",s->conn_id,code,why);
+    char t[24]="";
+    if (code) snprintf(t,sizeof t," (code %d)",code);
+    snprintf(line,sizeof line,"%s #%d: %s%s",s->quic ? "QUIC" : "TCP",s->conn_id,why_en(why),t);
     const struct xs_fd_events *e=s->app && s->run ? s->run->events : NULL;
     if (e && e->log) e->log(s->app->arg,line);
-    else fprintf(stderr,"steer[%s] %s\n",warn ? "warn" : "info",line);
+    else log_write(LOG_AT(LOG_COMP, warn ? LL_WARN : LL_INFO), "%s", line);
 }
 
 /* Не смешиваем аварии рабочих соединений, неудачные попытки и штатную
@@ -553,6 +557,9 @@ static void record_down(struct spoke *s,int code,const char *why) {
     }
     /* В xsteer 2 дополнительные соединения при смене пути засыпают.
      * Их поздний down не должен отменять up основного соединения. */
+    if (log_debug_on())
+        log_debug("connection #%d closed: up %llu bytes, down %llu bytes, %llu packets lost",s->conn_id,
+                  (unsigned long long)s->up_bytes,(unsigned long long)s->down_bytes,(unsigned long long)s->dropped);
     if (!s->app && (!s->run || !s->conn_id))
         evline_emit("down","why",EVLINE_STR,why,"code",EVLINE_INT,(long)code,(const char *)NULL);
     engine_log(s,!!code,code,why);
@@ -749,11 +756,11 @@ static void yield_check(struct spoke *s,int up) {
     if (++strikes<2) return;
     int automatic=g_self.rank==2 && !s->conf->pinned && !*s->conf->country && !s->conf->fixed_endpoint;
     if (automatic && xp_has_free(s->conf)) {
-        fprintf(stderr, LOG_W "нода занята соседним выходом этого же устройства: перезапуск, чтобы выбрать другую\n");
+        log_warn("the node is used by another output of this device, restarting to choose another one");
         exit(75);
     }
     if (!atomic_load(&g_base_used)) {
-        fprintf(stderr, LOG_W "на ноде соседний выход этого же устройства: перезапуск вторым экземпляром\n");
+        log_warn("another output of this device is on the node, restarting as a second instance");
         exit(75);
     }
 }
@@ -952,7 +959,7 @@ static int tun_up_queues(struct spoke *s, struct tun_dev *q, int want, const cha
                          int managed) {
     int n = tun_open(q, want, dev);
     if (n < 0) {
-        fprintf(stderr, LOG_W "нет %s — %s\n", plat()->tun_dev, plat()->tun_hint);
+        log_error("no %s: %s", plat()->tun_dev, plat_tun_hint_en());
         return -1;
     }
     s->tun = q[0];
@@ -977,12 +984,10 @@ static int tun_up_queues(struct spoke *s, struct tun_dev *q, int want, const cha
         }
         /* Зажимаем, а не только предупреждаем: по этому числу считается предельный сегмент. */
         if (dev_mtu > 0) s->mtu = xs_mtu_clamp(dev_mtu);
-        fprintf(stderr, LOG_I "%s: устройством владеет netifd, MTU %d (накладные %d)\n",
-                dev, s->mtu, XS_OVERHEAD);
+        log_info("%s: the device belongs to netifd, MTU %d (overhead %d)", dev, s->mtu, XS_OVERHEAD);
         if (dev_mtu > XS_MTU_DEF)
-            fprintf(stderr, LOG_W "%s: MTU %d больше предела %d для канала 1500 — большие "
-                                  "пакеты будут пропадать; поставьте mtu %d в настройках "
-                                  "интерфейса\n", dev, dev_mtu, XS_MTU_DEF, XS_MTU_DEF);
+            log_warn("%s: MTU %d is over the limit %d of a 1500 link, large packets will be lost; set mtu %d in "
+                     "the interface settings", dev, dev_mtu, XS_MTU_DEF, XS_MTU_DEF);
         return n;
     }
 
@@ -994,11 +999,10 @@ static int tun_up_queues(struct spoke *s, struct tun_dev *q, int want, const cha
     const char *a1[] = { "ip", "addr", "replace", addr, "dev", dev, NULL };
     const char *a2[] = { "ip", "link", "set", "dev", dev, "mtu", mtu, "up", NULL };
     if (run_quiet(a1) != 0 || run_quiet(a2) != 0) {
-        fprintf(stderr, LOG_W "не удалось настроить %s\n", dev);
+        log_error("cannot set up %s", dev);
         return -1;
     }
-    fprintf(stderr, LOG_I "%s: MTU %d (накладные %d)\n", dev, s->mtu,
-            XS_OVERHEAD);
+    log_info("%s: MTU %d (overhead %d)", dev, s->mtu, XS_OVERHEAD);
     return n;
 }
 
@@ -1033,7 +1037,7 @@ static int do_handshake(struct spoke *s) {
     int rc = xs_hs_client_hello(&hs, s->sec, s->hub_pub, s->conf->sni,
                                s->mtu_limit ? s->mtu_limit : s->mtu, s->conn_id+conn_base(s->hub_pub),
                                s->txb, sizeof(s->txb), &hn);
-    if (rc != 0) { fprintf(stderr, LOG_W "рукопожатие не собралось: %d\n", rc); return rc; }
+    if (rc != 0) { log_error("cannot build the handshake: %d", rc); return rc; }
     /* Hello уезжает ПО СЕГМЕНТАМ, как у браузера: с постквантовым обменом он больше одного
      * сегмента по построению (1759 байт против 537 без него — столько же, сколько у настоящего
      * Chrome). Отправлять его одним куском нельзя: такой пакет либо не дойдёт, либо приедет
@@ -1053,7 +1057,7 @@ static int do_handshake(struct spoke *s) {
     for (;;) {
         long long left = deadline - xs_now_ms();
         if (left <= 0) {
-            fprintf(stderr, LOG_W "хаб не ответил на рукопожатие\n");
+            log_warn("the hub did not answer the handshake");
             goto failed;
         }
         struct pollfd p = { s->conn.fd, POLLIN, 0 };
@@ -1092,15 +1096,14 @@ static int do_handshake(struct spoke *s) {
          * признал (не тот ключ, нас нет в его конфигурации). Без этой ветки ждать пришлось бы
          * до конца срока, а человек увидел бы «не ответил на рукопожатие» — то есть неправду. */
         if (got >= 2 && in[0] == 0x15) {
-            fprintf(stderr, LOG_W "хаб ответил отказом TLS: нас нет в его конфигурации "
-                                  "или публичный ключ не тот\n");
+            log_error("the hub refused with a TLS alert: we are not in its config or the public key is wrong");
             goto failed;
         }
         if (!xs_hs_response_complete(in, got)) continue;
         size_t used = 0;
         rc = xs_hs_client_finish(&hs, in, got, &s->tx, &s->rx, &used);
         if (rc != 0) {
-            fprintf(stderr, LOG_W "хаб не признал нас или ответил не тем: %d\n", rc);
+            log_error("the hub did not accept us or answered something else: %d", rc);
             xs_hs_wipe(&hs);
             return rc;
         }
@@ -1120,10 +1123,9 @@ static int do_handshake(struct spoke *s) {
     s->mtu_agreed = s->mtu_limit ? s->mtu_limit : XS_MTU_DEF;
     if (peer_mtu > 0 && peer_mtu < s->mtu_agreed) s->mtu_agreed = peer_mtu;
     if (s->mtu_cap > 0 && s->mtu_cap < s->mtu_agreed) s->mtu_agreed = s->mtu_cap;
-    fprintf(stderr, LOG_I "предел согласован: %d (наш канал %s даёт %d, хаб называет %d%s)\n",
-            s->mtu_agreed, s->link_if[0] ? s->link_if : "?",
-            s->mtu_limit ? s->mtu_limit : XS_MTU_DEF, peer_mtu,
-            s->mtu_cap ? ", в настройках задан предел" : "");
+    log_info("MTU agreed: %d (our link %s gives %d, the hub says %d%s)", s->mtu_agreed, s->link_if[0] ?
+             s->link_if : "?", s->mtu_limit ? s->mtu_limit : XS_MTU_DEF, peer_mtu, s->mtu_cap ? ", capped by the "
+             "settings" : "");
     xs_win_reset(&s->win);
     xs_reasm_reset(&s->reasm);
     /* Пачка начинается с двух кадров и растёт по чистой обратной связи: начинать с восьми значило
@@ -1141,8 +1143,8 @@ static int do_handshake(struct spoke *s) {
     if (!s->app) xs_emit_up(s);
 
     s->handshake_at = xs_now_ms();
-    fprintf(stderr, LOG_I "рукопожатие с хабом прошло, порт %u, шифр %s\n", s->conn.sport,
-            s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305");
+    log_info("handshake with the hub done, port %u, cipher %s", s->conn.sport, s->tx.aead == TLS13_AEAD_AES128 ?
+             "AES-128-GCM" : "ChaCha20-Poly1305");
     return 0;
 
 failed:
@@ -1189,10 +1191,10 @@ static void mtu_apply(struct spoke *s, const char *dev, int mtu, const char *why
     snprintf(val, sizeof(val), "%d", mtu);
     const char *a[] = { "ip", "link", "set", "dev", dev, "mtu", val, NULL };
     if (run_quiet(a) != 0) {
-        fprintf(stderr, LOG_W "%s: не удалось поставить MTU %d\n", dev, mtu);
+        log_warn("%s: cannot set MTU %d", dev, mtu);
         return;
     }
-    fprintf(stderr, LOG_I "%s: MTU %d → %d (%s)\n", dev, s->mtu, mtu, why);
+    log_info("%s: MTU %d -> %d (%s)", dev, s->mtu, mtu, why);
     s->mtu = mtu;
     /* Публикуем остальным воркерам: им это нужно для подрезки MSS и для предела чтения из TUN.
      * Читать чужое поле s->mtu они не могут — своё у каждого. */
@@ -1223,7 +1225,7 @@ static void probe_start(struct spoke *s, long long now) {
     }
     if (s->mtu_agreed <= XS_MTU_FLOOR) {
         s->probing = 0;
-        mtu_apply(s, s->dev, s->mtu_agreed, "согласованный предел не требует проб");
+        mtu_apply(s, s->dev, s->mtu_agreed, "the agreed limit needs no probes");
         /* Хаб принимает объявления начиная с XS_MTU_FLOOR. */
         if (s->mtu_agreed == XS_MTU_FLOOR) {
             g_mtu_pub = XS_MTU_FLOOR;
@@ -1234,7 +1236,7 @@ static void probe_start(struct spoke *s, long long now) {
         return;
     }
     if (!s->mtu_confirmed && s->mtu > XS_MTU_FLOOR)
-        mtu_apply(s, s->dev, XS_MTU_FLOOR, "начинаю с безопасного низа, проверяю путь");
+        mtu_apply(s, s->dev, XS_MTU_FLOOR, "starting from the safe minimum, probing the path");
     s->p_tries = 0;
     s->p_steps = 0;
     s->probe_sent = 0;
@@ -1273,9 +1275,9 @@ static void probe_done(struct spoke *s, const char *dev, long long now) {
         /* Не подтвердился ни один размер выше низа. Остаёмся на нём — и ГОВОРИМ об этом:
          * молча работать вдвое медленнее возможного это ровно тот отказ, который никто не
          * заметит. Пробы не доходят вовсе либо путь действительно такой узкий. */
-        fprintf(stderr, LOG_W "путь не подтвердил ни один размер выше %d — остаюсь на нём. "
-                              "Похоже, пробы не доходят вовсе\n", XS_MTU_FLOOR);
-        mtu_apply(s, dev, XS_MTU_FLOOR, "путь не подтвердил ничего выше низа");
+        log_warn("the path confirmed no size over %d, staying on it; the probes seem not to arrive at all",
+                 XS_MTU_FLOOR);
+        mtu_apply(s, dev, XS_MTU_FLOOR, "the path confirmed nothing over the minimum");
         s->mtu_confirmed = 0;
         /* И ВСЕМ СОЕДИНЕНИЯМ. Кадр ниже уходит только по этому, нулевому; остальные называют хабу
          * g_mtu_pub, и только когда он сменился. Без этой строки их сессии на хабе оставались с
@@ -1300,7 +1302,7 @@ static void probe_done(struct spoke *s, const char *dev, long long now) {
     int grew = s->p_lo > s->mtu;
     s->mtu_confirmed = s->p_lo;
     g_mtu_pub = s->p_lo;
-    mtu_apply(s, dev, s->p_lo, grew ? "путь подтвердил пробой" : "путь сузился");
+    mtu_apply(s, dev, s->p_lo, grew ? "confirmed by a probe" : "the path got narrower");
     uint8_t fin[8];
     size_t fn2 = xs_mtu_build(fin, sizeof(fin), s->p_lo);
     if (fn2) send_frame(s, fin, fn2, now);
@@ -1367,7 +1369,7 @@ int cmd_xsteer(const struct pk_out *po, const char *conf_path, const char *devic
          * ссылку, поднимающую туннель на десктопе, роутер не понимает. */
         if (xs_conf_load_any(conf_path, XS_ROLE_SPOKE, &g_cf, &g_sc, NULL, 0, NULL,
                              err2, sizeof(err2)) != 0) {
-            fprintf(stderr, LOG_W "%s\n", err2);
+            log_error("%s", log_ascii(err2, "bad settings, run 'steer apply --dry-run' for the reason"));
             return 2;
         }
         if (g_cf.trust.enabled) profile_path=strdup(conf_path);
@@ -1490,7 +1492,7 @@ static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int st
     s.stream_port = stream_port ? stream_port : xs_stream_port;
     char err[256];
     if (xs_load_out(po, conf_path, &g_cf, &g_sc, err, sizeof(err)) != 0) {
-        fprintf(stderr, LOG_W "%s\n", err);
+        log_error("%s", log_ascii(err, "bad settings, run 'steer apply --dry-run' for the reason"));
         return 2;
     }
     s.conf = &g_cf;
@@ -1501,7 +1503,7 @@ static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int st
     s.hub_port = g_cf.peer[0].endpoint_port;
     struct in_addr hin;
     if (inet_pton(AF_INET, g_cf.peer[0].endpoint, &hin) != 1) {
-        fprintf(stderr, LOG_W "адрес хаба не разобран\n");
+        log_error("cannot parse the hub address");
         return 2;
     }
     s.hub_addr = hin.s_addr;
@@ -1617,18 +1619,18 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
         struct xs_cert me;
         const struct xs_trust *t = &s->conf->trust;
         if (*t->expected && s->stream_port && s->stream_port!=s->conf->peer[0].endpoint_port) {
-            fprintf(stderr, LOG_W "порт именованной ноды задан подписанным каталогом\n");
+            log_error("the port of a named node is set by the signed catalog");
             return 2;
         }
         if (xc_x25519_public(s->sec->priv, pub) ||
             xs_cert_verify(t, t->chain, t->chain_n, pub, 0, XS_TUN, (uint64_t)time(NULL), &me)) {
-            fprintf(stderr, LOG_W "для xtun нужен действующий сертификат устройства с правом xtun\n");
+            log_error("xtun needs a valid device certificate with the xtun right");
             return 2;
         }
         s->stream = 1;
 #if !defined(STEER_NET1_PLUGIN_xsteer) && !defined(STEER_XS_QUIC)
         if (!strcmp(s->conf->transport, "quic")) {
-            fprintf(stderr, LOG_W "для QUIC требуется плагин xsteer с net1\n");
+            log_error("QUIC needs the xsteer plugin with net1");
             return 2;
         }
 #endif
@@ -1639,7 +1641,7 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
         s->hub_port = s->conf->peer[0].endpoint_port;
         struct in_addr h2;
         if (inet_pton(AF_INET, s->conf->peer[0].endpoint, &h2) != 1) {
-            fprintf(stderr, LOG_W "адрес хаба не разобран\n");
+            log_error("cannot parse the hub address");
             return 2;
         }
         s->hub_addr = h2.s_addr;
@@ -1650,9 +1652,8 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
      * ломать доменные каналы движка. Сказать об этом надо ОДИН РАЗ и прямо — иначе человек,
      * написавший DNS, будет считать, что запросы идут в туннель (см. xsconf.c). */
     if (s->conf->dns_n)
-        fprintf(stderr, LOG_W "в конфигурации задан DNS (%d адр.): здесь он НЕ применяется — "
-                              "именами распоряжается dnsmasq, заведите доменный канал\n",
-                s->conf->dns_n);
+        log_warn("the config sets DNS (%d addresses), it is NOT applied here: names are handled by dnsmasq, use "
+                 "a domain channel", s->conf->dns_n);
     g_conns = s->conf->trust.enabled ? XS_CONNS_MAX : spoke_conns();
     /* Очереди TUN: по одной на воркера. Ядро раскладывает пакеты по очередям симметричным
      * хэшем потока, поэтому обе половины одного соединения всегда достаются одному воркеру. */
@@ -1673,15 +1674,14 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
      * причины. */
     if (!s->stream && obfs_guard_up('x', chain_label, s->conf->peer[0].endpoint,
                                     s->hub_port, 0) != 0)
-        fprintf(stderr, LOG_W "%s: правило против RST не встало — сессию может оборвать "
-                              "собственное ядро (нет nft?)\n", chain_label);
+        log_warn("%s: the rule against RST is not set, our own kernel may break the session (no nft?)",
+                 chain_label);
     /* Без демона (трубы событий нет) маршрут выхода не привязывает никто из этого процесса —
      * доводы те же, что у клиента VLESS (vlmain.c, vl_ready): без демона клиент в бою не
      * запускается, а ручной запуск и стенды ставят маршрут в устройство сами. В режиме netifd
      * маршрут и не наш. */
     if (!managed && !evline_enabled())
-        fprintf(stderr, LOG_I "%s поднят; маршрут выхода к нему ставит демон — без демона "
-                              "таблица выхода не тронута\n", dev);
+        log_info("%s is up, the daemon sets the route to it", dev);
 
     /* Воркер 0 — этот же поток: при одном соединении процесс ведёт себя ровно так, как до
      * появления потоков, и отладка одного потока остаётся возможной. */
@@ -1704,8 +1704,7 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
         g_sp[i].managed = managed;
     }
     if (g_conns > 1)
-        fprintf(stderr, LOG_I "%s: соединений к хабу %d (по одному на ядро), очередей TUN %d\n",
-                dev, g_conns, nq);
+        log_info("%s: %d connections to the hub (one per core), %d TUN queues", dev, g_conns, nq);
     if (s->conf->trust.enabled) {
         struct xs_fd_control *ctl=NULL;
         const char *event=getenv("STEER_EVENT_FD");
@@ -1715,7 +1714,7 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
             if (!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_SEQPACKET) {
                 ctl=xs_fd_new();
                 if (ctl) ctl->ipc=fd;
-                else fprintf(stderr,LOG_W "нет памяти для управления путём\n");
+                else log_error("out of memory for path control");
             }
         }
         int rc=run_group(g_sp,ctl,NULL);
@@ -1725,7 +1724,7 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
     pthread_t th[XS_CONNS_MAX];
     for (int i = 1; i < g_conns; i++)
         if (xs_thread(&th[i], worker_main, &g_sp[i]) != 0) {
-            fprintf(stderr, LOG_W "поток соединения %d не создался: работаем меньшим числом\n", i);
+            log_warn("thread of connection %d not created, working with fewer", i);
             g_sp[i].conn_id = -1;
         }
     return (int)(intptr_t)worker_main(&g_sp[0]);
@@ -1822,7 +1821,7 @@ static void spoke_frame(struct spoke *s, const uint8_t *pt, size_t pn, const cha
          * UDP-туннель под видом TCP). */
         s->batch_max = 1;
         s->cool_until = now + XSC_REASM_COOL_MS;
-        fprintf(stderr, LOG_W "хаб не собрал %d записей — везу по одному кадру\n", lost);
+        log_warn("the hub did not assemble %d records, sending one frame per record", lost);
     }
 }
 
@@ -2190,7 +2189,7 @@ static int stream_dial(struct spoke *s) {
     to.sin_port = htons((uint16_t)stream_port(s));
     to.sin_addr.s_addr = s->hub_addr;
     if (connect(fd, (struct sockaddr *)&to, sizeof(to)) != 0 && errno != EINPROGRESS) {
-        fprintf(stderr, LOG_W "поток к хабу не открылся: %s\n", strerror(errno));
+        log_warn("stream to the hub did not open: %s", strerror(errno));
         close(fd);
         return -1;
     }
@@ -2203,10 +2202,10 @@ static int stream_dial(struct spoke *s) {
          * или фильтр, а «отказал» — как правило, никого нет на порту. Без этого различия
          * снаружи видно только «туннель не поднялся». */
         if (n == 0)
-            fprintf(stderr, LOG_W "хаб не отвечает на SYN (%d мс): хаб не запущен, порт "
-                                  "закрыт или режим потока на хабе не включён\n", XSC_STREAM_DIAL_MS);
+            log_warn("the hub does not answer SYN (%d ms): it is not running, the port is closed or stream mode "
+                     "is off on the hub", XSC_STREAM_DIAL_MS);
         else
-            fprintf(stderr, LOG_W "поток к хабу не открылся: %s\n", strerror(err ? err : errno));
+            log_warn("stream to the hub did not open: %s", strerror(err ? err : errno));
         close(fd);
         return -1;
     }
@@ -2299,7 +2298,7 @@ static void *profile_loop(void *arg) {
         if (refresh || now>=local_at) {
             local_at=now+30000;
             int local=xs_refresh_revoked(cfg);
-            if (local<0) fprintf(stderr,LOG_W "ошибка RevokedFile, сохраняю прежние запреты\n");
+            if (local<0) log_warn("RevokedFile is broken, the previous revocations stay");
             if (local>0) {
                 pthread_mutex_lock(&r->lock);
                 if (gen==r->generation) {
@@ -2319,7 +2318,7 @@ static void *profile_loop(void *arg) {
         if (!detached && memcmp(saved,cfg,sizeof *cfg) && (save_at<=now || refresh)) {
             int rc=s->app ? save_mobile(s,cfg) : replace_profile(saved,cfg,s->sec);
             if (!rc) *saved=*cfg;
-            else fprintf(stderr,LOG_W "не удалось сохранить обновление профиля xlink\n");
+            else log_warn("cannot save the updated xlink profile");
             save_at=rc ? now+60000 : 0;
         }
         if (!save_at || now>=save_at) save_at=now+60000;
@@ -2413,12 +2412,12 @@ static int stream_handshake(struct spoke *s, const char *dev) {
                                 (offer ? XS_FLAG_DATAGRAM|XS_FLAG_XLOSS : 0),
                                 s->txb, sizeof(s->txb), &hn);
     if (rc != 0) {
-        fprintf(stderr, LOG_W "рукопожатие не собралось: %d\n", rc);
+        log_error("cannot build the handshake: %d", rc);
         return rc;
     }
     uint64_t hello_at=xp_us();
     if (xs_stream_write_raw(s->st, s->txb, hn) != 0) {
-        fprintf(stderr, LOG_W "Hello не ушёл: %s\n", strerror(errno));
+        log_warn("Hello not sent: %s", strerror(errno));
         xs_hs_wipe(&hs);
         return -1;
     }
@@ -2432,7 +2431,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
         const uint8_t *h;
         int pr = stream_need(s, XS_REC_HDR, &h, deadline);
         if (pr <= 0) {
-            fprintf(stderr, LOG_W "хаб %s на рукопожатие\n", pr == 0 ? "не ответил" : "оборвал соединение");
+            log_warn("the hub %s the handshake", pr == 0 ? "did not answer" : "closed the connection during");
             xs_hs_wipe(&hs);
             return -1;
         }
@@ -2440,22 +2439,19 @@ static int stream_handshake(struct spoke *s, const char *dev) {
          * нас не признал (не тот ключ, не тот пир в конфигурации). Ждать после него до конца
          * срока значило бы показать человеку «не отвечает» там, где ответ был. */
         if (an == 0 && h[0] == 0x15) {
-            fprintf(stderr, LOG_W "хаб ответил отказом TLS: нас нет в его конфигурации "
-                                  "или публичный ключ не тот\n");
+            log_error("the hub refused with a TLS alert: we are not in its config or the public key is wrong");
             xs_hs_wipe(&hs);
             return -1;
         }
         size_t rn = ((size_t)h[3] << 8) | h[4];
         if (an + XS_REC_HDR + rn > sizeof(acc) || rn > XS_MAX_RECORD) {
-            fprintf(stderr, LOG_W "хаб ответил не тем: %zu байт без узнаваемого конца "
-                                  "рукопожатия\n",
-                    an + rn);
+            log_error("the hub answered something else: %zu bytes without the end of a handshake", an + rn);
             xs_hs_wipe(&hs);
             return -1;
         }
         pr = stream_need(s, XS_REC_HDR + rn, &h, deadline);
         if (pr <= 0) {
-            fprintf(stderr, LOG_W "ответ хаба приехал не весь\n");
+            log_warn("the hub answer is incomplete");
             xs_hs_wipe(&hs);
             return -1;
         }
@@ -2468,7 +2464,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     size_t used = 0;
     rc = xs_hs_client_finish(&hs, acc, an, &s->tx, &s->rx, &used);
     if (rc != 0) {
-        fprintf(stderr, LOG_W "хаб не признал нас или ответил не тем: %d\n", rc);
+        log_error("the hub did not accept us or answered something else: %d", rc);
         xs_hs_wipe(&hs);
         return rc;
     }
@@ -2480,7 +2476,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
         s->channel = (struct xs_channel){ .classes = s->flows && (hs.peer.flags & XS_FLAG_CLASSES), .mask = XS_TUN, .receive = 1, .receive_kbps = xs_tun_rate(s->conf,time(NULL)) };
         if ((hs.peer.flags & XS_FLAG_PATH) && xs_path_allowed(&s->conf->trust)) s->channel.mode=XS_PATH;
         rc = xs_upgrade(s->st, &hs, &s->conf->trust, &s->channel, &s->tx, &s->rx);
-        if (rc) fprintf(stderr, LOG_W "отказ xsteer 2 при проверке цепочки, прав или ключей\n");
+        if (rc) log_error("xsteer 2 refused: chain, rights or keys check failed");
     }
     int peer_mtu = hs.peer.mtu;
     /* Корни эпох забираются ДО xs_hs_wipe: он затирает состояние рукопожатия целиком, и
@@ -2527,13 +2523,12 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     s->handshake_at = xs_now_ms();
     s->stream_rx = s->handshake_at;
     s->batch_max = XS_BATCH_FRAMES_MAX;
-    fprintf(stderr, LOG_I "рукопожатие с хабом прошло потоком, шифр %s, MTU %d, ключи меняются "
-                          "каждые %llu МиБ\n",
-            s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305",
-            s->mtu_agreed, (unsigned long long)(XS_EPOCH_BYTES >> 20));
+    log_info("handshake with the hub done over a stream, cipher %s, MTU %d, keys change every %llu MiB",
+             s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305", s->mtu_agreed,
+             (unsigned long long)(XS_EPOCH_BYTES >> 20));
     /* Устройство и общее значение для остальных воркеров: тот же путь, что после пробоя в
      * поддельном TCP, только значение известно сразу. */
-    mtu_apply(s, dev, s->mtu_agreed, "согласовано в рукопожатии (поток)");
+    mtu_apply(s, dev, s->mtu_agreed, "agreed in the handshake (stream)");
     if (!s->conn_id && !s->app) g_mtu_pub = s->mtu_agreed;
     return 0;
 }
@@ -2625,8 +2620,8 @@ static void path_start(struct spoke *s,struct xp_path entry,struct xp_quality q,
             uint32_t addr=htonl(a->entry);
             inet_ntop(AF_INET,&addr,from,sizeof from);
             inet_ntop(AF_INET,&entry.addr,to,sizeof to);
-            snprintf(msg,sizeof msg,"xlink #%d %s %s:%u/%s (%u мкс, %u ‰, %u кбит/с) → "
-                     "%s:%u/%s (%u мкс, %u ‰, %u кбит/с)",s->conn_id,xp_reason(last.reason),
+            snprintf(msg,sizeof msg,"xlink #%d %s %s:%u/%s (%u us, loss %u/1000, %u kbit/s) -> "
+                     "%s:%u/%s (%u us, loss %u/1000, %u kbit/s)",s->conn_id,xp_reason(last.reason),
                      from,a->port,a->transport==2 ? "QUIC" : "TCP",a->q.rtt,a->q.loss,a->q.rate,
                      to,route.port,route.transport==2 ? "QUIC" : "TCP",q.rtt,q.loss,q.rate);
             engine_log(s,0,0,msg);
@@ -2834,7 +2829,9 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     p->route.q=quality(r);
     if (r->kind && previous!=r->kind && now>=p->log_after) {
         char msg[512];
-        xp_describe(msg,sizeof(msg),r,p->remote);
+        if (r->kind==XP_SHELF)
+            snprintf(msg,sizeof msg,"speed stops at %.1f Mbit/s, both sides can do more; the path looks limited (%u%%)",r->shelf/1000.,r->confidence);
+        else snprintf(msg,sizeof msg,"%s",r->kind==2 ? "signs of path congestion" : "endpoint limit: check the CPU, the rate limit and the uplink load");
         engine_log(s,0,0,msg);
         p->log_after=now+60000;
     }
@@ -2873,7 +2870,7 @@ static int path_switch(struct spoke *s) {
     }
     s->run->busy=0;
     if (!j->next) {
-        if (j->renew) engine_log(s,1,0,"не удалось обновить канал, прежний ещё действует");
+        if (j->renew) engine_log(s,1,0,"cannot renew the channel, the previous one still works");
         discard_path(j);
         return 0;
     }
@@ -2922,10 +2919,10 @@ static int path_switch(struct spoke *s) {
         s->stream_rx=s->handshake_at=xs_now_ms();
         path_start(s,j->best,j->quality,j->reason);
         if (same_expiry) p->renew_at=xs_now_ms()+11000;
-        if (j->renew) engine_log(s,same_expiry,0,same_expiry ? "хаб выдал прежний срок сертификата" :
-                                 "сертификат канала обновлён без отключения");
+        if (j->renew) engine_log(s,same_expiry,0,same_expiry ? "the hub issued a certificate with the previous expiry" :
+                                 "channel certificate renewed without a disconnect");
         s->mtu_agreed=s->mtu_confirmed=j->next->mtu;
-        if (s->mtu!=s->mtu_agreed) mtu_apply(s,s->dev,s->mtu_agreed,"переход xlink");
+        if (s->mtu!=s->mtu_agreed) mtu_apply(s,s->dev,s->mtu_agreed,"xlink switch");
         if (!j->renew) {
             s->drops.queue+=s->deferred.count;
             s->deferred.count=s->deferred.head=0;
@@ -3176,7 +3173,7 @@ static void *stream_main(struct spoke *s) {
                 if (s->path.job && s->path.job->done) path_cancel(s);
                 if (path_restore(s)) {
                     if (generation!=run->generation) continue;
-                    engine_log(s,1,0,"не удалось установить соединение с хабом");
+                    engine_log(s,1,0,"cannot connect to the hub");
                     if (!s->conn_id) state_write(s);
                     if (worker_give_up(s)) break;
                     continue;
@@ -3199,7 +3196,7 @@ static void *stream_main(struct spoke *s) {
                     continue;
                 }
             }
-            engine_log(s,0,0,s->packets.service ? "туннель подключён, DATAGRAM включён" : "туннель подключён");
+            engine_log(s,0,0,s->packets.service ? "tunnel connected, DATAGRAM is on" : "tunnel connected");
             /* Чтение последнего подтверждения могло захватить первый кадр. */
             resume_rx=s->st->rn>s->st->roff;
             last_tx = xs_now_ms();
@@ -3444,16 +3441,14 @@ static void *stream_main(struct spoke *s) {
                      * пользоваться больше нельзя. Границы следующей записи известны только из
                      * длины, которой мы уже не верим, — пропустить один кадр, как в поддельном
                      * TCP, здесь невозможно. */
-                    fprintf(stderr, LOG_W "поток закрылся%s\n",
-                            rc == -2 ? ": пришла не запись xsteer" : "");
+                    log_warn("stream closed%s", rc == -2 ? ": the data is not an xsteer record" : "");
                     stream_down_why(s,rc==-2 ? XS_DOWN_RECORD : XS_DOWN_EOF,rc == -2 ? "в потоке не запись xsteer" : "поток закрылся");
                     break;
                 }
                 uint8_t *ct = (uint8_t *)(uintptr_t)body;
                 struct xs_session *a=s->path.active;
                 if (xs_epoch_open(a?&a->er:&s->ep_rx, a?&a->rx:&s->rx, rel, hdr, XS_REC_HDR, ct, bn) != 0) {
-                    fprintf(stderr, LOG_W "запись не расшифровалась — поднимаю соединение "
-                                          "заново\n");
+                    log_warn("a record was not decrypted, reconnecting");
                     s->drops.decrypt++;
                     stream_down_why(s,XS_DOWN_AUTH,"ошибка расшифровки записи");
                     break;
@@ -3545,8 +3540,7 @@ static void *stream_main(struct spoke *s) {
          * TCP (xs_conn_tick): «мы отправили ПОСЛЕ того, как получили». Иначе туннель на покое,
          * однажды отправивший пакет, считался бы мёртвым навсегда. */
         if (last_tx > s->stream_rx && now - s->stream_rx > XSC_DEAD_MS) {
-            fprintf(stderr, LOG_W "поток молчит %d мс при активной отправке — поднимаю "
-                                  "соединение заново\n", XSC_DEAD_MS);
+            log_warn("the stream is silent for %d ms while we send, reconnecting", XSC_DEAD_MS);
             stream_down_why(s,XS_DOWN_TIMEOUT,"хаб перестал отвечать");
             continue;
         }
@@ -3639,14 +3633,14 @@ static void *worker_main(void *arg) {
         if (!s->up) {
             if (s->conn.state == XSC_CLOSED &&
                 xs_conn_open(&s->conn, s->hub_addr, s->hub_port, s->conn_id) != 0) {
-                fprintf(stderr, LOG_W "сырой сокет недоступен: %s\n", strerror(errno));
+                log_error("raw socket is unavailable: %s", strerror(errno));
                 if (worker_give_up(s)) return (void *)1;
                 continue;
             }
             /* Печатается ВСЕГДА и до ожидания. Первая версия молчала до конца рукопожатия,
              * и «пир ничего не делает» было не отличить от «SYN не уходит»: ровно на это
              * ушёл первый прогон живого стенда. Знать надо до замеров, а не после. */
-            fprintf(stderr, LOG_I "подключаюсь к хабу с порта %u\n", s->conn.sport);
+            log_info("connecting to the hub from port %u", s->conn.sport);
             /* Ждём установления поддельного TCP, потом здороваемся. */
             long long deadline = xs_now_ms() + XSC_SYN_RETRY_MS * XSC_SYN_RETRIES;
             while (s->conn.state != XSC_EST && xs_now_ms() < deadline) {
@@ -3663,9 +3657,8 @@ static void *worker_main(void *arg) {
                              * тишина: на порту либо нет нашего хаба, либо у него не встало
                              * правило против RST, и его же ядро рвёт нам сессию. Сказать это
                              * надо здесь: иначе видно только «не отвечает». */
-                            fprintf(stderr, LOG_W "хаб ответил RST — на этом порту не наш "
-                                                  "хаб, либо у него не встало правило против "
-                                                  "RST собственного ядра\n");
+                            log_warn("the hub answered RST: another service is on this port, or the hub has no "
+                                     "rule against RST of its own kernel");
                             break;
                         }
                     }
@@ -3691,9 +3684,8 @@ static void *worker_main(void *arg) {
                  * и на живом роутере это выглядело так: «подключаюсь…» — и всё, процесса нет,
                  * причины нет. А причина типовая: на той стороне никто не слушает, либо её
                  * ядро отвечает RST (у хаба не встало правило против RST), либо путь режут. */
-                fprintf(stderr, LOG_W "хаб не отвечает на поддельный SYN (%d попыток): "
-                                      "хаб не запущен, порт закрыт, или у хаба не встало "
-                                      "правило против RST собственного ядра\n", XSC_SYN_RETRIES);
+                log_warn("the hub does not answer the fake SYN (%d attempts): it is not running, the port is "
+                         "closed or it has no rule against RST of its own kernel", XSC_SYN_RETRIES);
                 session_down_why(s,XS_DOWN_TIMEOUT,"хаб не ответил на SYN");
                 if (!s->conn_id) state_write(s);
                 if (worker_give_up(s)) return (void *)1;
@@ -3811,15 +3803,14 @@ static void *worker_main(void *arg) {
                         /* Снимаем сессию ТЕМ ЖЕ способом, что смена ключей ниже: break вышел бы
                          * только из цикла добора кадров, и мы продолжили бы молотить в мёртвый
                          * сокет — то есть исправление не исправляло бы ничего. */
-                        fprintf(stderr, LOG_W "путь наружу пропал (%s) — поднимаю соединение "
-                                              "заново, когда он вернётся\n", strerror(gone));
+                        log_warn("the route out is gone (%s), reconnecting when it returns", strerror(gone));
                         session_down_why(s,XS_DOWN_ROUTE,"путь наружу пропал");
                     }
                     if (sent_off < segs) {
                         s->dropped += (unsigned long long)frames;
                         if (now - s->last_drop_warn >= 1000) {
-                            fprintf(stderr, LOG_W "отправка не прошла (%s): %d из %d сегментов "
-                                                  "записи\n", strerror(errno), segs - sent_off, segs);
+                            log_warn("send failed (%s): %d of %d segments of the record", strerror(errno),
+                                     segs - sent_off, segs);
                             s->last_drop_warn = now;
                         }
                     } else {
@@ -3829,7 +3820,7 @@ static void *worker_main(void *arg) {
                 }
             }
             if (s->up && xs_retire_due(xs_conn_rel_next(&s->conn), now - s->conn.born)) {
-                fprintf(stderr, LOG_I "смена ключей: поднимаю соединение заново\n");
+                log_info("changing keys, reconnecting");
                 session_down_why(s,XS_DOWN_NONE,"смена ключей");
             }
         }
@@ -3922,9 +3913,9 @@ static void *worker_main(void *arg) {
                          * дожидаясь конца поиска: пока он идёт, каждый полный пакет пропадал
                          * бы. Дальше поиск сам поднимет до нового настоящего предела. */
                         s->p_verify = 0;
-                        fprintf(stderr, LOG_W "путь больше не несёт %d — опускаюсь на %d и "
-                                              "ищу новый предел\n", s->p_cur, XS_MTU_FLOOR);
-                        mtu_apply(s, dev, XS_MTU_FLOOR, "путь сузился, ищу новый предел");
+                        log_warn("the path no longer carries %d, going down to %d and looking for a new limit",
+                                 s->p_cur, XS_MTU_FLOOR);
+                        mtu_apply(s, dev, XS_MTU_FLOOR, "the path got narrower, looking for a new limit");
                     }
                     s->p_cur = xs_mtu_next(s->p_lo, s->p_hi, s->mtu_agreed);
                     if (!s->p_cur || ++s->p_steps > XS_MTU_TRIES_MAX) {
@@ -3940,9 +3931,8 @@ static void *worker_main(void *arg) {
                 static uint8_t probe[XS_ROW];
                 if (xs_probe_build(probe, sizeof(probe), s->p_cur) == s->p_cur &&
                     send_frame(s, probe, (size_t)s->p_cur, now) != 0) {
-                    fprintf(stderr, LOG_W "проба %d байт не ушла из сокета (%s) — это наш отказ, "
-                                          "а не путь; проверю ещё раз\n",
-                            s->p_cur, strerror(errno));
+                    log_warn("probe of %d bytes did not leave the socket (%s), this is a local failure, checking "
+                             "again", s->p_cur, strerror(errno));
                     s->probe_sent = now;
                     s->p_tries = 0;      /* попытка не состоялась: путь о ней не спрашивали */
                     continue;
@@ -3975,8 +3965,7 @@ static void *worker_main(void *arg) {
          * сторона, только подтвердившая принятое, убивала живой путь через порог (см.
          * last_data_tx в xsconn.h). */
         if (xs_conn_tick(&s->conn, now, s->conn.last_data_tx > s->conn.last_rx)) {
-            fprintf(stderr, LOG_W "путь молчит %d мс при активной отправке — поднимаю "
-                                  "соединение заново\n", XSC_DEAD_MS);
+            log_warn("the path is silent for %d ms while we send, reconnecting", XSC_DEAD_MS);
             session_down_why(s,XS_DOWN_TIMEOUT,"путь молчит");
             continue;
         }
@@ -4035,7 +4024,7 @@ int cmd_xsteer_peers(const struct pk_out *po, const char *conf_path) {
     struct xs_secrets sec;
     char err[256];
     if (xs_load_out(po, conf_path, &c, &sec, err, sizeof(err)) != 0) {
-        fprintf(stderr, LOG_W "%s\n", err);
+        log_error("%s", log_ascii(err, "bad settings, run 'steer apply --dry-run' for the reason"));
         return 2;
     }
     /* Секреты не нужны для печати и потому затираются СРАЗУ, до вывода: так «в выводе нет
@@ -4253,7 +4242,7 @@ static int run_group(struct spoke *sp,struct xs_fd_control *ctl,const struct xs_
         ctl->stop_fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
         listening=ctl->stop_fd>=0 && !xs_thread(&listener,router_commands,ctl);
         if (listening) evline_emit(XSIPC_READY,"v",EVLINE_INT,1L,(const char *)NULL);
-        else fprintf(stderr,LOG_W "не удалось запустить обработчик xsteer-path\n");
+        else log_warn("cannot start the xsteer-path hook");
     }
     rc=stream_main(sp) ? 1 : 0;
 done:

@@ -9,6 +9,9 @@
 
 #include "output_file.h"
 #include "output_sync.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_STEER
 
 /* realpath требует существования конечного файла. fit, как и fopen("w"),
  * создаёт его и по висячей ссылке. Относительный путь отсчитывается от самой ссылки. */
@@ -37,8 +40,7 @@ static char *missing_target(const char *path) {
 }
 
 static int direct_output(struct output_file *out, const char *reason) {
-    fprintf(stderr, "steer[warn] fit: %s: %s — пишу напрямую, без атомарной замены\n",
-            out->name, reason);
+    log_warn("fit: %s: %s, writing directly without atomic replace", out->name, reason);
     out->file = fopen(out->name, "w");
     return out->file ? 0 : -1;
 }
@@ -51,7 +53,7 @@ int output_open(struct output_file *out, enum output_policy policy) {
     if (found == 0 && S_ISLNK(st.st_mode)) {
         /* В частности, /dev/stdout может указывать на канал через /proc/self/fd. */
         if (policy == OUTPUT_FIT && stat(target, &st) == 0 && !S_ISREG(st.st_mode))
-            return direct_output(out, "не обычный файл");
+            return direct_output(out, "not a regular file");
         out->resolved = realpath(target, NULL);
         if (!out->resolved && policy == OUTPUT_FIT && errno == ENOENT)
             out->resolved = missing_target(target);
@@ -62,7 +64,7 @@ int output_open(struct output_file *out, enum output_policy policy) {
     out->target = target;
     if (found == 0) {
         if (!S_ISREG(st.st_mode)) {
-            if (policy == OUTPUT_FIT) return direct_output(out, "не обычный файл");
+            if (policy == OUTPUT_FIT) return direct_output(out, "not a regular file");
             if (!S_ISCHR(st.st_mode) && !S_ISFIFO(st.st_mode)) { errno = EINVAL; return -1; }
         }
         /* Не подменяем возможность писать в существующий файл правами на каталог. */

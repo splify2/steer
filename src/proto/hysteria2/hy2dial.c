@@ -19,6 +19,9 @@
 #include "hy2dial.h"
 #include "stack.h"
 #include "tun.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_HYSTERIA2
 
 static const char *h2_peer(const void *ctx) {
     return ((const struct hy2_node *)ctx)->host;
@@ -166,7 +169,7 @@ const struct dialer_ops hy2_dialer = {
 int hy2_tunnel_run(const struct tun_out *o, const struct hy2_node *node,
                    void (*ready)(void *arg, const char *dev), void *arg) {
     if (hy2c_init(node) != 0) {
-        fprintf(stderr, "steer[warn]: hysteria2: соединение с узлом %s не запустилось\n", node->name);
+        log_error("connection to node %s did not start", node->name);
         return 1;
     }
     static struct dialer d;

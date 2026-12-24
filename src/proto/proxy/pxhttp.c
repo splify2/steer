@@ -12,6 +12,9 @@
 
 #include "pxdial.h"
 #include "stack.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
 #define HT_RESP_MAX 1024
 
@@ -42,8 +45,8 @@ static int ht_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
         static __thread time_t said;
         time_t now = stack_now_s();
         if (now - said >= 10) { said = now;
-            fprintf(stderr, "steer[warn]: http CONNECT не несёт UDP — датаграммы узла %s не пойдут\n",
-                    ((const struct px_node *)ctx)->name); }
+            log_warn("http CONNECT carries no UDP, datagrams of node %s will not pass",
+                     ((const struct px_node *)ctx)->name); }
         return -1;
     }
     s->v6 = k->v6;

@@ -46,6 +46,9 @@
 #include "quic.h"
 #include "qcssl.h"
 #include "sockmark.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_QUIC
 
 #define QC_TXBUF        (64 * 1024)     /* пачка — до send_quantum, а он не больше 64 КиБ */
 /* Очередь исходящих датаграмм — 64: это защита от накопления, а не размер нагрузки. Датаграммы
@@ -1587,8 +1590,8 @@ int qc_open_prepared(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u
     if (cfg->mark_required && cfg->sock_mark && q->remote.ss_family == AF_INET6) {
         static int told;
         if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
-            fprintf(stderr, "steer[warn] via: адрес узла по IPv6 — через выход-цель туннель идёт только по IPv4, "
-                            "соединение не открываю: нужен адрес IPv4 или имя с записью A\n");
+            log_error("via: the node address is IPv6, but a tunnel through a target output works over IPv4 only, "
+                      "connection not opened: use an IPv4 address or a name with an A record");
         }
         rc = QC_EINVAL;
         goto fail;

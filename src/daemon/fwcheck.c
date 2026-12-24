@@ -31,6 +31,9 @@
 #include "run.h"
 
 #include "rtnl.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_APPLY
 
 /* steer не меняет чужих зон. masq и masq6 извне — основания НЕ ставить своё
  * правило; действующие правила steer учитываются отдельно только для отчёта. */
@@ -420,11 +423,9 @@ void report_traceroute_dep(const struct spec *sp) {
     for (size_t i = 0; i < sp->out_n; i++) {
         if (!out_has_device(&sp->out[i])) continue;
         if (fw_check(sp->out[i].device).masqueraded) {
-            fprintf(stderr, LOG_W "traceroute_hops не сработает для выхода %s: %s "
-                            "подменяет адрес, поэтому ошибки ICMP приходят на адрес роутера "
-                            "и вернуть их клиенту может только conntrack — "
-                            "если их не отслеживать, узлы пропадут совсем\n",
-                    sp->out[i].name, sp->out[i].device);
+            log_warn("traceroute_hops will not work for output %s: %s masquerades, ICMP errors arrive at the "
+                     "router address and need conntrack to be returned to the client", sp->out[i].name,
+                     sp->out[i].device);
             return;
         }
     }
@@ -435,10 +436,9 @@ void report_traceroute_dep(const struct spec *sp) {
     while ((pos = dump_line(pos, line, sizeof(line))) != NULL)
         if (strstr(line, "untracked") && strstr(line, "accept")) ok = 1;
     if (!ok)
-        fprintf(stderr, LOG_W "traceroute_hops включён, но правила, принимающего неотслеживаемые "
-                        "пакеты, нет — фаервол отбросит ICMP time-exceeded, и узлы в traceroute "
-                        "будут звёздочками. Нужно один раз, в фаерволе (не здесь): "
-                        "accept ct state untracked icmp type time-exceeded в сторону %s\n", sp->lan_dev[0]);
+        log_warn("traceroute_hops is on, but no firewall rule accepts untracked packets, hops will show as "
+                 "asterisks; add once in the firewall: accept ct state untracked icmp type time-exceeded towards "
+                 "%s", sp->lan_dev[0]);
 }
 
 #define FW4_TORRENT_HELPER "/usr/lib/steer/fw4-torrent"
@@ -465,9 +465,8 @@ void fw4_offload_update(int enable) {
     if (!enable && access(FW4_TORRENT_HELPER, X_OK) != 0) return;
     const char *cmd[] = { FW4_TORRENT_HELPER, enable ? "enable" : "disable", NULL };
     if (run(cmd) != 0)
-        fprintf(stderr, LOG_W "не удалось %s выборочное исключение трафика из offload fw4 "
-                        "(правило или включение UCI); проверьте steer diag и несохранённые правки firewall\n",
-                enable ? "настроить" : "снять");
+        log_warn("cannot %s the selective fw4 offload bypass (rule or UCI include); check 'steer diag' and "
+                 "uncommitted firewall changes", enable ? "set up" : "remove");
 }
 
 /* Наличие flowtable само по себе ничего не включает. Проверка должна стоять
@@ -553,12 +552,9 @@ int report_mark_overlap(void) {
         n_said++;
         /* Биты — из базы и ширины поля (STEER_MARK_LOBIT/HIBIT), а не строкой: у сборки под
          * Android поле 22-27, и пересекается оно с 16-23 на двух битах, а не на четырёх. */
-        fprintf(stderr, LOG_W "таблица %s метит пакеты маской 0x00ff0000 (биты 16-23, так "
-                        "работают Tailscale и pbr), а поле ядра steer — биты %d-%d: на битах "
-                        "%d-23 метки пересекаются. Если её правило метит тот же пакет в "
-                        "prerouting после нас, трафик канала уйдёт мимо выхода; если до нас — "
-                        "перестанет действовать её политика на этом пакете\n", table,
-                STEER_MARK_LOBIT, STEER_MARK_HIBIT, STEER_MARK_LOBIT);
+        log_warn("table %s marks packets with mask 0x00ff0000 (bits 16-23, as Tailscale and pbr do), steer uses "
+                 "bits %d-%d: marks overlap on bits %d-23, a policy of either side may stop working", table,
+                 STEER_MARK_LOBIT, STEER_MARK_HIBIT, STEER_MARK_LOBIT);
     }
     chains_free(&said);
     return n_said;
@@ -623,16 +619,14 @@ void report_output_deps(const struct spec *sp) {
         if (!out_has_device(o)) continue;
         struct fwcheck c = fw_check(o->device);
         if (!c.in_firewall)
-            fprintf(stderr, LOG_W "выход %s: фаервол не знает устройства %s — "
-                            "трафик, ушедший туда, не вернётся, пока оно не окажется в зоне\n",
-                    o->name, o->device);
+            log_warn("output %s: firewall does not know device %s, replies will be dropped until it is added to "
+                     "a zone", o->name, o->device);
         else if (!c.masqueraded && !c.steer4 && !out_self_natting(out_for_device(sp, o, o->device)))
-            fprintf(stderr, LOG_W "выход %s: для %s нет правила masquerade/snat — "
-                            "если этому пути нужна подмена адреса, пакеты уйдут с адресами LAN\n",
-                    o->name, o->device);
+            log_warn("output %s: no masquerade/snat rule for %s, packets may leave with LAN addresses", o->name,
+                     o->device);
         if (output_nat6_missing(sp, o, c, &net))
-            fprintf(stderr, LOG_W "выход %s: у %s нет masquerade IPv6%s\n", o->name, o->device,
-                    net.n < 0 ? " — не удалось определить аплинк IPv6 по маршрутам main" : "");
+            log_warn("output %s: %s has no IPv6 masquerade%s", o->name, o->device, net.n < 0 ? " (IPv6 uplink "
+                     "not found in main)" : "");
     }
     free(net.uplinks);
 }

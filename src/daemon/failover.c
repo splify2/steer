@@ -58,13 +58,9 @@
 #include "folat.h"
 #include "urltest.h"
 #include "nftvmap.h"
-
-/* Уровень в журнале приписывается КАЖДОЙ строке — это контракт, по которому управляющий
- * слой (splify2) раскрашивает журнал, и он разбирает именно префикс, а не текст. Базовый
- * движок его не ставил вовсе, хотя контракт обещал: интерфейс из-за этого подписывал все
- * свежие строки про переключение устройств как «от более старого движка». */
-#define LOG_W "steer[warn] failover: "
-#define LOG_I "steer[info] failover: "
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_FAILOVER
 
 /* Таблица и приоритет правила для проб. Далеко от 300+, которые раздаёт реестр:
  * проба обязана быть невидимой для боевой маршрутизации. */
@@ -237,7 +233,7 @@ static int files_xsdev(struct fo_hsrc *s, const char *dev, int *up, int *fresh) 
 }
 
 static const struct fo_hsrc_ops files_hops = {
-    files_state, files_xsdev, "процесс туннеля должен подняться заново через procd",
+    files_state, files_xsdev, "waiting for procd to restart the tunnel process",
 };
 struct fo_hsrc fo_hsrc_files = { &files_hops };
 
@@ -423,11 +419,9 @@ void conntrack_evict(unsigned mark, unsigned mask) {
     const char *probe[] = { "conntrack", "--version", NULL };
     if (run_quiet(probe) == 0 || warned) return;
     warned = 1;
-    fprintf(stderr, LOG_W "снять соединения выхода нечем: ядро не отвечает по ctnetlink (нет "
-                    "модуля nf_conntrack_netlink?), инструмента conntrack тоже нет. Смена "
-                    "маршрута выхода не снимает уже установленные соединения: с включённой "
-                    "выгрузкой потоков (flow_offloading) они продолжат идти прежним путём — "
-                    "поставьте пакет conntrack\n");
+    log_warn("cannot drop connections of an output: no ctnetlink in kernel (nf_conntrack_netlink missing?) and "
+             "no conntrack tool; established connections keep the old path after a switch, install the conntrack "
+             "package");
 }
 
 static void evict_output(const struct output *o) {
@@ -608,8 +602,7 @@ static int route6_required(const struct output *o) {
 
 static int rule6_install(const struct output *o) {
     int rc = rule_ensure_fam(6, o->mark, o->table);
-    if (rc) fprintf(stderr, LOG_W "выход %s: правило IPv6 таблицы %d не подтверждено: %s\n",
-                    o->name, o->table, strerror(rc));
+    if (rc) log_warn("output %s: IPv6 rule for table %d not confirmed: %s", o->name, o->table, strerror(rc));
     return rc;
 }
 
@@ -754,7 +747,7 @@ static int backstop_set_fam(int fam, int table) {
 
 static int backstop_set(int table) {
     int rc = backstop_set_fam(4, table);
-    if (rc) fprintf(stderr, LOG_W "таблица %d: запасной blackhole IPv4 не подтверждён: %s\n", table, strerror(rc));
+    if (rc) log_warn("table %d: IPv4 fallback blackhole not confirmed: %s", table, strerror(rc));
     return rc;
 }
 static void table_prune(int table, const char *dev, int backstop) {
@@ -768,8 +761,8 @@ enum table_bind_result table_bind(const struct output *o, const char *dev) {
     int spare_failed = backstop && backstop_set(o->table);
     int rc = dev ? device_default(4, o->table, dev) : reject_default(4, o->table, 0);
     if (rc != 0) {
-        if (rc == ENODATA && dev) fprintf(stderr, LOG_W "%s: у устройства нет шлюза IPv4 в main\n", dev);
-        if (!dev) fprintf(stderr, LOG_W "таблица %d: основной blackhole IPv4 не подтверждён: %s\n", o->table, strerror(rc));
+        if (rc == ENODATA && dev) log_warn("%s: device has no IPv4 gateway in main", dev);
+        if (!dev) log_warn("table %d: IPv4 blackhole not confirmed: %s", o->table, strerror(rc));
         return TABLE_MAIN_FAILED;
     }
     /* Без on_fail=drop запасной запрет снимается здесь же: режим мог смениться с drop, а
@@ -800,8 +793,7 @@ static int table_bind6(const struct output *o, const char *dev) {
          * другое устройство оставлять нельзя — IPv6 ушёл бы не туда; запрет на его место. */
         rc = reject_default(6, o->table, 0);
         if (!rc)
-            fprintf(stderr, LOG_W "выход %s: маршрут IPv6 в %s не встал — в таблице %d установлен prohibit\n",
-                    o->name, dev, o->table);
+            log_warn("output %s: IPv6 route via %s failed, table %d set to prohibit", o->name, dev, o->table);
         dev = NULL;
     }
     if (rc != 0) return rc;
@@ -813,8 +805,7 @@ int route6_bind(const struct output *o, const char *dev) {
     if (!route6_required(o)) return 0;
     /* Маршрут первым, правило вторым — как у IPv4 (bind_device). */
     int rc = table_bind6(o, dev);
-    if (rc) fprintf(stderr, LOG_W "выход %s: маршруты IPv6 таблицы %d не подтверждены: %s\n",
-                    o->name, o->table, strerror(rc));
+    if (rc) log_warn("output %s: IPv6 routes of table %d not confirmed: %s", o->name, o->table, strerror(rc));
     int rule_rc = rule6_install(o);
     return rule_rc ? rule_rc : rc;
 }
@@ -1086,11 +1077,9 @@ void v6donor_sync(const struct spec *sp) {
     char ps[64];
     v6pfx_str(&want, ps, sizeof(ps));
     if (nfv_ranges6_write(1, nft_table(), V6DONOR_SET, w, wn) != 0)
-        fprintf(stderr, LOG_W "выход %s: префикс хоста %s в набор %s не лёг: %s\n", d->name, ps,
-                V6DONOR_SET, strerror(errno));
+        log_warn("output %s: host prefix %s not added to set %s: %s", d->name, ps, V6DONOR_SET, strerror(errno));
     else
-        fprintf(stderr, LOG_I "выход %s: префикс хоста — %s\n", d->name,
-                wn ? ps : "не найден (у LAN нет адреса из префикса хоста)");
+        log_info("output %s: host prefix %s", d->name, wn ? ps : "not found (LAN has no address from it)");
 }
 
 /* При сверке причину расхождения уже напечатал вызывающий. Первый отказ без
@@ -1125,8 +1114,7 @@ static int apply_failed(const struct output *o, enum fail_action action) {
          * иначе on_fail=drop это обещание только для новых. */
         evict_output(o);
         if (action == FAIL_ENTER && !rc4 && !rc6)
-            fprintf(stderr, LOG_W "выход %s: живых устройств нет, трафик остановлен "
-                            "(on_fail=drop)\n", o->name);
+            log_error("output %s: no live devices, traffic blocked (on_fail=drop)", o->name);
         return rc4 || rc6;
     }
 
@@ -1152,12 +1140,11 @@ static int apply_failed(const struct output *o, enum fail_action action) {
 
     if (action != FAIL_ENTER) return 0;
     if (o->on_fail == FAIL_ZAPRET && !zapret_running())
-        fprintf(stderr, LOG_W "выход %s: живых устройств нет, трафик пущен напрямую, "
-                        "но zapret не запущен — обхода DPI не будет\n", o->name);
+        log_error("output %s: no live devices, traffic goes direct, but zapret is not running: no DPI bypass",
+                  o->name);
     else
-        fprintf(stderr, LOG_W "выход %s: живых устройств нет, трафик пущен напрямую "
-                        "(on_fail=%s)\n", o->name,
-                o->on_fail == FAIL_ZAPRET ? "zapret" : "direct");
+        log_error("output %s: no live devices, traffic goes direct (on_fail=%s)", o->name,
+                  o->on_fail == FAIL_ZAPRET ? "zapret" : "direct");
     return 0;
 }
 
@@ -1210,6 +1197,9 @@ int bind_device(struct output *o, const char *dev) {
     enum table_bind_result rc = table_bind(o, dev);
     int rule_rc = rule_ensure(o->mark, o->table);
     int rc6 = rc != TABLE_MAIN_FAILED ? route6_bind(o, dev) : 0;
+    log_debug("output %s: table %s -> %s, mark 0x%08x: route %s, rule %s, IPv6 %s%s", o->name, tbl, dev, o->mark,
+              rc == TABLE_MAIN_FAILED ? "failed" : "ok", rule_rc ? "failed" : "ok", rc6 ? "failed" : "ok",
+              same ? ", unchanged" : "");
     /* Соединения снимаются ЗДЕСЬ, а не в сторожевом проходе целиком: bind_device зовут,
      * когда маршрут выхода действительно меняется (первая привязка, смена устройства,
      * расхождение состояния), а не каждую минуту. Снимать записи на здоровом тике значило бы
@@ -1239,14 +1229,12 @@ int bind_device(struct output *o, const char *dev) {
          * «нет маршрута», а «ищи дальше», то есть напрямую, куда пакет не пускали. То же
          * решение принято в apply_routing (apply.c) и в apply_failed выше; здесь оно обязано
          * совпадать, иначе один и тот же случай означает в трёх местах разное. */
-        fprintf(stderr, LOG_W "выход %s: не удалось привязать таблицу %s к %s — "
-                        "устройство ещё живо?\n", o->name, tbl, dev);
+        log_warn("output %s: cannot route table %s via %s, is the device still up?", o->name, tbl, dev);
         if (o->on_fail == FAIL_DROP) {
             int rc4 = table_bind(o, NULL);
             rc6 = route6_bind(o, NULL);
             if (!rule_rc && !rc4 && !rc6)
-                fprintf(stderr, LOG_W "выход %s: трафик остановлен до успешной привязки "
-                            "(on_fail=drop)\n", o->name);
+                log_warn("output %s: traffic blocked until the route is set (on_fail=drop)", o->name);
         } else {
             /* direct/zapret: пустая таблица уводит пакет в main, то есть напрямую, — пусть
              * и идёт как обычный, через общий обход. Сброс — потому что замена не прошла и в
@@ -1451,36 +1439,36 @@ int routing_failed_ok(const struct route_facts *f, enum on_fail of) {
  * назвать бедой обещанное поведение. */
 static const char *failed_why(const struct route_facts *f, enum on_fail of) {
     if (of != FAIL_DROP)
-        return f->rule ? "правило fwmark на месте, хотя трафик обещан прямым путём"
-                       : "правило fwmark снято";
-    if (!f->rule) return "правила fwmark нет — помеченный трафик уходил напрямую";
-    if (f->table == TBL_BLACKHOLE) return "запрет на месте";
-    if (f->table == TBL_DEV) return "в таблице default на устройство, которое не отвечает";
-    return "в таблице нет запрета — помеченный трафик уходил напрямую";
+        return f->rule ? "fwmark rule present, but traffic must go direct"
+                       : "fwmark rule removed";
+    if (!f->rule) return "no fwmark rule, marked traffic went direct";
+    if (f->table == TBL_BLACKHOLE) return "blackhole present";
+    if (f->table == TBL_DEV) return "default route points to a dead device";
+    return "no blackhole in the table, marked traffic went direct";
 }
 
 /* Чем именно разошлось — для журнала. Человек по этой строке отличает «правило снесли»
  * от «в таблице остался запрет», а это разные причины с разной историей. */
 static const char *facts_why(const struct route_facts *f, const char *dev) {
     static char buf[128];
-    if (!f->rule) return "правила fwmark нет";
+    if (!f->rule) return "no fwmark rule";
     switch (f->table) {
     case TBL_EMPTY:
-        return f->backstop ? "маршрута в устройство нет — трафик стоял на запасном запрете"
-                           : "таблица пуста — помеченный трафик уходил напрямую";
+        return f->backstop ? "no device route, traffic hit the fallback blackhole"
+                           : "table is empty, marked traffic went direct";
     case TBL_BLACKHOLE:
-        return "в таблице остался запрет (blackhole или prohibit)";
+        return "blackhole or prohibit left in the table";
     case TBL_OTHER:
-        return "default в таблице без устройства";
+        return "default route without a device";
     case TBL_DEV:
         if (dev && strcmp(f->dev, dev)) {
-            snprintf(buf, sizeof(buf), "default ведёт на %s, а не на %s", f->dev, dev);
+            snprintf(buf, sizeof(buf), "default via %s instead of %s", f->dev, dev);
             return buf;
         }
-        snprintf(buf, sizeof(buf), "в таблице default на %s", f->dev);
+        snprintf(buf, sizeof(buf), "default via %s", f->dev);
         return buf;
     }
-    return "состояние не разобрано";
+    return "unknown state";
 }
 
 /* Прочитать состояние ядра: правила (`ip -4 rule show`) и таблицу (`ip -4 route show table N`)
@@ -2159,7 +2147,8 @@ struct fo_run {
     struct spec *sp;
     struct fo_store *st;
     struct fo_hsrc *hs;               /* источник здоровья помощников (fostate.h) */
-    int verbose;
+    int64_t t0;                       /* начало прохода — для DEBUG */
+    int say;                          /* `steer failover` руками: ответ в stdout, у демона его некому читать */
     fo_event_fn ev;
     void *ev_arg;
     fo_done_fn done;
@@ -2240,6 +2229,7 @@ struct fo_run {
         int ti, best, rule, path_error;
         int net;                      /* приговор здоровья — от пробы в сеть (ICMP, TCP), а не от помощника или вида */
         char src[64];
+        int64_t t0;
         struct foprobe *p;
         struct foalive *al;           /* здоровье устройства системы: ICMP и HTTP */
         unsigned mark;                /* проба TCP: метка выхода с KC_TCP_REDIR (0 — через устройство) */
@@ -2255,6 +2245,7 @@ struct fo_run {
         const struct output *ow;
         char dev[32];
         int i, extra, timer_fired, preempted;
+        int64_t t0;
         int64_t deadline;
         struct loop_timer *tm;
         int nl;
@@ -2298,6 +2289,8 @@ static int hp_tcp_take(struct fo_run *r, int ok, int ms) {
         if (ok && ms >= 0 && (r->hp.best < 0 || ms < r->hp.best)) r->hp.best = ms;
         return 0;
     }
+    log_debug("probe %s: TCP %s:%d %s, %d ms", r->hp.dev, PROBE_TARGETS[r->hp.ti], TCP_PROBE_PORT,
+              ok ? "ok" : "failed", ms);
     if (ok) { r->res = 1; r->probe_ok = 1; return 1; }
     return 0;
 }
@@ -2332,6 +2325,7 @@ static void hp_alive_cb(void *arg, int ok) {
     struct fo_run *r = arg;
     r->hp.al = NULL;
     r->res = ok;
+    log_debug("probe %s: %s in %lld ms", r->hp.dev, ok ? "alive" : "no answer", (long long)(loop_now_ms() - r->hp.t0));
     if (ok) r->probe_ok = 1;
     probe_rule_clear(r);
     fo_step(r);
@@ -2367,6 +2361,7 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
     r->hp.best = -1;
     r->hp.net = 0;
     r->hp.path_error = 0;
+    r->hp.t0 = loop_now_ms();
     if (kind == HP_HEALTH && g_health_probe) { r->res = g_health_probe(sp, o, dev); return 0; }
     if (kind == HP_LATENCY) {
         int ms4 = -1, ms6 = -2;
@@ -2377,7 +2372,7 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
         return 0;
     }
     r->res = 0;
-    if (!device_present(dev)) return 0;
+    if (!device_present(dev)) { log_debug("probe %s: device is absent or down", dev); return 0; }
     o = out_for_device(sp, o, dev);
     /* TCP выхода с KC_TCP_REDIR завершает ядро и отдаёт слушателю модуля по метке (R-152) — проба идёт тем
      * же путём, с меткой выхода устройства, а не через TUN. */
@@ -2391,17 +2386,25 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
         struct fo_hstate h = {0};
         r->res = r->hs != &fo_hsrc_files && r->hs->ops->state(r->hs, o->name, &h) == 0 &&
                  h.st == FO_HS_UP && h.watch;
+        log_debug("probe %s: %s by helper verdict", dev, r->res ? "alive" : "down");
         return 0;
     }
     if (out_engine_managed(o)) {
         struct fo_hstate h = { FO_HS_UNKNOWN, 0, 0, 0 };
         if (r->hs->ops->state(r->hs, o->name, &h) == 0 && h.st != FO_HS_UNKNOWN) {
-            if (h.st != FO_HS_UP) return 0;
-            if (h.watch) { r->res = 1; return 0; }
+            if (h.st != FO_HS_UP || h.watch) {
+                r->res = h.st == FO_HS_UP;
+                log_debug("probe %s: helper reports %s", dev, r->res ? "up" : "not up");
+                return 0;
+            }
         }
     }
     const struct kind_ops *k = kind_of(o);
-    if (k->health) { r->res = k->health(sp, o, dev); return 0; }
+    if (k->health) {
+        r->res = k->health(sp, o, dev);
+        log_debug("probe %s: %s by tunnel state (kind check)", dev, r->res ? "alive" : "down");
+        return 0;
+    }
     {
         int up = 0, fresh = 0;
         if (r->hs->ops->xsdev(r->hs, dev, &up, &fresh)) { r->res = fresh ? up : 1; return 0; }
@@ -2412,7 +2415,7 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
     r->hp.path_error = rtnl_device_path(4, dev, &path);
     if (r->hp.path_error) { r->hp.net = 0; return 0; }
     if (g_icmp_probe) { r->res = g_icmp_probe(dev); return 0; }
-    if (!device_src(dev, r->hp.src, sizeof(r->hp.src))) return 0;
+    if (!device_src(dev, r->hp.src, sizeof(r->hp.src))) { log_debug("probe %s: no IPv4 address", dev); return 0; }
     r->hp.path_error = probe_rule_set(r, &path);
     if (r->hp.path_error) { r->hp.net = 0; return 0; }
     int ok = 0;
@@ -2441,6 +2444,7 @@ static void cmd_cb(void *arg, int rc) {
     struct fo_run *r = arg;
     r->rv.sp = NULL;
     r->res = rc;
+    log_debug("%s: interface command finished, code %d", r->rv.dev, rc);
     fo_step(r);
 }
 
@@ -2551,12 +2555,15 @@ static void rv_begin(struct fo_run *r, const struct output *o, const char *dev, 
     if (dev != r->rv.dev) snprintf(r->rv.dev, sizeof(r->rv.dev), "%s", dev);
     r->rv.i = r->rv.extra = r->rv.timer_fired = 0;
     r->rv.nn = 0;
+    r->rv.t0 = loop_now_ms();
     r->s = RV_START;
 }
 
 static void rv_done(struct fo_run *r, int res) {
     rv_nl_close(r);
     loop_timer_stop(r->rv.tm);
+    log_debug("%s: revive %s after %lld ms", r->rv.dev, res ? "succeeded" : "gave no result",
+              (long long)(loop_now_ms() - r->rv.t0));
     r->res = res;
     r->s = r->rv.ret;
 }
@@ -2586,7 +2593,7 @@ static void run_free_arrays(struct fo_run *r) {
     free(r->path_error); free(r->cand); free(r->ms); free(r->ms4); free(r->ms6); free(r->galive);
 }
 
-static struct fo_run *run_new(struct loop *l, struct spec *sp, struct fo_store *st, int verbose,
+static struct fo_run *run_new(struct loop *l, struct spec *sp, struct fo_store *st,
                               fo_event_fn ev, void *ev_arg, fo_done_fn done, void *done_arg) {
     struct fo_run *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
@@ -2619,7 +2626,7 @@ static struct fo_run *run_new(struct loop *l, struct spec *sp, struct fo_store *
     r->sp = sp;
     r->st = st;
     r->hs = &fo_hsrc_files;
-    r->verbose = verbose;
+    r->t0 = loop_now_ms();
     r->ev = ev;
     r->ev_arg = ev_arg;
     r->done = done;
@@ -2659,9 +2666,9 @@ static void run_end(struct fo_run *r, int res) {
     if (done) done(arg, res);
 }
 
-struct fo_run *fo_pass_start(struct loop *l, struct spec *sp, struct fo_store *st, int verbose,
+struct fo_run *fo_pass_start(struct loop *l, struct spec *sp, struct fo_store *st,
                              fo_event_fn ev, void *ev_arg, fo_done_fn done, void *done_arg) {
-    struct fo_run *r = run_new(l, sp, st, verbose, ev, ev_arg, done, done_arg);
+    struct fo_run *r = run_new(l, sp, st, ev, ev_arg, done, done_arg);
     if (!r) return NULL;
     r->s = S_START;
     loop_timer_set(r->kick, 0);
@@ -2808,13 +2815,11 @@ static int doubt_judge(struct fo_run *r, const struct output *o, int up) {
     /* Строка — на перемене причины и на каждом шаге серии (их не больше FAIL_PASSES - 1): выход,
      * чьи адресаты пробы режут ICMP, иначе писал бы одно и то же каждый проход. */
     if (why == DOUBT_STREAK)
-        fprintf(stderr, LOG_W "выход %s: %s не отвечает (%d из %d подряд) — трафик пока не трогаю, "
-                        "проверю ещё раз\n", o->name, dev, d.fails, FAIL_PASSES);
-    else if (why != was || r->verbose)
-        fprintf(stderr, LOG_W "выход %s: %s не отвечает на пробу, но %s — туннель не трогаю\n",
-                o->name, dev,
-                why == DOUBT_RX ? "принимает трафик"
-                                : "у роутера нет пути наружу: молчит провайдер");
+        log_warn("output %s: %s not responding (%d/%d), keeping traffic on it", o->name, dev, d.fails,
+                 FAIL_PASSES);
+    else if (why != was || log_debug_on())
+        log_warn("output %s: %s does not answer probes, but %s; tunnel left alone", o->name, dev,
+                 why == DOUBT_RX ? "it receives traffic" : "the router has no uplink");
     return why;
 }
 
@@ -2843,13 +2848,13 @@ static int restart_protected(const char *dev) {
     struct default_check c = { .dev = dev };
     int rc = rtnl_default_devs(check_default_dev, &c);
     if (rc || c.found) {
-        fprintf(stderr, LOG_W "%s: %s — интерфейс не перезапускаю\n", dev,
-                rc ? "не удалось проверить default в main" : "через устройство идёт default роутера");
+        log_warn("%s: not restarting the interface: %s", dev, rc ? "cannot read default routes in main" : "it "
+                 "carries the router default route");
         return 1;
     }
     struct rtnl_path path;
     if (rtnl_device_path(4, dev, &path) == ENODATA) {
-        fprintf(stderr, LOG_W "%s: у устройства нет шлюза IPv4 — жду маршрут в main\n", dev);
+        log_warn("%s: device has no IPv4 gateway, waiting for a route in main", dev);
         return 1;
     }
     return 0;
@@ -2869,6 +2874,10 @@ static void out_finish(struct fo_run *r) {
     int pending = a->why[0] != '\0';
     const char *was = pending ? a->from : a->dev;
     a->streak = r->new_streak;
+    if (log_debug_on())
+        log_debug("output %s: verdict %s%s%s (was %s%s%s)", o->name, chosen ? chosen : "down",
+                  r->held ? ", held in doubt" : "", r->via_down ? ", via is down" : "", was[0] ? was : "unset",
+                  pending ? ", pending " : "", pending ? a->why : "");
     r->alive[r->i] = !chosen ? ALIVE_NO : r->held ? ALIVE_HELD : ALIVE_YES;
     /* Группа v2: выбранный член — в событие и в запись groups. */
     const char *member = NULL;
@@ -2883,9 +2892,8 @@ static void out_finish(struct fo_run *r) {
     /* Причину назвать надо: иначе «живых устройств нет» стоит у выхода, чьё устройство на
      * месте и чья проба, спроси её, ответила бы «да». Строка — на переходе в отказ (как и
      * объявление apply_failed) или при -v, а не на каждом проходе. */
-    if (r->via_down && (r->verbose || strcmp(was, "-") != 0))
-        fprintf(stderr, LOG_W "выход %s: идёт через %s, а тот не работает — выход "
-                        "считается нерабочим\n", o->name, r->via->name);
+    if (r->via_down && (log_debug_on() || strcmp(was, "-") != 0))
+        log_warn("output %s: runs via %s, which is down; output is down too", o->name, r->via->name);
 
     int pin_map = r->named && gcf->pick != PICK_BALANCE;
     int transition = pending || strcmp(was, chosen ? chosen : "-");
@@ -2907,14 +2915,10 @@ static void out_finish(struct fo_run *r) {
                  * привязку по незнанию хуже, чем не заметить поломку — та лечится
                  * следующим проходом, а провал трафика уже случится. Строка на проход
                  * при -v: молча гадать тоже нельзя. */
-                if (r->verbose)
-                    fprintf(stderr, LOG_W "%s: состояние маршрутизации не прочитать "
-                                    "— ничего не меняю\n", o->name);
+                log_debug("output %s: routing state unreadable, nothing changed", o->name);
             } else if (!device_route_ok(&f, 4, chosen)) {
-                fprintf(stderr, LOG_W "выход %s: %s %s, но маршрутизация "
-                                "разъехалась (%s) — возвращаю маршрут\n",
-                        o->name, chosen, r->held ? "на месте" : "отвечает",
-                        facts_why(&f, chosen));
+                log_warn("output %s: %s is %s, but routing differs (%s); restoring the route", o->name, chosen,
+                         r->held ? "present" : "alive", facts_why(&f, chosen));
                 bound = !bind_device(o, chosen);
                 r->changed = 1;
             } else {
@@ -2928,17 +2932,16 @@ static void out_finish(struct fo_run *r) {
                 if (out_route6(o)) {
                     struct route_facts f6 = route6_facts_read(o);
                     if (f6.known && !device_route_ok(&f6, 6, chosen)) {
-                        fprintf(stderr, LOG_W "выход %s: маршрутизация IPv6 разъехалась (%s) — "
-                                        "возвращаю маршрут\n",
-                                o->name, facts_why(&f6, chosen));
+                        log_warn("output %s: IPv6 routing differs (%s); restoring the route", o->name,
+                                 facts_why(&f6, chosen));
                         if (route6_bind(o, chosen)) bound = 0;
                         r->changed = 1;
                     } else if (f6.known && !f6.backstop) {
                         if (backstop_set_fam(6, o->table)) bound = 0;
                     }
                 }
-                if (r->verbose && !r->held)
-                    fprintf(stderr, LOG_I "%s: %s работает\n", o->name, chosen);
+                if (!r->held)
+                    log_debug("output %s: %s alive", o->name, chosen);
             }
         }
         /* Маршрут подтверждает устройство, карта — члена. Смена только члена не
@@ -2972,9 +2975,12 @@ static void out_finish(struct fo_run *r) {
                 if (transition) transition_pending(a, why);
             } else {
                 if (strcmp(was, chosen) || member_changed) {
-                    printf("steer: выход %s -> %s%s\n", o->name, chosen,
+                    if (r->say)
+                        printf("steer: выход %s -> %s%s\n", o->name, chosen,
                            had ? " (переключение)" : "");
                     r->changed = 1;
+                    log_info("output %s: switched %s -> %s (%s%s%s)", o->name, had ? was : "none", chosen, why,
+                             member ? ", member " : "", member ? member : "");
                     fo_emit(r->ev, r->ev_arg, FO_EV_SWITCHED, o,
                             had ? was : NULL, chosen, why, member);
                 }
@@ -3010,24 +3016,18 @@ static void out_finish(struct fo_run *r) {
                 /* То же, что в живой ветке: по незнанию не трогаем. Здесь цена ошибки
                  * даже выше — apply_failed при on_fail=drop останавливает трафик, и
                  * сделать это «на всякий случай» значило бы уронить работающий выход. */
-                if (r->verbose)
-                    fprintf(stderr, LOG_W "%s: состояние маршрутизации не прочитать "
-                                    "— ничего не меняю\n", o->name);
+                log_debug("output %s: routing state unreadable, nothing changed", o->name);
             } else if (!routing_failed_ok(&f, o->on_fail)) {
-                fprintf(stderr, LOG_W "выход %s: живых устройств по-прежнему нет, а "
-                                "маршрутизация разъехалась (%s) — возвращаю "
-                                "on_fail=%s\n",
-                        o->name, failed_why(&f, o->on_fail), on_fail_name(o->on_fail));
+                log_warn("output %s: still no live devices and routing differs (%s); restoring on_fail=%s",
+                         o->name, failed_why(&f, o->on_fail), on_fail_name(o->on_fail));
                 apply_failed(o, FAIL_REPAIR);
                 r->changed = 1;
             } else if (out_route6(o)) {
                 /* IPv4 в порядке — сверить IPv6 тем же правилом отказа. */
                 struct route_facts f6 = route6_facts_read(o);
                 if (f6.known && !routing_failed_ok(&f6, o->on_fail)) {
-                    fprintf(stderr, LOG_W "выход %s: живых устройств по-прежнему нет, а "
-                                    "маршрутизация IPv6 разъехалась (%s) — возвращаю "
-                                    "on_fail=%s\n",
-                            o->name, failed_why(&f6, o->on_fail), on_fail_name(o->on_fail));
+                    log_warn("output %s: still no live devices and IPv6 routing differs (%s); restoring "
+                             "on_fail=%s", o->name, failed_why(&f6, o->on_fail), on_fail_name(o->on_fail));
                     apply_failed(o, FAIL_REPAIR);
                     r->changed = 1;
                 }
@@ -3048,7 +3048,7 @@ static void out_finish(struct fo_run *r) {
         for (size_t k = 0; k < r->cand_n; k++)
             if (r->galive[k])
                 l += (size_t)snprintf(al + l, alc - l, "%s%s", l ? "," : "", r->cand[k]->name);
-        fprintf(stderr, LOG_I "выход %s: раздача по членам — %s\n", o->name, al[0] ? al : "никого");
+        log_info("output %s: balancing over %s", o->name, al[0] ? al : "no members");
         r->changed = 1;
         if (r->ev) {
             struct fo_event e = { .kind = FO_EV_BALANCE, .out = o->name, .alive = al,
@@ -3092,6 +3092,7 @@ static void fo_step(struct fo_run *r) {
             exit_views_free(r->views,r->n_out);
             r->views = exit_country_views(sp);
             r->ord_n = fog_order(sp, r->ord);
+            log_debug("pass start: %zu outputs", r->ord_n);
             for (size_t i = 0; i < r->n_out; i++) {
                 r->grp_cur[i] = -1;
                 free(r->grp_alive[i]);
@@ -3114,6 +3115,7 @@ static void fo_step(struct fo_run *r) {
              * них выбрал. */
             r->via = out_over(sp, o);
             r->via_down = r->via && !r->alive[r->via - sp->out];
+            if (o->unavail) log_debug("output %s: unavailable, not probed", o->name);
             fo_active_read(r->st, o->name, &r->active[r->i]);
             r->cand_n = out_members_n(sp, o);
             for (size_t k = 0; k < r->cand_n; k++) r->cand[k] = out_member(sp, o, k);
@@ -3160,11 +3162,11 @@ static void fo_step(struct fo_run *r) {
             if ((int)r->k == r->cur) r->cur_net = r->hp.net;
             if (!r->named) r->path_error[r->k] = r->hp.path_error;
             if (r->path_error[r->k]) {
-                if (r->verbose || strcmp(r->active[r->i].dev, "-"))
-                    fprintf(stderr, LOG_W "%s: %s: %s\n", o->name, r->cand[r->k]->device,
-                            r->hp.path_error == ENODATA ? "у устройства нет шлюза IPv4 в main" : strerror(r->hp.path_error));
-            } else if (r->verbose)
-                fprintf(stderr, LOG_W "%s: %s не отвечает\n", o->name, r->cand[r->k]->device);
+                if (log_debug_on() || strcmp(r->active[r->i].dev, "-"))
+                    log_warn("output %s: %s: %s", o->name, r->cand[r->k]->device, r->hp.path_error == ENODATA ?
+                             "device has no IPv4 gateway in main" : strerror(r->hp.path_error));
+            } else
+                log_debug("output %s: %s not responding", o->name, r->cand[r->k]->device);
             r->k++;
             r->s = S_SCAN;
             continue;
@@ -3210,6 +3212,8 @@ static void fo_step(struct fo_run *r) {
             int pin = g && r->named && g->pick != PICK_BALANCE ? fog_manual_pick(sp,r->st,o) : -1;
             if (g && r->named && (g->pick == PICK_MANUAL || g->pick == PICK_BALANCE || (pin >= 0 && r->galive[pin]))) {
                 int k = fog_pick_known(sp, r->st, o, r->galive, r->cur);
+                log_debug("group %s: pick %s%s -> %s", o->name, group_pick_name(g->pick), pin >= 0 ? " (pinned)" : "",
+                          k >= 0 && (size_t)k < r->cand_n ? r->cand[k]->name : "none alive");
                 if (k >= 0 && (size_t)k < r->cand_n) {
                     r->chosen = r->cand[k]->device;
                     r->pk = k;
@@ -3244,9 +3248,7 @@ static void fo_step(struct fo_run *r) {
                 if (stale && fog_idle(sp, o, fog_idle_limit(o), r->traffic, r->traffic_arg)) {
                     stale = 0;
                     r->lat_idle = 1;
-                    if (r->verbose)
-                        fprintf(stderr, LOG_I "%s: трафика через группу нет — замер отложен\n",
-                                o->name);
+                    log_debug("group %s: no traffic, latency test postponed", o->name);
                 }
                 /* Меряем ВСЕХ, включая тех, что ниже first_h: смысл режима ровно в том, чтобы
                  * узнать про них. У группы v2 — всех живых: мёртвому член замер не нужен, его
@@ -3293,6 +3295,8 @@ static void fo_step(struct fo_run *r) {
         case S_LAT_M_R:
             r->ms4[r->k] = r->res < 0 ? -1 : r->res;
             r->ms6[r->k] = r->hp.ms6;
+            log_debug("group %s: latency of %s: IPv4 %d ms, IPv6 %d ms (-1 failed, -2 not tested)", o->name,
+                      r->cand[r->k]->name[0] ? r->cand[r->k]->name : r->cand[r->k]->device, r->ms4[r->k], r->ms6[r->k]);
             r->k++;
             r->s = S_LAT_M;
             continue;
@@ -3314,18 +3318,16 @@ static void fo_step(struct fo_run *r) {
                  * «замера нет»: решает первый живой, и говорить о замере нечего. */
                 if (!r->lat_dropped && !r->lat_idle) {
                     if (fog_lat_note(o->name, 1))
-                        fprintf(stderr, LOG_W "группа %s: ни у одного живого члена нет замера "
-                                        "задержки — выбор по порядку (первый живой), пока замер не "
-                                        "удастся\n", o->name);
-                    else if (r->verbose)
-                        fprintf(stderr, LOG_W "%s: задержку измерить не удалось ни у одного "
-                                        "устройства — выбираю по порядку\n", o->name);
+                        log_warn("group %s: no latency result for any live member, using list order until a test "
+                                 "succeeds", o->name);
+                    else
+                        log_debug("group %s: no latency result for any member, using list order", o->name);
                 }
                 r->s = S_HYST;
                 continue;
             }
             if (!r->lat_dropped && !r->lat_idle && fog_lat_note(o->name, 0))
-                fprintf(stderr, LOG_I "группа %s: замеры снова есть — выбор по задержке\n", o->name);
+                log_info("group %s: latency results are back, choosing by latency", o->name);
             r->best = best;
             r->pick = pick;
             if (pick < 0) { r->s = S_HYST; continue; }
@@ -3357,6 +3359,8 @@ static void fo_step(struct fo_run *r) {
                  * живой по порядку» (S_HYST): тот мог быть заметно медленнее, и группа сидела бы
                  * на нём до следующего круга замера. Каждый отброшенный выходит из выбора, так что
                  * круг конечен; не осталось никого — S_LAT_C отдаёт выбор порядку. */
+                log_debug("group %s: %s is fastest but not responding, trying the next one", o->name,
+                          r->cand[r->pick]->device);
                 r->ms[r->pick] = -1;
                 r->lat_dropped++;
                 r->s = S_LAT_C;
@@ -3370,10 +3374,8 @@ static void fo_step(struct fo_run *r) {
                 int dead = r->cur_dead || (r->named && r->cur >= 0 && !r->galive[r->cur]);
                 r->by_latency = !dead;
                 if (dead) r->cur_dead = 1;
-                if (r->verbose)
-                    fprintf(stderr, LOG_I "%s: по замеру выбран %s (%d мс, лучший %d, "
-                                    "допуск %d)\n",
-                            o->name, r->cand[r->pick]->device, r->ms[r->pick], r->best, r->tol);
+                log_debug("group %s: chose %s by latency (%d ms, best %d, tolerance %d)", o->name,
+                              r->cand[r->pick]->device, r->ms[r->pick], r->best, r->tol);
             }
             r->s = S_HYST;
             continue;
@@ -3404,6 +3406,9 @@ static void fo_step(struct fo_run *r) {
                                      &r->new_streak);
             r->chosen = r->cand[k]->device;
             r->pk = k;
+            log_debug("output %s: %s is preferred and alive, current %s %s, streak %d/%d -> %s", o->name,
+                      r->cand[r->first_h]->device, r->cand[r->cur]->device, r->res ? "alive" : "dead",
+                      r->new_streak, failover_hyst(), r->chosen);
             if (!r->res) r->cur_dead = 1;
             r->s = S_REV0;
             continue;
@@ -3431,9 +3436,7 @@ static void fo_step(struct fo_run *r) {
                  * отказ (или остаётся в нём), а отметка перезапуска не тратится — она нужна
                  * тому проходу, который застанет провайдера вернувшимся. */
                 if (!up) {
-                    if (r->verbose)
-                        fprintf(stderr, LOG_I "%s: у роутера нет пути наружу — оживление "
-                                        "отложено\n", o->name);
+                    log_debug("output %s: router has no uplink, revive postponed", o->name);
                     r->s = S_FIN;
                     continue;
                 }
@@ -3467,6 +3470,8 @@ static void fo_step(struct fo_run *r) {
             if (r->res) {
                 r->chosen = r->cand[r->k]->device;
                 r->pk = (int)r->k;
+                log_info("output %s: %s is back after %lld ms", o->name, r->chosen,
+                         (long long)(loop_now_ms() - r->rv.t0));
                 fo_emit(r->ev, r->ev_arg, FO_EV_REVIVED, o, NULL, r->chosen, NULL, NULL);
                 r->s = S_FIN;
                 continue;
@@ -3504,7 +3509,9 @@ static void fo_step(struct fo_run *r) {
              * донором — ничего, два чтения netlink и getifaddrs — иначе). */
             v6donor_sync(sp);
             upstream_learn(r);
-            if (!r->changed && r->verbose) fprintf(stderr, LOG_I "изменений нет\n");
+            if (!r->changed) log_debug("no changes");
+            log_debug("pass done in %lld ms%s%s%s", (long long)(loop_now_ms() - r->t0), r->changed ? ", changed" : "",
+                      r->retry ? ", retry soon" : "", r->rev_wanted ? ", revive next" : "");
             /* Строки о переключении — в stdout: у долгоживущего процесса он буферизован, а
              * читают его журнал сервиса и стенды — сразу после прохода. */
             fflush(stdout);
@@ -3537,15 +3544,13 @@ static void fo_step(struct fo_run *r) {
             enum fo_hs async = rv_async(r, ro, dev);
             if (async) {
                 if (async == FO_HS_DOWN)
-                    fprintf(stderr, LOG_W "%s: узел не отвечает — клиент ищет узел сам; жду его "
-                                    "сообщения\n", dev);
+                    log_warn("%s: node not responding, client is looking for another one", dev);
                 rv_done(r, 0);
                 continue;
             }
             if (restart_protected(dev)) { rv_done(r, 0); continue; }
             if (!restart_allowed(r->st, dev)) {
-                if (r->verbose)
-                    fprintf(stderr, LOG_I "%s: перезапуск был недавно, пропускаю\n", dev);
+                log_debug("%s: restarted recently, skipping", dev);
                 rv_done(r, 0);
                 continue;
             }
@@ -3567,8 +3572,7 @@ static void fo_step(struct fo_run *r) {
             struct fo_hstate hst = { FO_HS_UNKNOWN, 0, 0, 0 };
             int hknown = out_engine_managed(ow) && r->hs->ops->state(r->hs, ow->name, &hst) == 0;
             if (!hknown && r->hs->ops->xsdev(r->hs, dev, NULL, NULL)) {
-                fprintf(stderr, LOG_W "%s: не отвечает — клиента туннеля поднимет заново "
-                                "служба сети; жду\n", dev);
+                log_warn("%s: not responding, waiting for netifd to restart the tunnel client", dev);
                 r->s = RV_WAIT_INIT;
                 continue;
             }
@@ -3615,13 +3619,12 @@ static void fo_step(struct fo_run *r) {
                  * из записи клиента или из памяти демона, — решает источник здоровья
                  * (fostate.h); сам вывод один. */
                 if (hknown && hst.st == FO_HS_NONODE) {
-                    fprintf(stderr, LOG_W "%s: выбран узел %d, а пригодных в подписке %d — сам "
-                                    "не поднимется, поправьте номер узла\n", dev, hst.node,
-                            hst.total);
+                    log_error("%s: node %d is selected, but the subscription has %d usable nodes; fix the node "
+                              "number", dev, hst.node, hst.total);
                     rv_done(r, 0);
                     continue;
                 }
-                fprintf(stderr, LOG_W "%s: не отвечает — %s; жду\n", dev, r->hs->ops->respawn);
+                log_warn("%s: not responding, %s", dev, r->hs->ops->respawn);
                 r->s = RV_WAIT_INIT;
                 continue;
             }
@@ -3630,11 +3633,11 @@ static void fo_step(struct fo_run *r) {
              * отсюда нечем. Дело сторожа то же, что у выходов, чьё устройство заводит движок:
              * сказать и подождать, не оживёт ли. */
             if (!plat()->netifd) {
-                fprintf(stderr, LOG_W "%s: не отвечает — жду, не поднимется ли\n", dev);
+                log_warn("%s: not responding, waiting for it to come back", dev);
                 r->s = RV_WAIT_INIT;
                 continue;
             }
-            fprintf(stderr, LOG_W "%s: не отвечает — перезапускаю интерфейс\n", dev);
+            log_warn("%s: not responding, restarting the interface", dev);
             r->s = RV_DOWN;
             continue;
         }
@@ -3642,6 +3645,7 @@ static void fo_step(struct fo_run *r) {
         case RV_DOWN: {
             if (restart_protected(r->rv.dev)) { rv_done(r, 0); continue; }
             const char *down[] = { "ifdown", r->rv.dev, NULL };
+            log_debug("%s: running ifdown", r->rv.dev);
             r->s = RV_DOWN_R;
             if (cmd_start(r, down, IF_CMD_MAX_MS)) return;
             continue;
@@ -3649,6 +3653,7 @@ static void fo_step(struct fo_run *r) {
 
         case RV_DOWN_R: {
             const char *up[] = { "ifup", r->rv.dev, NULL };
+            log_debug("%s: running ifup", r->rv.dev);
             r->s = RV_UP_R;
             if (cmd_start(r, up, IF_CMD_MAX_MS)) return;
             continue;
@@ -3761,7 +3766,7 @@ static void sync_sig(struct loop *l, int sig, void *arg) {
     _exit(128 + sig);
 }
 
-static int run_sync(enum fo_state first, struct spec *sp, struct fo_store *st, int verbose,
+static int run_sync(enum fo_state first, struct spec *sp, struct fo_store *st,
                     fo_event_fn ev, void *ev_arg, const struct output *o, const char *dev,
                     int fail) {
     /* loop_new блокирует сигналы цикла в процессе — вернуть маску, как была: вне прохода
@@ -3770,17 +3775,18 @@ static int run_sync(enum fo_state first, struct spec *sp, struct fo_store *st, i
     sigprocmask(SIG_SETMASK, NULL, &old);
     struct loop *l = loop_new();
     if (!l) {
-        fprintf(stderr, LOG_W "цикл событий не завёлся: %s\n", strerror(errno));
+        log_error("event loop failed: %s", strerror(errno));
         sigprocmask(SIG_SETMASK, &old, NULL);
         return fail;
     }
     struct fo_sync s = { l, NULL, fail };
     loop_signal(l, SIGTERM, sync_sig, &s);
     loop_signal(l, SIGINT, sync_sig, &s);
-    struct fo_run *r = run_new(l, sp, st, verbose, ev, ev_arg, sync_done, &s);
+    struct fo_run *r = run_new(l, sp, st, ev, ev_arg, sync_done, &s);
     if (r) {
         s.r = r;
         r->s = first;
+        r->say = 1;
         r->rv.o = o;
         if (dev) snprintf(r->rv.dev, sizeof(r->rv.dev), "%s", dev);
         loop_timer_set(r->kick, 0);
@@ -3792,17 +3798,17 @@ static int run_sync(enum fo_state first, struct spec *sp, struct fo_store *st, i
     return s.res;
 }
 
-int failover_pass(struct spec *sp, struct fo_store *st, int verbose, fo_event_fn ev, void *arg) {
-    run_sync(S_START, sp, st, verbose, ev, arg, NULL, NULL, 0);
+int failover_pass(struct spec *sp, struct fo_store *st, fo_event_fn ev, void *arg) {
+    run_sync(S_START, sp, st, ev, arg, NULL, NULL, 0);
     return 0;
 }
 
 int device_healthy_for(const struct spec *sp, const struct output *o, const char *dev) {
-    return run_sync(S_PROBE_ONLY, (struct spec *)sp, &fo_store_files, 0, NULL, NULL, o, dev, 0);
+    return run_sync(S_PROBE_ONLY, (struct spec *)sp, &fo_store_files, NULL, NULL, o, dev, 0);
 }
 
-int revive(const struct spec *sp, const struct output *o, const char *dev, int verbose) {
-    return run_sync(S_REVIVE_ONLY, (struct spec *)sp, &fo_store_files, verbose, NULL, NULL, o,
+int revive(const struct spec *sp, const struct output *o, const char *dev) {
+    return run_sync(S_REVIVE_ONLY, (struct spec *)sp, &fo_store_files, NULL, NULL, o,
                     dev, 0);
 }
 
@@ -3819,5 +3825,7 @@ int cmd_failover(const char *spec, int verbose) {
     if (load_spec(spec, &cfg, &e) < 0) err_die(&e);
     if (registry_assign(&cfg, &e) < 0) err_die(&e);
     tcp_redir_learn(&cfg);
-    return failover_pass(&cfg, &fo_store_files, verbose, NULL, NULL);
+    char bad[8];
+    if (verbose) log_set("info debug:failover", bad, sizeof(bad));      /* -v: рассказать про каждую проверку */
+    return failover_pass(&cfg, &fo_store_files, NULL, NULL);
 }

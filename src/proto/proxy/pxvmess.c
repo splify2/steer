@@ -17,6 +17,9 @@
 #include "pxwire.h"
 #include "stack.h"
 #include "scrypto.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PROXY
 
 #define VM_REQ_LEN (16 + 18 + 8 + 61 + 16)   /* заголовок запроса целиком (vm_build_request) */
 #define VM_CHUNK 0x3FEF                 /* нагрузки в куске: < 0x3FFF - 16 */
@@ -209,8 +212,8 @@ static size_t vm_build_request(const struct px_node *n, struct vmess_sess *s,
 /* Сменить ключ внутри потока нельзя. До закрытия стеком не пускаем данные в обе стороны. */
 static void vm_exhaust(struct vmess_sess *s, const char *direction) {
     s->exhausted = 1;
-    fprintf(stderr, "steer[warn]: vmess: превышен предел %u записей тела %s — "
-            "соединение закрыто во избежание повтора nonce\n", VM_CHUNK_LIMIT, direction);
+    log_warn("vmess: limit of %u body records %s is reached, connection closed so that a nonce is never reused",
+             VM_CHUNK_LIMIT, direction);
 }
 
 /* Один кусок тела в out. nonce = счётчик(2 BE) ‖ IV[2:12], длина XOR маска SHAKE. */
@@ -259,7 +262,7 @@ static int vm_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     }
     /* Проверяем всю пачку до первой записи в транспорт. */
     if (chunks > VM_CHUNK_LIMIT - s->send_count) {
-        vm_exhaust(s, "запроса");
+        vm_exhaust(s, "of the request");
         return SEND_FATAL;
     }
     if (total) {
@@ -333,7 +336,7 @@ static int vm_deliver(const void *ctx, void *sess, int udp, const unsigned char 
     while (len) {
         /* Следующий кусок может начаться в том же чтении, что и последний разрешённый. */
         if (s->recv_count == VM_CHUNK_LIMIT) {
-            vm_exhaust(s, "ответа");
+            vm_exhaust(s, "of the answer");
             return -1;
         }
         size_t need = s->want - s->acc_n;

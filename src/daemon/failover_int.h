@@ -86,7 +86,7 @@ struct fo_active_record {
     int streak;
 };
 void fo_active_read(struct fo_store *st, const char *out, struct fo_active_record *a);
-int revive(const struct spec *sp, const struct output *o, const char *dev, int verbose);
+int revive(const struct spec *sp, const struct output *o, const char *dev);
 void cleanup_probe_rule(void);
 int device_healthy_for(const struct spec *sp, const struct output *o, const char *dev);
 /* Швы здоровья/задержки: NULL в бою, стенд подставляет свою пробу — см. hp_start в

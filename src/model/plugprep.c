@@ -53,6 +53,9 @@
 #include "ynode.h"
 #include "v2.h"
 #include "plugalloc.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_PLUGIN
 
 extern void steer_sha256(const unsigned char *in, size_t n, unsigned char out[32]) __attribute__((weak));
 
@@ -371,6 +374,7 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
             for (int fd = 3; fd < mx; fd++) close(fd);
         }
         signal(SIGPIPE, SIG_DFL);
+        unsetenv("STEER_LOG_REPLY");    /* stderr хука — его ответ нам, журнал он пишет сам */
         plugin_env_set(pl, p);
         execv(p->prog, av);
         fprintf(stderr, "не запустить %s: %s\n", p->prog, strerror(errno));
@@ -474,10 +478,21 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     if (have_key) {
         snprintf(cfile, sizeof(cfile), "%s/%s/%s.json", cdir, pl->id, ck);
         char *hit = slurp(cfile, NULL);
-        if (hit) { *stdout_txt = hit; return 0; }
+        if (hit) {
+            log_debug("%s: hook %s%s%s: unchanged, answer from cache", pl->id, label, out_name ? " for " : "", out_name ? out_name : "");
+            *stdout_txt = hit;
+            return 0;
+        }
     }
     struct hrun r;
-    if (hook_exec(pl, p, out_name, in, p->timeout_s ? p->timeout_s : dflt_timeout, &r, e) != 0) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int hrc = hook_exec(pl, p, out_name, in, p->timeout_s ? p->timeout_s : dflt_timeout, &r, e);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    log_debug("%s: hook %s%s%s: %s, code %d, %lld ms", pl->id, label, out_name ? " for " : "", out_name ? out_name : "",
+              hrc ? "not run" : r.timeout ? "timed out" : "done", hrc ? -1 : r.code,
+              (long long)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    if (hrc != 0) {
         hrun_free(&r);
         return -1;
     }
@@ -658,7 +673,13 @@ static void warn_collect(struct prep *p, const struct plugin *pl, const char *ou
     for (size_t i = 0; w && w->kind == YN_SEQ && i < w->len; i++) {
         const char *s = scalar_of(ynode_at(w, i));
         if (!s) continue;
-        fprintf(stderr, "steer[warn] плагин %s: %s%s%s\n", pl->id, out_name ? out_name : "", out_name ? ": " : "", s);
+        char rp[PATH_MAX + 100], alt[PATH_MAX + 160];
+        prepared_path(rp, sizeof(rp), "*", ".report.json");
+        snprintf(alt, sizeof(alt), "the plugin returned a warning, its text is in %s", rp);
+        const char *t = log_ascii(s, alt);
+        log_warn("%s: %s%s%s", pl->id, out_name ? out_name : "", out_name ? ": " : "", t);
+        if (t != s && log_answer())     /* слова плагина — ответ человеку, а не строка журнала */
+            fprintf(stderr, "steer: плагин %s: %s%s%s\n", pl->id, out_name ? out_name : "", out_name ? ": " : "", s);
         if (p->rep_warn.n) sb_str(&p->rep_warn, ",");
         sb_json(&p->rep_warn, s);
     }

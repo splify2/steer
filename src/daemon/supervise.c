@@ -13,6 +13,9 @@
 #include "registry.h"
 #include "daemon.h"
 #include "helpers.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_SUPERVISE
 
 
 /* ---- supervise: помощники выходов одним сервисом -------------------------------------
@@ -178,7 +181,7 @@ int cmd_supervise(const char *spec) {
         hs.n = fn0;
         free(first);
     }
-    if (!hs.n) fprintf(stderr, "steer[info] supervise: выходов со своим процессом в спеке нет\n");
+    if (!hs.n) log_debug("no outputs need a helper process");
 
     for (;;) {
         long wait = helpers_due(&hs, sup_start, &run);
@@ -200,7 +203,7 @@ int cmd_supervise(const char *spec) {
             size_t fn = 0;
             struct helper *fresh = NULL;
             if (sup_list(spec, &fresh, &fn) != 0) {
-                fprintf(stderr, "steer[warn] supervise: спека не разобралась — состав прежний\n");
+                log_warn("spec not loaded, keeping current helpers");
                 continue;
             }
             helpers_merge(&hs, fresh, fn);

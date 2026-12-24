@@ -44,6 +44,7 @@
 #include "roots.h"
 #include "urltls.h"
 #include "sockmark.h"
+#include "tlswhy.h"
 
 #ifndef STEER_VERSION
 #define STEER_VERSION "dev"
@@ -105,21 +106,6 @@ static int status_ok(const unsigned char *b, size_t n) {
     return code == 204 || code == 200;
 }
 
-/* Длина s до конца последнего ЦЕЛОГО символа UTF-8: недобитый хвост (ведущий байт без всех
- * продолжений) отбрасывается. Причину проверки сертификата (tls13_verify_reason) обрезает буфер
- * tls13.c в 96 байт — у двух самых длинных фраз это посреди буквы (R-120, I-236), и недобитый байт
- * в журнале выглядит как «…на это и�». Буфер — защищённый путь, его правит владелец; здесь не
- * пропускаем в журнал половину буквы. */
-static size_t utf8_whole(const char *s, size_t n) {
-    size_t i = n;
-    while (i > 0 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;   /* продолжения в хвосте */
-    if (i == 0) return 0;
-    unsigned char lead = (unsigned char)s[i - 1];
-    size_t have = n - (i - 1);                                       /* байт хвостового символа */
-    size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
-    return have < need ? i - 1 : n;
-}
-
 /* Весь замер — в потоке. Итог: мс или -1; при -1 в why — почему (одна строка). */
 #define WHY(...) snprintf(why, wn, __VA_ARGS__)
 static int measure(const struct urltls_work *w, char *why, size_t wn) {
@@ -130,33 +116,33 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) { WHY("socket: %s", strerror(errno)); return -1; }
     if (steer_sock_mark(fd, w->mark) != 0) {
-        WHY("метка члена не поставилась: %s", strerror(errno));
+        WHY("cannot set the mark: %s", strerror(errno));
         goto fail;
     }
     if (!w->mark && w->dev[0] &&
         setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, w->dev, (socklen_t)strlen(w->dev) + 1) != 0) {
-        WHY("привязка к устройству %s: %s", w->dev, strerror(errno));
+        WHY("bind to device %s: %s", w->dev, strerror(errno));
         goto fail;
     }
     socklen_t dl = v6 ? (socklen_t)sizeof(struct sockaddr_in6) : (socklen_t)sizeof(struct sockaddr_in);
     if (connect(fd, (const struct sockaddr *)&w->dst, dl) != 0) {
-        if (errno != EINPROGRESS) { WHY("соединение: %s", strerror(errno)); goto fail; }
+        if (errno != EINPROGRESS) { WHY("connect: %s", strerror(errno)); goto fail; }
         struct pollfd p = { fd, POLLOUT, 0 };
         int pr;
         do {
             int64_t left = deadline - steer_mono_ms();
             pr = left > 0 ? poll(&p, 1, (int)left) : 0;
         } while (pr < 0 && errno == EINTR);
-        if (pr <= 0) { WHY("соединение не установилось за срок"); goto fail; }
+        if (pr <= 0) { WHY("connect timed out"); goto fail; }
         int err = 0;
         socklen_t el = sizeof(err);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err) {
-            WHY("соединение: %s", strerror(err ? err : errno));
+            WHY("connect: %s", strerror(err ? err : errno));
             goto fail;
         }
     }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
-    if (set_timeo(fd, deadline)) { WHY("срок вышел до рукопожатия TLS"); goto fail; }
+    if (set_timeo(fd, deadline)) { WHY("timed out before the TLS handshake"); goto fail; }
 
     /* В ALPN — только http/1.1 (alpn_http11): с обычной парой «h2, http/1.1» сервер вправе выбрать h2,
      * и Google и Cloudflare его выбирают (www.google.com, cp.cloudflare.com, www.cloudflare.com —
@@ -169,13 +155,13 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     unsigned char hello[2048];
     size_t hello_n = 0;
     if (reality_build_hello_carry(&cfg, &rst, &car, hello, sizeof(hello), &hello_n) != 0) {
-        WHY("ClientHello не собрался");
+        WHY("cannot build ClientHello");
         goto fail;
     }
-    if (write_all(fd, hello, hello_n) != 0) { WHY("ClientHello не отправился: %s", strerror(errno)); goto fail; }
+    if (write_all(fd, hello, hello_n) != 0) { WHY("ClientHello not sent: %s", strerror(errno)); goto fail; }
 
     struct tls13 *t = calloc(1, sizeof(*t));
-    if (!t) { WHY("нет памяти"); goto fail; }
+    if (!t) { WHY("out of memory"); goto fail; }
     struct tls13_auth auth = { .host = w->host, .roots = tls_cert_roots() };
     int res = -1;
     int hrc = tls13_handshake_auth(t, fd, hello, hello_n, rst.priv, &auth);
@@ -186,17 +172,17 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
          * узел с другим сертификатом. Причину называет сама проверка (tls13_verify_reason). */
         if (hrc == TLS13_ECERT) {
             const char *vr = tls13_verify_reason();
-            if (vr && vr[0]) WHY("сертификат не принят: %.*s", (int)utf8_whole(vr, strlen(vr)), vr);
-            else WHY("сертификат не принят: причина не названа");
+            if (vr && vr[0]) WHY("certificate rejected: %s", tls_why_en(vr));
+            else WHY("certificate rejected");
         } else if (hrc == TLS13_ETIMEOUT || hrc == TLS13_EHS_TIMEOUT) {
-            WHY("рукопожатие TLS не уложилось в срок");
+            WHY("TLS handshake timed out");
         } else {
-            WHY("рукопожатие TLS не удалось (код %d)", hrc);
+            WHY("TLS handshake failed (code %d)", hrc);
         }
         goto done;
     }
     if (t->alpn[0] && strcmp(t->alpn, "http/1.1") != 0) {
-        WHY("сервер выбрал ALPN %.20s, а нужен http/1.1", t->alpn);
+        WHY("server chose ALPN %.20s, need http/1.1", t->alpn);
         goto done;
     }
 
@@ -211,9 +197,9 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     int rn = snprintf(req, sizeof(req),
                       "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: steer/%s\r\nAccept: */*\r\n"
                       "Connection: close\r\n\r\n", w->path, hh, STEER_VERSION);
-    if (rn <= 0 || (size_t)rn >= sizeof(req)) { WHY("запрос не уместился в буфер"); goto done; }
-    if (set_timeo(fd, deadline)) { WHY("срок вышел до отправки запроса"); goto done; }
-    if (tls13_write(t, (const unsigned char *)req, (size_t)rn) != 0) { WHY("запрос не отправился"); goto done; }
+    if (rn <= 0 || (size_t)rn >= sizeof(req)) { WHY("request does not fit the buffer"); goto done; }
+    if (set_timeo(fd, deadline)) { WHY("timed out before sending the request"); goto done; }
+    if (tls13_write(t, (const unsigned char *)req, (size_t)rn) != 0) { WHY("request not sent"); goto done; }
 
     /* Первый прикладной байт: пустые чтения — пропущенные NewSessionTicket и набивка. */
     const unsigned char *buf;
@@ -224,8 +210,8 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
         size_t got = 0;
         int rrc = tls_wait_data(t, fd, deadline, &buf, &got);
         if (rrc != 0) {
-            if (rrc == TLS13_ETIMEOUT) WHY("срок вышел: ответа нет");
-            else WHY("соединение закрыто до ответа (код %d)", rrc);
+            if (rrc == TLS13_ETIMEOUT) WHY("timed out: no answer");
+            else WHY("connection closed before the answer (code %d)", rrc);
             goto done;
         }
         if (!t_first) t_first = steer_mono_ms();
@@ -237,9 +223,9 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     if (status_ok(line, ln)) {
         res = (int)(t_first - t0 > 0 ? t_first - t0 : 0);
     } else if (ln >= 12 && !memcmp(line, "HTTP/1.", 7) && line[8] == ' ') {
-        WHY("ответ %.3s вместо 204/200", (const char *)line + 9);
+        WHY("HTTP %.3s instead of 204/200", (const char *)line + 9);
     } else {
-        WHY("ответ не похож на HTTP");
+        WHY("the answer is not HTTP");
     }
 done:
     tls13_free(t);
@@ -292,7 +278,7 @@ static void urltls_ready(struct loop *l, int fd, uint32_t ev, void *arg) {
     memset(&res, 0, sizeof(res));
     res.ms = -1;
     if (t->gn == sizeof(t->got)) memcpy(&res, t->got, sizeof(res));
-    else snprintf(res.why, sizeof(res.why), "поток HTTPS оборвался");
+    else snprintf(res.why, sizeof(res.why), "HTTPS thread died");
     res.why[sizeof(res.why) - 1] = '\0';
     void (*cb)(void *, int, const char *) = t->cb;
     void *a = t->arg;

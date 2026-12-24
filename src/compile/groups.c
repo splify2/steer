@@ -27,6 +27,9 @@
 #include "groups.h"
 #include "nftcompat.h"
 #include "daemon.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_APPLY
 
 /* Дописать адресный список в группу, растя вектор вдвое. Отказ памяти здесь — это «правила
  * не собрать», поэтому громкий (в struct err, а не в stderr — см. правило 5, раздел 2
@@ -505,7 +508,7 @@ int check_address_lists(struct groups *gr, struct err *e) {
         const char *w = gr->plans[i].warn;
         while (*w) {
             size_t n = strcspn(w, "\n");
-            fprintf(stderr, LOG_W "%.*s\n", (int)n, w);
+            log_warn("%.*s", (int)n, w);
             w += n;
             if (*w == '\n') w++;
         }
@@ -539,8 +542,8 @@ int check_address_lists(struct groups *gr, struct err *e) {
             struct list_broken br;
             if (count_list(g->files[k], &total, &bad, &v6, sample, sizeof(sample), &bad_line,
                            &br) != 0) {
-                fprintf(stderr, LOG_W "%s: список канала не читается (%s) — его адреса в набор "
-                                "не попадут\n", g->files[k], strerror(errno));
+                log_warn("%s: cannot read the list (%s), its addresses are not in the set", g->files[k],
+                         strerror(errno));
                 continue;
             }
             /* Сужение принадлежит файлу и перемещается вместе с ним. */
@@ -553,16 +556,15 @@ int check_address_lists(struct groups *gr, struct err *e) {
              * такая строка уходила в текст набора, и nft отвергал его целиком. Дальше список
              * судится по остальным строкам. */
             if (br.n) {
-                fprintf(stderr, LOG_W "%s: испорченных адресных строк %zu из %zu, пропускаю их "
-                                "(первая — %zu: «%s»)\n",
-                        g->files[k], br.n, total, br.line, br.sample);
+                log_warn("%s: %zu of %zu address lines are broken and skipped, first at line %zu: \"%s\"",
+                         g->files[k], br.n, total, br.line, br.sample);
                 total -= br.n;
                 bad -= br.n;
                 if (!total) continue;
             }
             if (!total) {
-                fprintf(stderr, LOG_W "%s: список пуст — канал «%s» ничего не поймает\n",
-                        g->files[k], g->members_n ? g->members[0] : g->name);
+                log_warn("%s: the list is empty, channel \"%s\" matches nothing", g->files[k], g->members_n ?
+                         g->members[0] : g->name);
                 continue;
             }
             /* РАНЬШЕ ЗДЕСЬ БЫЛ ОТКАЗ, и он был прав. Список без единого адреса,
@@ -584,7 +586,7 @@ int check_address_lists(struct groups *gr, struct err *e) {
             if (bad == total) {
                 char who[128];
                 if (g->members_n > 1)
-                    snprintf(who, sizeof(who), "%.60s (и ещё %zu в том же наборе)",
+                    snprintf(who, sizeof(who), "%.60s (and %zu more in the same set)",
                              g->members[0], g->members_n - 1);
                 else
                     snprintf(who, sizeof(who), "%.60s",
@@ -595,31 +597,24 @@ int check_address_lists(struct groups *gr, struct err *e) {
                  * решение в dch_join_domain_group). Без такого соседа имена из файла не
                  * берёт никто, и обещать «будет работать» значило бы соврать. */
                 if (g->domains)
-                    fprintf(stderr, LOG_W "%s: адресов нет вовсе, только имена (%zu) — канал "
-                                    "«%s» будет работать по именам через резолвер. Первая "
-                                    "строка: «%s»\n",
-                            g->files[k], total, who, sample);
+                    log_warn("%s: no addresses, only names (%zu); channel \"%s\" works by names through the "
+                             "resolver, first line: \"%s\"", g->files[k], total, who, sample);
                 else
-                    fprintf(stderr, LOG_W "%s: адресов нет вовсе, только имена (%zu) — канал "
-                                    "«%s» ничего не поймает: имена резолвер берёт у каналов с "
-                                    "доменными списками, а у этого их нет. Подключите файл "
-                                    "доменным списком (domains_files). Первая строка: «%s»\n",
-                            g->files[k], total, who, sample);
+                    log_warn("%s: no addresses, only names (%zu); channel \"%s\" matches nothing, add the file "
+                             "to domains_files; first line: \"%s\"", g->files[k], total, who, sample);
                 continue;
             }
             if (bad)
-                fprintf(stderr, LOG_W "%s: строк не-адресов %zu из %zu, пропускаю их "
-                                "(первая — %zu: «%s»)\n",
-                        g->files[k], bad, total, bad_line, sample);
+                log_warn("%s: %zu of %zu lines are not addresses and are skipped, first at line %zu: \"%s\"",
+                         g->files[k], bad, total, bad_line, sample);
         }
         g->files_n = kept;
         if (!g->files_n && !g->srs_n && !g->domains && !g->all) {
             /* Ни одного читаемого адресного списка, доменов нет. Канал остаётся пустым —
              * почему именно так, сказано у поля `emptied`. */
             g->emptied = 1;
-            fprintf(stderr, LOG_W "канал «%s»: ни один из его списков не читается — правило "
-                            "остаётся, но не совпадает ни с чем\n",
-                    g->members_n ? g->members[0] : g->name);
+            log_warn("channel \"%s\": none of its lists can be read, the rule stays but matches nothing",
+                     g->members_n ? g->members[0] : g->name);
         }
     }
     return 0;

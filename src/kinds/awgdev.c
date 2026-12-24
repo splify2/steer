@@ -38,9 +38,10 @@
 #include "nlbuf.h"
 #include "run.h"
 #include "sockmark.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_AWG
 
-#define LOG_W "steer[warn] awg: "
-#define LOG_I "steer[info] awg: "
 
 /* ---- интерфейс модуля: числа из uapi ------------------------------------------------
  *
@@ -596,7 +597,7 @@ static int addrs_sync(const char *dev, const struct awg_conf *c) {
             bad=1;
             char want[64];
             prefix_str(w, want, sizeof want);
-            fprintf(stderr, LOG_W "%s: адрес %s не встал: %s\n", dev, want, strerror(e));
+            log_error("%s: cannot set address %s: %s", dev, want, strerror(e));
         }
     }
     for (size_t h = 0; h < have_n; h++)
@@ -640,10 +641,9 @@ static int resolve_peers_with(struct awg_conf *c, const char *dev, int loud, int
                 continue;
             }
             if (loud)
-                fprintf(stderr, LOG_W "%s: Endpoint %s не разрешился%s (%s) — пир без адреса, "
-                                "повторю при починке туннеля\n", dev, pe->ep_host,
-                        v4only ? " в IPv4 (туннель через via идёт только по IPv4)" : "",
-                        gai_strerror(ans->rc));
+                log_warn("%s: endpoint %s did not resolve%s (%s), the peer has no address, will retry on tunnel "
+                         "repair", dev, pe->ep_host, v4only ? " to IPv4 (a tunnel over via works over IPv4 "
+                         "only)" : "", gai_strerror(ans->rc));
             bad++;
             continue;
         }
@@ -655,10 +655,9 @@ static int resolve_peers_with(struct awg_conf *c, const char *dev, int loud, int
         int rc = getaddrinfo(pe->ep_host, port, &hints, &res);
         if (rc != 0 || !res) {
             if (loud)
-                fprintf(stderr, LOG_W "%s: Endpoint %s не разрешился%s (%s) — пир без адреса, "
-                                "повторю при починке туннеля\n", dev, pe->ep_host,
-                        v4only ? " в IPv4 (туннель через via идёт только по IPv4)" : "",
-                        gai_strerror(rc));
+                log_warn("%s: endpoint %s did not resolve%s (%s), the peer has no address, will retry on tunnel "
+                         "repair", dev, pe->ep_host, v4only ? " to IPv4 (a tunnel over via works over IPv4 "
+                         "only)" : "", gai_strerror(rc));
             bad++;
             continue;
         }
@@ -734,14 +733,16 @@ void awg_dev_state_drop(const char *dev) {
 static int dev_configure(int *probe_created,const char *who, const char *dev, const char *conf_path, uint32_t fwmark,
                       const char *via, int loud, int fresh, const struct kind_name *names, size_t nn) {
     if (device_name_reserved(dev)) {
-        if (loud) fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", who, dev);
+        if (loud) log_error("output %s: device name \"%s\" is reserved by Linux; set another one with the device "
+                            "key", who, dev);
         return -1;
     }
     static struct awg_conf c;         /* ~20 КБ — не на стек телефона */
     struct awg_secrets s;
     char err[256];
     if (awg_conf_load(conf_path, &c, &s, err, sizeof err) != 0) {
-        fprintf(stderr, LOG_W "выход %s: %s\n", who, err);
+        log_error("output %s: %s", who, log_ascii(err, "cannot use the tunnel config, run 'steer apply --dry-run' for the "
+                  "reason"));
         return -1;
     }
     int rc = -1;
@@ -749,17 +750,13 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
     size_t cap = 0;
     if (loud) {
         if (c.dns_n)
-            fprintf(stderr, LOG_W "выход %s: DNS из файла не применяется — имена разрешает "
-                            "резолвер ядра steer по каналам\n", who);
+            log_warn("output %s: DNS from the config is ignored, names are resolved by steer channels", who);
         if (c.ignored & AWG_IGN_FWMARK)
-            fprintf(stderr, LOG_W "выход %s: FwMark из файла не применяется — метку сокета "
-                            "туннеля выбирает ядро steer\n", who);
+            log_warn("output %s: FwMark from the config is ignored, steer chooses the socket mark", who);
         if (c.ignored & AWG_IGN_TABLE)
-            fprintf(stderr, LOG_W "выход %s: Table из файла не применяется — таблицу выхода "
-                            "ведёт ядро steer\n", who);
+            log_warn("output %s: Table from the config is ignored, steer owns the output table", who);
         if (c.ignored & AWG_IGN_SCRIPTS)
-            fprintf(stderr, LOG_W "выход %s: PreUp/PostUp/PreDown/PostDown не исполняются\n",
-                    who);
+            log_warn("output %s: PreUp/PostUp/PreDown/PostDown are not run", who);
     }
 
     /* До создания устройства: туннель через via с сервером по IPv6 ушёл бы мимо цели, и
@@ -768,7 +765,8 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
     {
         char verr[512];     /* текст длиннее обычной ошибки разбора: адрес и имя цели */
         if (awg_via_check(&c, via, verr, sizeof verr) != 0) {
-            fprintf(stderr, LOG_W "выход %s: %s\n", who, verr);
+            log_error("output %s: tunnel not started: a peer endpoint is an IPv6 address, but via %s works over "
+                      "IPv4 only", who, via);
             goto out;
         }
     }
@@ -779,7 +777,7 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
      * остаётся wireguard (пересоздавать его ради смены модуля значило бы рвать работающий
      * туннель без всякой пользы), а с файлом, которому нужен AmneziaWG, — пересоздаётся. */
     for (size_t i=0; i<c.peer_n; i++) if (c.peer[i].has_relay || c.peer[i].relay_len) {
-        fprintf(stderr, LOG_W "выход %s: для RelayKey/RelayPath нужен userspace\n", who);
+        log_error("output %s: RelayKey/RelayPath need the userspace tunnel", who);
         goto out;
     }
     int needs = awg_conf_needs_awg(&c);
@@ -791,8 +789,8 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
     int lq = awg_dev_link_query(dev, live_kind, sizeof live_kind, &index);
     if (probe_created && lq == 0) goto out; /* Never adopt an existing device for a probe. */
     if (lq == 0 && !awg_dev_ours(live_kind)) {
-        fprintf(stderr, LOG_W "выход %s: устройство %s уже есть, и это не туннель ядра steer "
-                        "(вид «%s») — не трогаю\n", who, dev, live_kind[0] ? live_kind : "?");
+        log_error("output %s: device %s exists and is not a steer tunnel (kind \"%s\"), left alone", who, dev,
+                  live_kind[0] ? live_kind : "?");
         goto out;
     }
     int recreate = 0;
@@ -801,9 +799,8 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
         is_awg = 1;
         if (lq == 0 && strcmp(live_kind, AWG_GENL_NAME) != 0) recreate = 1;
     } else if (needs) {
-        fprintf(stderr, LOG_W "выход %s: в ядре нет модуля AmneziaWG, а файл задаёт параметры "
-                        "обфускации — обычный WireGuard их не понимает, туннель не поднят\n",
-                who);
+        log_error("output %s: tunnel not started: the config uses obfuscation, but the kernel has no AmneziaWG "
+                  "module", who);
         goto out;
     } else {
         is_awg = 0;
@@ -815,14 +812,12 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
         const char *why = NULL;
         int need_ver = awg_conf_min_version(&c, &why);
         if (need_ver > famver) {
-            fprintf(stderr, LOG_W "выход %s: модуль AmneziaWG в ядре старше файла: %s требует "
-                            "версии интерфейса %d, у модуля %d — туннель не поднят\n",
-                    who, why ? why : "параметр", need_ver, famver);
+            log_error("output %s: tunnel not started: %s needs AmneziaWG interface version %d, the module has "
+                      "%d", who, why ? why : "a parameter", need_ver, famver);
             goto out;
         }
     } else if (genl_family(WG_GENL_NAME_, &famid, &famver) != 0) {
-        fprintf(stderr, LOG_W "выход %s: в ядре нет ни AmneziaWG, ни WireGuard — туннель "
-                        "не поднят\n", who);
+        log_error("output %s: tunnel not started: the kernel has neither AmneziaWG nor WireGuard", who);
         goto out;
     }
     const char *kind = is_awg ? AWG_GENL_NAME : WG_GENL_NAME_;
@@ -831,21 +826,19 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
         recreate = 1;
     if (recreate) {
         if (loud)
-            fprintf(stderr, LOG_I "выход %s: устройство %s поверх не перенастроить — "
-                            "пересоздаю\n", who, dev);
+            log_info("output %s: device %s cannot be reconfigured in place, recreating it", who, dev);
         awg_dev_link_delete(dev);
         lq = ENODEV;
     }
     if (loud && !c.addr_n)
-        fprintf(stderr, LOG_W "выход %s: в файле нет Address — у устройства не будет адреса, и "
-                        "подменить им адрес источника будет нечем\n", who);
+        log_warn("output %s: the config has no Address, the device will have none and masquerade will not work",
+                 who);
     int mtu = c.mtu ? c.mtu : 1420;
     int created = 0;
     if (lq != 0) {
         int e = link_create(dev, kind, mtu);
         if (e) {
-            fprintf(stderr, LOG_W "выход %s: устройство %s не создано: %s\n", who, dev,
-                    strerror(e));
+            log_error("output %s: cannot create device %s: %s", who, dev, strerror(e));
             goto out;
         }
         created = 1;
@@ -877,26 +870,24 @@ static int dev_configure(int *probe_created,const char *who, const char *dev, co
     if (!msg) goto out;
     size_t n = awg_build_set(msg, cap, famid, famver, is_awg, dev, &c, &s, fwmark, replace, ++g_seq);
     if (!n) {
-        fprintf(stderr, LOG_W "выход %s: настройка не влезает в одно сообщение ядру\n", who);
+        log_error("output %s: the configuration does not fit into one kernel message", who);
         goto out;
     }
     int fd = nl_open(NETLINK_GENERIC);
     int e = fd < 0 ? errno : nl_talk(fd, msg, n, NULL, NULL);
     if (fd >= 0) close(fd);
     if (e) {
-        fprintf(stderr, LOG_W "выход %s: ядро не приняло настройку %s: %s\n", who, dev,
-                strerror(e));
+        log_error("output %s: the kernel rejected the configuration of %s: %s", who, dev, strerror(e));
         goto out;
     }
     e = link_set_up(index, mtu);
-    if (e) fprintf(stderr, LOG_W "выход %s: %s не поднялось: %s\n", who, dev, strerror(e));
+    if (e) log_error("output %s: cannot bring %s up: %s", who, dev, strerror(e));
     int addr_error=addrs_sync(dev, &c);
     if (fresh && (e || addr_error)) goto out;
     sig_write(dev, &now);
     if (loud)
-        fprintf(stderr, LOG_I "выход %s: %s %s (%s%s)\n", who, dev,
-                created ? "создано" : "перенастроено", kind,
-                is_awg && needs ? ", с обфускацией" : "");
+        log_info("output %s: %s %s (%s%s)", who, dev, created ? "created" : "reconfigured", kind,
+                 is_awg && needs ? ", obfuscated" : "");
     rc = 0;
 out:
     if (msg) { steer_wipe(msg, cap); free(msg); }
@@ -935,7 +926,7 @@ static int ns_enter(int ns, int *old) {
 static void ns_leave(int old) {
     if (old < 0) return;
     if (setns(old, CLONE_NEWNET) != 0)
-        fprintf(stderr, LOG_W "подбор: не вернуться в своё пространство сети: %s\n", strerror(errno));
+        log_error("probe: cannot return to the original network namespace: %s", strerror(errno));
     close(old);
 }
 
