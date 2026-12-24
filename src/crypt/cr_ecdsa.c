@@ -49,14 +49,12 @@ CR_INLINE void mul256(mpw *r, const mpw *a, const mpw *b) {
 /* p = 2^256 - 2^224 + 2^192 + 2^96 - 1, и -p^-1 mod 2^32 = 1: частное q — само младшее слово, а q*p — четыре
  * сложения. Приведение без единого умножения: на MIPS и ARM это половина работы. */
 CR_INLINE void mul256(mpw *r, const mpw *a, const mpw *b) {
-    uint32_t t[16] = { 0 }, q[8], hi[8];
-    for (int i = 0; i < 8; i++) {
-        uint32_t c = 0;
-        for (int j = 0; j < 8; j++) {
-            const uint64_t x = (uint64_t)a[j] * b[i] + t[i + j] + c;
-            t[i + j] = (uint32_t)x;
-            c = (uint32_t)(x >> 32);
-        }
+    uint32_t t[16], q[8], hi[8], c = 0;
+    for (int j = 0; j < 8; j++) t[j] = mp_muladd2(a[j], b[0], 0, c, &c);    /* первая строка пишет t сама: обнулять его незачем */
+    t[8] = c;
+    for (int i = 1; i < 8; i++) {
+        c = 0;
+        for (int j = 0; j < 8; j++) t[i + j] = mp_muladd2(a[j], b[i], t[i + j], c, &c);
         t[i + 8] = c;
     }
     int64_t s = 0;

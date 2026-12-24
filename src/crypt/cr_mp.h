@@ -107,7 +107,51 @@ CR_INLINE void mp_modsub(mpw *r, const mpw *a, const mpw *b, const mpw *m, int n
     CR_UNROLL_GCC
     for (int i = 0; i < n; i++) r[i] = mp_addc(r[i], m[i] & k, &c);
 }
+/* Шаг длинного умножения: (перенос : слово) = a*b + c + d. Значение не больше 2^(2 слова) - 1, переполнения нет.
+ *
+ * На MIPS это одна цепочка умножителя: multu и два maddu на единицу (сложение со словом в HI:LO), потом LO и HI.
+ * Из записи через двойное слово компилятор строит то же с переносами через общие регистры и стек — mthi/mtlo перед
+ * каждым maddu и по два-три чтения HI и LO на шаг, а от MFHI/MFLO до потребителя у 24K четыре такта. На ARM он сам
+ * ставит umaal, на 64 битах — mul/adc; там запись прежняя. */
+#if defined(__mips__) && !defined(__mips64) && !defined(__mips16) && !defined(CR_64) && !defined(CR_MP_PORTABLE)
+#define CR_MP_MIPS 1
+CR_INLINE mpw mp_muladd2(mpw a, mpw b, mpw c, mpw d, mpw *hi) {
+    mpw lo, h;
+    const mpw one = 1;
+    __asm__("multu %2, %3\n\tmaddu %4, %6\n\tmaddu %5, %6\n\tmflo %0\n\tmfhi %1"
+            : "=&r"(lo), "=&r"(h) : "r"(a), "r"(b), "r"(c), "r"(d), "r"(one) : "hi", "lo");
+    *hi = h;
+    return lo;
+}
+#else
+CR_INLINE mpw mp_muladd2(mpw a, mpw b, mpw c, mpw d, mpw *hi) {
+    const mpd x = (mpd)a * b + c + d;
+    *hi = (mpw)(x >> MPW_BITS);
+    return (mpw)x;
+}
+#endif
+
 /* r = a*b/2^(n слов) mod m при a*b < m*2^(n слов); m0 = -m^-1 mod 2^слово. t — n + 1 слов под запись. */
+#ifdef CR_MP_MIPS
+#define MP_MONT_BODY(name, UNROLL) \
+CR_INLINE void name(mpw *r, const mpw *a, const mpw *b, const mpw *m, mpw m0, int n, mpw *t) { \
+    for (int i = 0; i <= n; i++) t[i] = 0; \
+    for (int i = 0; i < n; i++) { \
+        const mpw bi = b[i]; \
+        mpw cx, cy, x = mp_muladd2(a[0], bi, t[0], 0, &cx); \
+        const mpw q = x * m0; \
+        (void)mp_muladd2(q, m[0], x, 0, &cy); \
+        for (int j = 1; j < n; j++) { \
+            x = mp_muladd2(a[j], bi, t[j], cx, &cx); \
+            t[j - 1] = mp_muladd2(q, m[j], x, cy, &cy); \
+        } \
+        const mpd z = (mpd)t[n] + cx + cy; \
+        t[n - 1] = (mpw)z; \
+        t[n] = (mpw)(z >> MPW_BITS); \
+    } \
+    mp_redc1(r, t, t[n], m, n); \
+}
+#else
 #define MP_MONT_BODY(name, UNROLL) \
 CR_INLINE void name(mpw *r, const mpw *a, const mpw *b, const mpw *m, mpw m0, int n, mpw *t) { \
     for (int i = 0; i <= n; i++) t[i] = 0; \
@@ -129,6 +173,7 @@ CR_INLINE void name(mpw *r, const mpw *a, const mpw *b, const mpw *m, mpw m0, in
     } \
     mp_redc1(r, t, t[n], m, n); \
 }
+#endif
 MP_MONT_BODY(mp_mont, )
 /* С развёрнутыми циклами — для полей кривых, где n известно при сборке. */
 #ifdef CR_64
