@@ -29,7 +29,7 @@ for test in hy2respmatch hy2finmatch; do
         -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -DQC_WITH_SERVER -DSTEER_HY2_RESPONSE_TEST \
         "tests/$test.c" src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2wire.c src/lib/scrypto.c \
-        src/proto/quic/quic.c src/proto/quic/qcssl.c "$NGLIB" "$WLIB" -lpthread -lm -o "$OUT/$test"
+        src/lib/log.c src/proto/whyen.c src/proto/quic/quic.c src/proto/quic/qcssl.c "$NGLIB" "$WLIB" -lpthread -lm -o "$OUT/$test"
     "$OUT/$test"
 done
 # shellcheck disable=SC2086

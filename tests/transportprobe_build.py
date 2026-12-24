@@ -26,7 +26,8 @@ includes = ["-I" + str(path) for path in (root / "src").rglob("*") if path.is_di
 san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else ["-fsanitize=thread"] if args.thread_sanitize else []
 sources = ["tests/transportprobe.c", *map(str, (root / "src/proto/transport").glob("*.c")),
            *["src/proto/tls/" + name + ".c" for name in ("tls13", "reality", "chello", "ech", "certverify", "h2", "roots")],
-           *["src/platform/" + name + ".c" for name in ("platform", "openwrt", "android")], "src/profile/profile.c"]
+           *["src/platform/" + name + ".c" for name in ("platform", "openwrt", "android")], "src/profile/profile.c",
+           "src/lib/log.c", "src/proto/whyen.c"]
 output = Path(args.output).resolve()
 output.parent.mkdir(parents=True, exist_ok=True)
 if args.vless_fixture:

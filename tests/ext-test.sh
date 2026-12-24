@@ -220,7 +220,7 @@ $CC -O1 -g -w $STEER_INC $ASAN -o "$BUILD/spokematch" \
 	src/proto/xsteer/xsconn.c src/proto/xsteer/xswire.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xsroute.c \
 	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
 	src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c src/tunnel/tun.c src/proto/obfs/obfs.c \
-	src/lib/jsonw.c src/lib/evline.c src/lib/ctlcall.c src/plugkit/plugkit.c src/plugkit/pkjson.c \
+	src/proto/whyen.c src/lib/jsonw.c src/lib/evline.c src/lib/ctlcall.c src/plugkit/plugkit.c src/plugkit/pkjson.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
 "$BUILD/spokematch"
 
@@ -259,7 +259,7 @@ SEAL_FAULT=
 [ "$WRAP_OK" = 1 ] && SEAL_FAULT="-DVLESS_SEAL_FAULT -Wl,--wrap=sc_aead_seal"
 echo "ext-test: собираю и прогоняю vlessmatch (ASan: ${ASAN:-нет})..."
 $CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE $SEAL_FAULT -o "$BUILD/vlessmatch" tests/vlessmatch.c \
-	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
+	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/whyen.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
@@ -273,7 +273,7 @@ $CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE $SEAL_FAULT -o "$B
 # Клиент тот же, что в работе: vless_connect → transport_open → tr_venc_open.
 echo "ext-test: собираю vencprobe и прогоняю venc.sh (сквозные проверки против Xray-core)..."
 $CC -O1 -g -w $STEER_INC -o "$BUILD/vencprobe" tests/vencprobe.c \
-	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
+	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/whyen.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
@@ -287,7 +287,7 @@ BUILD="$BUILD" sh tests/venc.sh
 # Дайлер (vldial.c) — тот же, что в работе; стек подменён заглушками в самом стенде.
 echo "ext-test: собираю xudpprobe и прогоняю xudp.sh (UDP по vision против Xray-core и sing-box)..."
 $CC -O1 -g -w $STEER_INC -o "$BUILD/xudpprobe" tests/xudpprobe.c src/proto/vless/vldial.c \
-	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
+	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/whyen.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
@@ -337,12 +337,12 @@ $CC -O2 -w $STEER_INC -o "$BUILD/devupmatch" tests/devupmatch.c \
 	src/proto/vless/vldial.c src/tunnel/pool.c src/tunnel/geo.c src/proto/tls/wbhttps.c src/proto/tls/wbjson.c src/proto/tls/httpc.c \
 	src/proto/vless/client.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/vless/sub.c src/proto/vless/sublink.c \
-	src/proto/transport/transport.c src/proto/transport/trdial.c src/proto/transport/trsec.c src/proto/tls/ech.c \
+	src/proto/transport/transport.c src/proto/transport/trdial.c src/proto/transport/trsec.c src/proto/whyen.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/h2.c \
-	src/lib/jsonw.c src/lib/evline.c src/proto/whyen.c \
+	src/lib/jsonw.c src/lib/evline.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
 "$BUILD/devupmatch"
 
@@ -364,7 +364,7 @@ $CC -O1 -g -w $STEER_INC -o "$BUILD/pxprobe" tests/pxprobe.c \
 	src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c \
 	src/proto/vless/sublink.c src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
 	src/proto/vless/client.c \
-	src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
+	src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/whyen.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \

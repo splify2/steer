@@ -1358,7 +1358,7 @@ int main(void) {
         log_begin();
         hub_dev_up(DEV);
         log = log_end();
-        check("отказ подъёма назван предупреждением", 1, log_lines_with(log, "WARN ") > 0);
+        check("отказ подъёма назван ошибкой", 1, log_lines_with(log, "ERROR ") > 0);
         check("названы обе настройки той команды — MTU тоже", 1,
               strstr(log, "1380") != NULL);
 

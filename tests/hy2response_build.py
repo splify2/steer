@@ -30,6 +30,6 @@ with tempfile.TemporaryDirectory(prefix="steer-hy2-response-") as directory:
         command = cc + ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections",
             "-DSTEER_HY2_RESPONSE_TEST"] + backend + checks + includes + flags + ["-UNDEBUG", "tests/" + test + ".c",
             "src/proto/hysteria2/hy2conn.c", "src/lib/scrypto.c", "src/proto/hysteria2/hy2wire.c", "src/proto/quic/quic.c",
-            "src/proto/quic/qcssl.c"] + list(map(str, libraries)) + ["-Wl,--gc-sections", "-pthread", "-lm", "-o", binary]
+            "src/proto/quic/qcssl.c", "src/lib/log.c", "src/proto/whyen.c"] + list(map(str, libraries)) + ["-Wl,--gc-sections", "-pthread", "-lm", "-o", binary]
         subprocess.run(command, cwd=root, check=True, timeout=180)
         subprocess.run([binary], cwd=root, check=True, timeout=90)
