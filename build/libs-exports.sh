@@ -101,7 +101,10 @@ for f in $(profile_var NET1_QUIC_SRC); do
     $CC $F $NGCFLAGS -c "$f" -o "$W/net1/$(echo "$f" | tr / _).o"
 done
 for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done | tr ' ' '\n' | sort -u | grep -v '^$' > "$W/plug.lst"
+# Журнал у программы плагина свой (src/lib/log.h, STEER_PLUGLOG) — в экспорт net1 он не просится.
+_f="$F"; F="$F -DSTEER_PLUGLOG"
 comp "$W/plug" $(cat "$W/plug.lst")
+F="$_f"
 # wolfSSL, нужная net1 (с 2.8 слой примитивов и обёртка QUIC ядра — тоже в ней): слой примитивов, обёртка QUIC (qcssl.c) и криптобэкенд ngtcp2. Из
 # архива берутся все члены, а не достижимые: сборщик выбросит лишнее, а список экспорта от этого
 # зависеть не должен (nm на образе сборщика нет — список считается здесь, один на все архитектуры).

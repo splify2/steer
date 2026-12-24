@@ -49,6 +49,10 @@ start_service() {
     # SIGTERM демону гасит помощников по одному (3 с каждому, 10 с всем) — procd не должен убить
     # его SIGKILL раньше, иначе помощники остались бы без присмотра.
     procd_set_param term_timeout 15
+    # Журнал демон и помощники пишут в syslog сами: имя steer, свой pid и важность строки (logread показывает
+    # daemon.warn steer[1234]). Вывод stderr procd по-прежнему забирает — там остаётся только то, что пишут не
+    # они: libc, загрузчик, аварийное завершение; оно видно как daemon.err steerd.
+    procd_set_param env STEER_LOG_TARGET=syslog
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance

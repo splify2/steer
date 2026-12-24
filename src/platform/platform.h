@@ -26,6 +26,7 @@
  * платформ есть в любом бинарнике. */
 #ifndef STEER_PLATFORM_H
 #define STEER_PLATFORM_H
+#include <string.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -110,6 +111,10 @@ const struct platform_ops *plat_by_name(const char *name);
 int plat_select(const char *name);
 /* Имена всех платформ через запятую — для сообщений об ошибке. */
 const char *plat_names(void);
+/* tun_hint для журнала (log.h). Не полем: размер platform_ops — часть ABI net1 (s2pnet.h). */
+static inline const char *plat_tun_hint_en(void) {
+    return strcmp(plat()->name, "android") ? "kmod-tun is not installed" : "the firmware kernel has no CONFIG_TUN";
+}
 
 /* Каталог состояния этого запуска: --state-dir, если задан, иначе путь платформы. */
 const char *steer_state_dir(void);

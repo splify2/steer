@@ -59,6 +59,7 @@ cc_defaults {
         "src/daemon/watch.c",
         "src/daemon/main.c",
         "src/lib/jsonr.c",
+        "src/lib/log.c",
         "src/lib/tmpfile.c",
         "src/platform/platform.c",
         "src/platform/openwrt.c",
@@ -288,6 +289,7 @@ cc_binary {
         "src/proto/vless/vlmain.c",
         "src/proto/vless/vldial.c",
         "src/tunnel/pool.c",
+        "src/proto/whyen.c",
         "src/tunnel/geo.c",
         "src/proto/tls/wbhttps.c",
         "src/proto/tls/wbjson.c",
@@ -364,6 +366,7 @@ cc_binary {
         "src/platform/openwrt.c",
         "src/platform/android.c",
         "src/profile/profile.c",
+        "src/lib/log.c",
     ],
     local_include_dirs: [
         "src/platform",

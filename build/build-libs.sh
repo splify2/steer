@@ -399,7 +399,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
         _n="$1"; _net="$2"
         _od="$OBJ/plug-$_n"; _pd="$OUT/plugins/$_n/bin"
         mkdir -p "$_od" "$_pd"
-        if [ "$_net" = 1 ]; then _pf="$APPF -DSTEER_NET1_PLUGIN_$_n"; else _pf="$APPF"; fi
+        if [ "$_net" = 1 ]; then _pf="$APPF -DSTEER_NET1_PLUGIN_$_n -DSTEER_PLUGLOG"; else _pf="$APPF"; fi
         _ps=""
         for f in $(profile_var "PROFILE_plug_$_n"); do
             [ "$_net" = tls ] && [ "$f" = "$CRYPTO" ] && continue

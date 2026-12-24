@@ -15,6 +15,9 @@
 #include <unistd.h>
 #include "platform.h"
 #include "profile.h"
+#include "log.h"
+#undef LOG_COMP
+#define LOG_COMP LC_STEER
 
 static const struct platform_ops *const PLATFORMS[] = { &plat_openwrt, &plat_android };
 #define PLATFORMS_N (sizeof PLATFORMS / sizeof PLATFORMS[0])
@@ -44,8 +47,7 @@ static const struct platform_ops *plat_choose(void) {
     if (e && *e) {
         const struct platform_ops *p = plat_by_name(e);
         if (p) return p;
-        fprintf(stderr, "steer[warn] STEER_PLATFORM=%s: такой платформы нет (есть %s), "
-                        "выбираю по среде\n", e, plat_names());
+        log_warn("STEER_PLATFORM=%s: no such platform (known: %s), detecting it", e, plat_names());
     }
 #ifdef STEER_DEFAULT_PLATFORM
     {
@@ -127,8 +129,7 @@ static int mark_field_env(uint32_t *base, unsigned *bits) {
     *bits = n;
     return 1;
 bad:
-    fprintf(stderr, "steer[warn] STEER_MARK_FIELD=%s: нужна маска из битов подряд (до 16), "
-                    "беру поле платформы\n", e);
+    log_warn("STEER_MARK_FIELD=%s: need a mask of up to 16 adjacent bits, using the platform field", e);
     return 0;
 }
 
@@ -143,7 +144,7 @@ static int rule_pref_env(unsigned *pref) {
     char *end;
     unsigned long v = strtoul(e, &end, 10);
     if (*end || v < 1 || v > 32765) {
-        fprintf(stderr, "steer[warn] STEER_RULE_PREF=%s: нужен приоритет 1..32765, беру умолчание\n", e);
+        log_warn("STEER_RULE_PREF=%s: need a priority 1..32765, using the default", e);
         return 0;
     }
     *pref = (unsigned)v;

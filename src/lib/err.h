@@ -59,6 +59,12 @@ static inline int err_prop(struct err *e, const char *fmt, const char *a) {
     return e->msg[0] ? -1 : err_set(e, fmt, a);
 }
 
+/* Причина отказа для журнала: он английский, а msg — русский ответ человеку. Код со своими подстановками
+ * («spec.unknown_kind {"1":"foo"}», тексты — docs/errors.md); нет кода — msg, если он ASCII. Строка живёт до
+ * следующего вызова. err_reason3 — для отказа, лежащего не в struct err. */
+const char *err_reason3(const char *msg, const char *code, const char *args);
+const char *err_reason(const struct err *e);
+
 /* Печатает "steer: %s\n" в stderr и завершает процесс кодом 2 — байт в байт то же, что печатал
  * die(). Если задана переменная окружения STEER_ERR_JSON, следом — одна строка err_json в stderr
  * (так каркас получает код и подстановки у отказа команды). Зовут только точки входа, после того как модель или компилятор вернули -1. */

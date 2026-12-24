@@ -387,7 +387,7 @@ $(BUILD)/specmatch-ext: tests/specmatch.c $(MODEL_KINDS) src/kinds/awg.c src/mod
 # прав root. Циклы клиента и сервера сюда не входят намеренно — см. заголовок файла.
 $(BUILD)/obfsmatch: tests/obfsmatch.c src/proto/obfs/obfs.c src/proto/obfs/obfs.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/obfsmatch.c
+	$(CC) $(CFLAGS) -o $@ tests/obfsmatch.c $(LOG_SRC)
 
 $(BUILD)/awgconf-test.o: src/lib/awgconf.c tests/awgconf-test.h src/kinds/awg.h
 	@mkdir -p $(BUILD)
@@ -516,13 +516,26 @@ $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups
 # run()/run_quiet() — run.c целиком.
 $(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=poll -o $@ tests/runmatch.c src/lib/run.c -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=poll -o $@ tests/runmatch.c src/lib/run.c $(LOG_SRC) -lpthread
 
 # Проба ICMP сторожа (src/daemon/foprobe.c) одним вызовом — для tests/foprobe.sh (потери и задержки
 # эхо-ответов в пространствах имён).
 $(BUILD)/loopfairmatch: tests/loopfairmatch.c src/daemon/loop.c src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=epoll_create1 -o $@ tests/loopfairmatch.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=epoll_create1 -o $@ tests/loopfairmatch.c src/daemon/loop.c $(LOG_SRC)
+
+# Журнал (src/lib/log.c): стенд и сторож текста — английский, с метками; см. шапки стендов.
+.PHONY: log-test
+test: log-test
+log-test: $(BUILD)/logtool $(BUILD)/whyentool
+	@python3 tests/logmatch.py $(BUILD)/logtool
+	@python3 tests/logtext.py $(BUILD)/whyentool
+$(BUILD)/logtool: tests/logtool.c $(LOG_SRC) src/lib/log.h src/lib/utf8text.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/logtool.c $(LOG_SRC)
+$(BUILD)/whyentool: tests/whyentool.c src/proto/whyen.c src/proto/whyen.h src/proto/tls/tlswhy.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/proto -o $@ tests/whyentool.c src/proto/whyen.c
 
 .PHONY: loopfd-test
 test: loopfd-test
@@ -530,27 +543,27 @@ loopfd-test: $(BUILD)/loopfdmatch
 	@$(BUILD)/loopfdmatch
 $(BUILD)/loopfdmatch: tests/loopfdmatch.c tests/unit.h src/daemon/loop.c src/daemon/loop.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=epoll_wait,--wrap=calloc -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=epoll_wait,--wrap=calloc -o $@ $(filter %.c,$^) $(LOG_SRC)
 
 # Real ILP32 can use the same target/toolchain; injected time crosses LONG_MAX
 # without changing system time. GC isolates helpers_now_ms from helper startup.
 $(BUILD)/clock64match: tests/clock64match.c src/daemon/loop.c src/daemon/loop.h src/daemon/helpers.c src/daemon/helpers.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/clock64match.c src/daemon/loop.c src/daemon/helpers.c -Wl,--gc-sections -Wl,--wrap=clock_gettime -Wl,--wrap=timerfd_settime
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/clock64match.c src/daemon/loop.c src/daemon/helpers.c $(LOG_SRC) -Wl,--gc-sections -Wl,--wrap=clock_gettime -Wl,--wrap=timerfd_settime
 
 FOPROBEMATCH_SRC := tests/foprobematch.c src/daemon/foprobe.c src/daemon/foalive.c src/daemon/urltest.c \
                     src/daemon/gaiw.c src/kinds/grpurl.c src/daemon/loop.c
 $(BUILD)/foprobematch: $(FOPROBEMATCH_SRC) src/daemon/foprobe.h src/daemon/foalive.h src/daemon/urltest.h \
                        src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ $(FOPROBEMATCH_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ $(FOPROBEMATCH_SRC) $(LOG_SRC) -lpthread
 
 # Замер urltest (src/daemon/urltest.c): свой цикл и ответчики на 127.0.0.1 — см. шапку стенда.
 $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urltest.h src/kinds/grpurl.c \
                        src/kinds/grpurl.h src/daemon/loop.c src/daemon/gaiw.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/urltestmatch.c src/daemon/urltest.c src/kinds/grpurl.c src/daemon/loop.c \
-		src/daemon/gaiw.c -lpthread
+		src/daemon/gaiw.c $(LOG_SRC) -lpthread
 
 # Hello замера по https:// (src/proto/tls/urltls.c): ALPN только http/1.1 через носитель alpn_http11.
 # Модуль линкуется со стендом (без #include .c): замер заводится публичным urltls_start.
@@ -586,7 +599,7 @@ $(BUILD)/nftdump-tool: tests/nftdump-tool.c src/lib/nftdump.c src/lib/nftdump.h
 # sendto и recv подменяются ключами компоновщика, исходники собираются как есть (шапка стенда).
 $(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c src/lib/nlbuf.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=sendto,--wrap=sendmsg,--wrap=recv,--wrap=__recv_chk -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c
+	$(CC) $(CFLAGS) -Wl,--wrap=sendto,--wrap=sendmsg,--wrap=recv,--wrap=__recv_chk -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c $(LOG_SRC)
 
 # Зависимость выхода от чужого firewall: fw_check судит о конфигурации по тексту дампа
 # nft, и проверить эвристику можно только примерами. Стенд включает исходник движка и
@@ -601,7 +614,7 @@ $(BUILD)/fwmatch: tests/fwmatch.c $(CORE_SRC) $(CORE_HDR)
 # константы, криптобиблиотеки не требует: её типов в нём нет (src/lib/scrypto.h).
 $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/proto/tls/tls13.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/h2match.c
+	$(CC) $(CFLAGS) -o $@ tests/h2match.c $(LOG_SRC)
 
 # Отказ сервера на выгрузку xhttp (stream-up, packet-up) обязан дойти до отправки (I-219):
 # транспорт xhttp (trxhttp.c) включается целиком (up_drain статическая), остальные ярусы
@@ -619,7 +632,7 @@ $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/tr
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DH2_TEST_WINDOW=262144 -Wl,--wrap=calloc -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
-		$(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC) -lpthread
+		$(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC) src/proto/whyen.c -lpthread
 
 .PHONY: xhttp-wire-test
 test: xhttp-wire-test
@@ -635,7 +648,7 @@ $(BUILD)/grpcmatch: tests/grpcmatch.c tests/plain-tls-stub.c src/proto/transport
                     src/proto/tls/h2.h $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/grpcmatch.c tests/plain-tls-stub.c tests/trvenc-stub.c \
-		$(XHUPMATCH_SRC) src/proto/transport/trxhttp.c $(PLATFORM_SRC) -lpthread
+		$(XHUPMATCH_SRC) src/proto/transport/trxhttp.c $(PLATFORM_SRC) src/proto/whyen.c -lpthread
 
 # Готовый TUN → VLESS → HTTP/2 или TCP. Вариант -tcp требует только петли Linux.
 IDLE_SRC = tests/vless-idle.c tests/plain-tls-stub.c tests/trvenc-stub.c \
@@ -645,7 +658,7 @@ IDLE_SRC = tests/vless-idle.c tests/plain-tls-stub.c tests/trvenc-stub.c \
 $(BUILD)/vless-idle: $(IDLE_SRC) $(wildcard src/tunnel/*.h src/proto/transport/*.h src/proto/vless/*.h src/lib/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_HSDL_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections \
-		-Wl,--wrap=clock_gettime,--wrap=getsockopt,--wrap=send -o $@ $(IDLE_SRC) -lpthread
+		-Wl,--wrap=clock_gettime,--wrap=getsockopt,--wrap=send -o $@ $(IDLE_SRC) src/proto/whyen.c -lpthread
 
 .PHONY: vless-idle-test vless-idle-tcp
 test: vless-idle-test
@@ -677,7 +690,7 @@ $(BUILD)/b3match: tests/b3match.c src/lib/blake3.h
 $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transport.h src/proto/transport/trpath.h \
                   src/proto/tls/h2.h $(WSMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -Wl,--wrap=recv -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) src/proto/whyen.c -Wl,--wrap=recv -lpthread
 
 # Чтение потока TLS не ждёт и не спрашивает poll (tls13.c, rbuf_fill). Стенд линкует настоящий tls13.c,
 # а не заглушку, как прочие транспортные стенды; криптографию он не зовёт — служебные записи пропускаются без
@@ -689,7 +702,7 @@ $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certv
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -fno-builtin-memcpy -Wl,--wrap=memcpy,--wrap=time,--wrap=clock_gettime -o $@ tests/outqmatch.c
+	$(CC) $(CFLAGS) -Isrc/lib -fno-builtin-memcpy -Wl,--wrap=memcpy,--wrap=time,--wrap=clock_gettime -o $@ tests/outqmatch.c $(LOG_SRC)
 
 $(BUILD)/tls13readmatch: tests/tls13readmatch.c tests/unit.h src/proto/tls/tls13.c src/proto/tls/tls13.h
 	@mkdir -p $(BUILD)
@@ -707,7 +720,7 @@ $(BUILD)/hsdlmatch: tests/hsdlmatch.c tests/unit.h tests/chello-frozen.h src/pro
 # только выбор Hello; tr_dial подменён самим стендом.
 $(BUILD)/pqfallbackmatch: tests/pqfallbackmatch.c src/proto/transport/trsec.c src/proto/transport/transport.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/pqfallbackmatch.c src/proto/transport/trsec.c $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/pqfallbackmatch.c src/proto/transport/trsec.c $(PLATFORM_SRC) src/proto/whyen.c -lpthread
 
 # Разбор подписки — единственное место, куда в движок попадает чужой текст из интернета.
 # Ни сети, ни криптобиблиотеки он не требует, поэтому стенд включает исходник напрямую и входит
@@ -803,14 +816,14 @@ $(BUILD)/pxsubmatch: tests/pxsubmatch.c tests/memcap.h src/proto/proxy/pxsub.c s
 $(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c \
                     src/proto/proxy/proxy.h src/proto/proxy/pxdial.h src/proto/proxy/pxwire.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c -pthread
+	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c $(LOG_SRC) -pthread
 
 # Установление сокета до узла (trdial.c) по IPv4 и IPv6: литералы, имя только с AAAA, смешанный набор,
 # кэш победителя с семейством, scope id, UDP (issue #7). Резолвер и connect подменены в самом стенде,
 # сети наружу нет; без IPv6 на петле стенд пропускается вслух.
 $(BUILD)/trdialmatch: tests/trdialmatch.c src/proto/transport/trdial.c src/proto/transport/transport.h tests/unit.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/proto/transport -Itests -o $@ tests/trdialmatch.c src/proto/transport/trdial.c -Wl,--wrap=setsockopt -pthread -ldl
+	$(CC) $(CFLAGS) -Isrc/proto/transport -Itests -o $@ tests/trdialmatch.c src/proto/transport/trdial.c $(LOG_SRC) -Wl,--wrap=setsockopt -pthread -ldl
 
 # Арифметика провода xsteer: заголовок записи, вывод nonce, окно приёма, пределы
 # соединения. Всё, что она считает, ломается МОЛЧА — пакет отбрасывается стеком той
@@ -886,12 +899,12 @@ $(BUILD)/rtxallocmatch: tests/rtxallocmatch.c src/tunnel/rtx.c src/tunnel/rtx.h
 # Готовый TUN хоста: пакетная пара и эхо-узел, без прав и сети.
 $(BUILD)/hosttcpmatch: tests/hosttcpmatch.c src/tunnel/stack.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/stack.h src/tunnel/tun.h src/tunnel/dialer.h src/tunnel/rtx.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_HOSTTCP_TEST -o $@ $(filter %.c,$^) -lpthread
+	$(CC) $(CFLAGS) -DSTEER_HOSTTCP_TEST -o $@ $(filter %.c,$^) src/proto/whyen.c $(LOG_SRC) -lpthread
 
 $(BUILD)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c src/tunnel/pool.h src/tunnel/dialer.h $(TUNNELMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/tunnelmatch.c \
-		$(TUNNELMATCH_SRC) -lpthread -ldl
+		$(TUNNELMATCH_SRC) src/proto/whyen.c -lpthread -ldl
 
 # Один клиент LAN не кладёт туннель всем (аудит 2.1.0, T1 и T2): спрей датаграмм на 20 000 адресов, очередь
 # установщиков, срок заявки, бюджет памяти при сотнях медленных читателей. Стенд — tunnelmatch.c с его
@@ -899,7 +912,7 @@ $(BUILD)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c s
 $(BUILD)/tunfloodmatch: tests/tunfloodmatch.c tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c src/tunnel/pool.h src/tunnel/dialer.h $(TUNNELMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ tests/tunfloodmatch.c \
-		$(TUNNELMATCH_SRC) -lpthread -ldl
+		$(TUNNELMATCH_SRC) src/proto/whyen.c -lpthread -ldl
 
 # Имя устройства: движок работает ровно с тем именем, о котором просил, — иначе отказ. Ядро
 # усекает имя длиннее 15 символов молча, и разошедшееся имя не видно ниоткуда: очереди
@@ -951,14 +964,14 @@ $(BUILD)/chellomatch: tests/chellomatch.c tests/chello-frozen.h src/proto/tls/ch
 # отдельный дочерний процесс (см. шапку tests/evmatch.c): fork()/waitpid() из libc, без -lpthread.
 $(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/utf8text.h src/lib/jsonw.c src/lib/jsonw.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=write -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
+	$(CC) $(CFLAGS) -Wl,--wrap=write -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c $(LOG_SRC)
 
 # Виды ядра под impl: core и плагины выходов спеки для `steer plugin migrate` (src/pluginmgr/pmkind.c):
 # модуль менеджера без менеджера вокруг — только ynode; стенд читает манифесты plugins/<id>/plugin.json.
 $(BUILD)/pmkindmatch: tests/pmkindmatch.c tests/unit.h src/pluginmgr/pmkind.c src/pluginmgr/pmkind.h src/kinds/offkinds.h $(YAML_SRC) \
                       src/lib/ynode.h src/lib/err.c src/lib/err.h $(wildcard plugins/*/plugin.json)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/pmkindmatch.c src/pluginmgr/pmkind.c $(YAML_SRC) src/lib/err.c
+	$(CC) $(CFLAGS) -o $@ tests/pmkindmatch.c src/pluginmgr/pmkind.c $(YAML_SRC) src/lib/err.c $(LOG_SRC)
 
 # Дерево YAML (src/lib/ynode.c) поверх libyaml: модуль и библиотека — отдельными объектами, со
 # стендом tests/yamlmatch.c (пример спеки v2, JSON спек v1, отказы и пределы). err.c — ради
@@ -966,7 +979,7 @@ $(BUILD)/pmkindmatch: tests/pmkindmatch.c tests/unit.h src/pluginmgr/pmkind.c sr
 $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h src/lib/err.c src/lib/err.h \
                     $(wildcard src/third_party/libyaml/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/yamlmatch.c $(YAML_SRC) src/lib/err.c
+	$(CC) $(CFLAGS) -o $@ tests/yamlmatch.c $(YAML_SRC) src/lib/err.c $(LOG_SRC)
 
 # НЕ rm -rf $(BUILD): в build/ живут отслеживаемые Dockerfile, build-ext.sh и
 # лабораторные исходники, без которых ./build.sh из свежего клона не работает —
@@ -1051,7 +1064,7 @@ $(BUILD)/watchreadymatch: tests/watchreadymatch.c src/daemon/watchd.c $(CORE_HDR
 	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^)
 $(BUILD)/hy2watchmatch: tests/hy2watchmatch.c src/proto/hysteria2/hy2main.c $(wildcard src/proto/hysteria2/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $(filter %.c,$^) -lpthread
+	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $(filter %.c,$^) src/proto/whyen.c $(LOG_SRC) -lpthread
 
 .PHONY: apply-fallback-test
 apply-fallback-test: all
@@ -1264,7 +1277,7 @@ $(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
 	    -DSTEER_HY2_CONN_TEST tests/hy2connmatch.c src/proto/hysteria2/hy2conn.c \
-	    src/proto/hysteria2/hy2wire.c -pthread
+	    src/proto/hysteria2/hy2wire.c src/proto/whyen.c $(LOG_SRC) -pthread
 
 # Обе реализации сервера на loopback, без TUN и загрузки зависимостей.
 .PHONY: hy2-interop-local-test
@@ -1307,7 +1320,7 @@ $(BUILD)/xsquicmatch: tests/xsquicmatch.c src/proto/xsteer/xsquic.c src/proto/xs
 $(BUILD)/xsqosmatch $(BUILD)/xlossless: $(BUILD)/%: tests/%.c src/proto/xsteer/xsqos.c src/proto/xsteer/xsqos.h src/proto/xsteer/xsconf.h src/proto/xsteer/xsrate.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lpthread
-$(BUILD)/xlossless: $(YAML_SRC) src/lib/err.c src/lib/ynode.h
+$(BUILD)/xlossless: $(YAML_SRC) src/lib/err.c $(LOG_SRC) src/lib/ynode.h
 
 # Стенды xsteer 2. Эталон Go лежит рядом или в XSTEER_GO.
 # Первый запуск без локальных исходников скачивает wolfSSL и ngtcp2.

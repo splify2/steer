@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "err.h"
+#include "log.h"
 #include "utf8text.h"
 
 /* Прежний немедленный отказ — оставлен для точек входа. Печатает ровно то же, что печатал
@@ -176,6 +177,32 @@ void err_die(const struct err *e) {
     err_print(e);
     exit(2);
 }
+
+const char *err_reason3(const char *msg, const char *code, const char *args) {
+    static char b[900];
+    char a[700];
+    if (!code || !*code) return log_ascii(msg, "no error code, run 'steer apply --dry-run' for the text");
+    /* Значения-фразы бывают словами ответа: в журнал идёт код, а имя или путь остаётся. */
+    size_t o = 0;
+    for (const char *p = args ? args : ""; *p && o + 8 < sizeof(a); ) {
+        if (*p != '"') { a[o++] = *p++; continue; }
+        const char *q = p + 1;
+        int hi = 0, sp = 0;
+        for (; *q && *q != '"'; q++) {
+            if (*q == '\\' && q[1]) q++;
+            else { hi |= (unsigned char)*q >= 0x80; sp |= *q == ' '; }
+        }
+        size_t n = (size_t)(q - p) + (*q == '"');
+        if ((hi && sp) || o + n + 1 > sizeof(a)) { memcpy(a + o, "\"...\"", 5); o += 5; }
+        else { memcpy(a + o, p, n); o += n; }
+        p += n;
+    }
+    a[o] = 0;
+    snprintf(b, sizeof(b), "%s%s%s", code, o && strcmp(a, "{}") ? " " : "", strcmp(a, "{}") ? a : "");
+    return b;
+}
+
+const char *err_reason(const struct err *e) { return err_reason3(e->msg, e->code, e->args); }
 
 int err_fallback(struct err *e, const char *code) {
     if (e->msg[0] && !e->code[0]) {
