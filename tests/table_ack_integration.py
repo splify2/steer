@@ -71,7 +71,7 @@ def main():
             assert owner.recv(16)==b"ok\n"
             os.close(read2);read2=-1
             os.write(write2,b"0\n")
-            wait_for(lambda:"таблица от демона:" in logfile.read_text())
+            wait_for(lambda:"table from the daemon:" in logfile.read_text())
             assert process.poll() is None
             print("PASS legacy pipe and unchanged adopt request",flush=True)
         finally:

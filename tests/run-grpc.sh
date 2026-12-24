@@ -231,7 +231,7 @@ SPEC
 
     # Что видела панель: узел объявлен мёртвым, соединения сброшены, поток к узлу не открылся.
     # ... или узел не принял выгруженные данные (xhttp: 413 сверх scMaxEachPostBytes, 400 на набивку).
-    bad_log=$(grep -E "не отвечает|ищу замену|не открылся|снова отвечает|не принял данные" "$W/steer-$MODE.log" || true)
+    bad_log=$(grep -E "does not answer|did not open|answers again|did not take the data" "$W/steer-$MODE.log" || true)
     if [ -n "$bad_log" ]; then
         echo "run-grpc: ПРОВАЛ — сторож объявлял узел мёртвым, поток не открывался или данные были отвергнуты:"
         printf '%s\n' "$bad_log" | head -5 | sed 's/^/    /'

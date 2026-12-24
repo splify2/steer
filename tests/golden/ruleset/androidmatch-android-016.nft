@@ -1,6 +1,6 @@
 # args: apply --dry-run --spec TMP/h6.yaml --state-dir TMP/state
 # exit: 0
-# stderr: steer[warn] apply: output wg: ipv6: nat на этой платформе не действует — раздачей IPv6 владеет Android, IPv6 выхода идёт как без ключа
+# stderr: WARN apply: output wg: ipv6: nat has no effect on this platform, Android owns IPv6 for the LAN
 table inet steer {
     set wg_ip {
         type ipv4_addr

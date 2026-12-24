@@ -193,8 +193,8 @@ cp "$tmp/S1.json" "$tmp/spec.json"
 pid_of() { grep "^proxy $1 " "$tmp/log" | tail -1 | cut -d' ' -f3; }
 helper_conf_of() { grep "^proxy $1 " "$tmp/log" | tail -1 | awk '{print $4}'; }
 handle() { "$real_nft" -a list table inet steer 2>/dev/null | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
-dnsd_pid() { grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | tail -1 | grep -o '[0-9]*$'; }
-tabs() { grep -c 'steer dnsd: таблица от демона: [0-9][0-9]* доменных канал' "$tmp/d.err" || true; }
+dnsd_pid() { grep -o 'INFO supervise: dnsd started (pid [0-9]*' "$tmp/d.err" | tail -1 | grep -o '[0-9]*$'; }
+tabs() { grep -c 'INFO dnsd: table from the daemon: [0-9][0-9]* domain channels' "$tmp/d.err" || true; }
 nft_runs() { [ -f "$tmp/nft.log" ] && wc -l < "$tmp/nft.log" | tr -d ' ' || echo 0; }
 nft_loads() { [ -f "$tmp/nft.log" ] && { grep -c '^-f ' "$tmp/nft.log" || true; } || echo 0; }
 ip_changes() {
@@ -331,7 +331,7 @@ r="$(ctl reload)"
 check "изменённый файл состояния: reload не заменяет набор правил" "0 false [] [] false 0 $H1" \
     "$(printf '%s' "$r" | j code | tr -d '\n') $(ch "$r") $(nft_runs) $(handle)"
 cp "$tmp/fakeip.state.bak" "$tmp/st/fakeip.state"
-drift_n() { grep -c 'набор правил в ядре изменён снаружи' "$tmp/d.err"; }
+drift_n() { grep -c 'WARN apply: ruleset in the kernel was changed by someone else' "$tmp/d.err"; }
 DR0="$(drift_n)"
 elems_back() {
     wait_for '[ "$(fk_map)" = 1 ] && [ "$(fk_set)" = 1 ] && [ "$(rip_in)" = 1 ]' 5
@@ -379,7 +379,7 @@ check "  маршруты не тронуты" "" "$(ip_changes)"
 # ---- 2б. сверка элементов статических наборов ---------------------------------------------------
 # Отпечаток элементов не видит — их сверяет сводка, снятая сразу после нашего nft -f, против
 # сводки ядра, которую снимает план (recon.c, «СВЕРКА ЭЛЕМЕНТОВ»).
-del_n() { grep -c 'элементы статических наборов в ядре не те' "$tmp/d.err"; }
+del_n() { grep -c 'WARN apply: static set elements in the kernel differ' "$tmp/d.err"; }
 in_set() { "$real_nft" list set inet steer "$1" 2>/dev/null | grep -c "$2"; }
 DE0="$(del_n)"
 "$real_nft" delete element inet steer "$SET" "{ 10.1.0.0/16 }"
@@ -428,7 +428,7 @@ check "снятые маршрут и правило выхода: привяз�
     "$(printf '%s' "$r" | j code | tr -d '\n') $(ch "$r") $(nft_loads)"
 check "  маршрут и правило a — на месте" "1 1" "$(route_n -4 "$TA" wga) $(rule_n -4 "$TA")"
 check "  в журнале демона — почему" "1" \
-    "$(grep -c 'выход a: правила fwmark нет — привязываю заново' "$tmp/d.err")"
+    "$(grep -c 'WARN apply: output a: no fwmark rule, setting the route again' "$tmp/d.err")"
 
 "$real_ip" -6 rule del table "$TB"
 fresh

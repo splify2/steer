@@ -46,7 +46,7 @@ try:
     r = subprocess.run([sys.argv[1], "fit", root/"input", "--exclude", root/"exclude",
                         "--budget", "1", "--punch-out", pipe, "--report", root/"report"],
                        capture_output=True, timeout=5)
-    assert r.returncode == 0 and b"steer[warn] fit:" in r.stderr and pipe.is_fifo(), r
+    assert r.returncode == 0 and b"WARN steer: fit:" in r.stderr and pipe.is_fifo(), r
     assert os.read(fd, 100) == (root/"exclude").read_bytes()
 finally:
     os.close(fd)
@@ -66,7 +66,7 @@ cmp "$T/punch" "$T/exclude"
 
 rc=0
 run_fit --report "$T/dir" > "$T/out" 2>"$T/err" || rc=$?
-[ "$rc" = 2 ] && [ -d "$T/dir" ] && grep -Fq 'steer[warn] fit:' "$T/err" || fail "каталог"
+[ "$rc" = 2 ] && [ -d "$T/dir" ] && grep -Fq 'WARN steer: fit:' "$T/err" || fail "каталог"
 
 if [ -c /dev/full ]; then
     rc=0
@@ -75,7 +75,7 @@ if [ -c /dev/full ]; then
     [ ! -s "$T/out" ] || fail "опубликован fitted без punch"
     [ ! -e "$T/no-report" ] || fail "опубликован отчёт без punch"
     grep -q '/dev/full' "$T/err" || fail "не назван путь punch"
-    grep -Fq 'steer[warn] fit:' "$T/err" || fail "нет предупреждения о прямой записи"
+    grep -Fq 'WARN steer: fit:' "$T/err" || fail "нет предупреждения о прямой записи"
 
     rc=0
     run_fit --punch-out "$T/punch" --report "$T/no-report" > /dev/full 2>"$T/err" || rc=$?

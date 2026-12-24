@@ -7,7 +7,7 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 set -- -O2 -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections -fno-builtin-fprintf
 if [ "${SANITIZE:-0}" = 1 ]; then set -- "$@" -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer; fi
 for inc in $(profile_var INC_DIRS); do set -- "$@" "-I$inc"; done
-${CC:-cc} "$@" tests/poollatpublishmatch.c src/lib/evline.c src/lib/jsonw.c $(profile_var PLATFORM_SRC) \
+${CC:-cc} "$@" tests/poollatpublishmatch.c src/lib/evline.c src/proto/whyen.c src/lib/jsonw.c $(profile_var PLATFORM_SRC) \
     src/proto/vless/vldial.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
     -Wl,--gc-sections,--wrap=fprintf,--wrap=__fprintf_chk,--wrap=pthread_mutex_lock -pthread -ldl -o "$dir/check"
 python3 -B - "$dir" <<'PY'

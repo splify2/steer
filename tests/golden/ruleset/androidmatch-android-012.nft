@@ -1,6 +1,6 @@
 # args: apply --dry-run --spec TMP/via.json --state-dir TMP/state
 # exit: 0
-# stderr: steer[warn] awg: выход nl: /nonexistent/nl.conf: No such file or directory
+# stderr: steer: выход nl: /nonexistent/nl.conf: No such file or directory
 table inet steer {
     set vpn_ip_c1 {
         type ipv4_addr

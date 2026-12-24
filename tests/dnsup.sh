@@ -200,7 +200,7 @@ EOF
     --dnsd-flag --ca-file --dnsd-flag "$c/ca.pem" 2>"$tmp/d.err" &
 echo $! > "$tmp/d.pid"
 n=0; while [ ! -S "$tmp/s.sock" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-n=0; while ! grep -q 'слушает\|listening on' "$tmp/d.err" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+n=0; while ! grep -q 'INFO dnsd: listening on' "$tmp/d.err" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
 sleep 0.5
 TUNTX() { cat /sys/class/net/tun0/statistics/tx_packets; }
 WANTX() { cat /sys/class/net/wan0/statistics/tx_packets; }

@@ -235,9 +235,9 @@ static void deadlog_restart(void) {
     char line[1024];
     int failed = 0, back = 0, repeats = 0;
     while (fgets(line, sizeof line, f)) {
-        failed += !!strstr(line, "ни один адрес не ответил");
-        back += !!strstr(line, "снова отвечает");
-        repeats += !!strstr(line, "с прошлой строки ещё 3 раз");
+        failed += !!strstr(line, "no address answered");
+        back += !!strstr(line, "answers again");
+        repeats += !!strstr(line, "3 more times since the last line");
     }
     fclose(f);
     check("перезапуски: первая строка и повтор", 2, failed);
@@ -474,14 +474,14 @@ int main(int argc, char **argv) {
         close(lf); unlink(path);
         (void)got;
         int fails = 0, said = 0;
-        for (const char *q = log; (q = strstr(q, "ни один адрес не ответил")); q++) fails++;
-        for (const char *q = log; (q = strstr(q, "снова отвечает")); q++) said++;
+        for (const char *q = log; (q = strstr(q, "no address answered")); q++) fails++;
+        for (const char *q = log; (q = strstr(q, "answers again")); q++) said++;
         int long_lines = 0;
         for (const char *q = log; (q = strstr(q, LONG_HOST)); q++) long_lines++;
         if (!long_name) check("журнал: длинное имя не теряет счётчик", 1, long_lines);
         check("журнал: три неудачи подряд — одна строка", 2, fails - long_lines);   /* первая + после срока */
         check("журнал: строка после срока считает промолчанные", 1,
-              strstr(log, "с прошлой строки ещё 2 раз") != NULL);
+              strstr(log, "2 more times since the last line") != NULL);
         check("журнал: узел ожил — одна строка «снова отвечает»", 1, said);
     }
 

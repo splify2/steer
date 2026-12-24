@@ -92,7 +92,7 @@ rules:
         with log.open("w") as output:
             process=subprocess.Popen([binary,"daemon","--supervise","--allow-uid",str(os.geteuid()),"--socket",str(ctl),
                 "--state-dir",str(state),"--spec",str(spec),"--dnsd-flag","--listen-port","--dnsd-flag","15311"],
-                stdout=output,stderr=output)
+                stdout=output,stderr=output,env=dict(os.environ,STEER_LOG_LEVEL="info debug:dnsd"))
         old=[];old_done=threading.Event()
         def old_client():
             try:old.append(("answer",ask(name,6)))
@@ -108,7 +108,7 @@ rules:
                 assert time.monotonic()<until,"resolver did not become ready"
                 time.sleep(.02)
             def pid():
-                pids=re.findall(r"supervise: dnsd запущен \(pid (\d+)",log.read_text())
+                pids=re.findall(r"INFO supervise: dnsd started \(pid (\d+)",log.read_text())
                 assert len(pids)==1,pids
                 os.kill(int(pids[0]),0)
                 return int(pids[0])
@@ -117,10 +117,10 @@ rules:
             # A response to an already pending question must remain cacheable.
             waiting=threading.Thread(target=old_client);waiting.start()
             assert held.wait(2),"A never received the HUP control request"
-            count=log.read_text().count("rule(s)")
+            count=log.read_text().count(" rules\n")
             os.kill(resolver,signal.SIGHUP)
             until=time.monotonic()+2
-            while log.read_text().count("rule(s)")==count:
+            while log.read_text().count(" rules\n")==count:
                 assert time.monotonic()<until,"HUP was not processed"
                 time.sleep(.01)
             release.set();assert sent.wait(2)

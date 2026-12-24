@@ -1,6 +1,7 @@
 """Проверка реальных помощников из раскладки libs, без TUN и сетевых проб."""
 import base64
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -45,11 +46,11 @@ def check(root, loader, tmp, plugin, protocol, url):
     data = json.loads(run(plugin + '-probe', 1).stdout)
     assert 'выбранных узлов нет в подписке' in data['error'] and data['missing_names'] == missing, data
     msg = run(plugin, 1).stderr
-    assert 'выбранных узлов нет в подписке' in msg and json.loads(msg.split('не найдены имена в nodes: ')[1].splitlines()[0]) == missing, msg
+    assert re.findall(r'^WARN tunnel: nodes: no node named "(.*)" in the subscription$', msg, re.M) == missing, msg
     keys.update(nodes=['Мобильный', *missing], exclude_name='МОБИЛ')
     data = json.loads(run(plugin + '-probe', 1).stdout)
     assert 'only_name' in data['error'] and data['missing_names'] == missing, data
-    assert 'все 1 узлов-кандидатов исключены' in run(plugin, 1).stderr
+    assert 'all 1 candidate nodes are excluded' in run(plugin, 1).stderr
     long_name = '🇫🇮 📱 ⭐️ ✨ Мобильный узел Финляндия #1'
     beyond = 'x' * 125 + '📱'
     names = [long_name, beyond]

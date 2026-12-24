@@ -357,7 +357,7 @@ check "diag предупреждает о несовместимости flow of
 "$BIN" apply --spec "$tmp/s.yaml" --state-dir "$tmp/st" >"$tmp/flow-apply.out" 2>&1
 check "apply с чужим flow offload проходит" "0" "$?"
 check "apply тоже предупреждает о flow offload" "1" \
-    "$(grep -c 'политика torrent может не сработать' "$tmp/flow-apply.out")"
+    "$(grep -c 'WARN apply: the torrent policy may not work' "$tmp/flow-apply.out")"
 
 send_bt_after_ack() {
     $IC python3 -c "

@@ -109,7 +109,7 @@ check "  причина в last_down называет обе версии API" \
     "плагин vless говорит steer-api 2.0, ядро — $API" "$(hf vf last_down)"
 check "  up после hello чужого api не принят" "False" "$(hf vf up)"
 check "  в журнале демона — та же причина" "1" \
-    "$(grep -c "vless vf — плагин vless говорит steer-api 2.0, ядро — $API: отвергнут" "$tmp/d.err")"
+    "$(grep -c "ERROR supervise: vless vf: plugin vless rejected: supd.hello_api_mismatch {\"1\":\"2.0\",\"2\":\"$API\"}" "$tmp/d.err")"
 check "  процесс погашен (SIGTERM демона)" "1" "$(grep -c '^stop vf ' "$tmp/log")"
 
 check "без hello (сразу up): отвергнута" "True" "$(hf vn rejected)"
@@ -122,12 +122,12 @@ check "hello от имени другого плагина: отвергнута
 wait_for '[ "$(hf xm rejected)" = True ]' 10
 rm -f "$tmp/plugins/xsteer/bin/xsteer"
 kill "$(grep '^xsteer xm ' "$tmp/log" | tail -1 | cut -d' ' -f3)" 2>/dev/null
-wait_for 'grep -q "xsteer xm — нет программы плагина" "$tmp/d.err"' 15
+wait_for 'grep -q "ERROR supervise: xsteer xm: plugin xsteer has no program" "$tmp/d.err"' 15
 check "нет программы плагина: last_down — переставить плагин" "нет программы плагина xsteer — переставить плагин" \
     "$(hf xm last_down)"
 sleep 12
 check "  в журнал строка о ней одна, сколько бы раз демон ни пробовал" "1" \
-    "$(grep -c 'xsteer xm — нет программы плагина' "$tmp/d.err")"
+    "$(grep -c 'ERROR supervise: xsteer xm: plugin xsteer has no program' "$tmp/d.err")"
 n="$(grep -c '^xsteer xm ' "$tmp/log")"
 cp "$tmp/stub" "$tmp/plugins/xsteer/bin/xsteer"
 wait_for '[ "$(grep -c "^xsteer xm " "$tmp/log")" -gt "$n" ]' 15

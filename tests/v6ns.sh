@@ -207,7 +207,7 @@ check "  счётчик канала перенесён через apply" "$p_nf
 sysctl -qw net.ipv6.conf.t0.disable_ipv6=1
 "$BIN" apply $S >"$tmp/apply2.out" 2>&1
 check "IPv6 на устройстве выключен: apply говорит, что IPv6 выхода остановлен" "1" \
-    "$(grep -c 'маршрут IPv6 в t0 не встал' "$tmp/apply2.out")"
+    "$(grep -c 'IPv6 route via t0 failed, table [0-9]* set to prohibit' "$tmp/apply2.out")"
 check "  в таблице IPv6 — запрет (prohibit)" "1" \
     "$(ip -6 route show table "$tbl" | grep -c '^prohibit default.*metric 1024')"
 check "  и прежнего blackhole в таблице IPv6 нет" "0" \
@@ -227,8 +227,8 @@ check "IPv6 вернули: маршрут снова в t0" "1" \
 "$BIN" daemon --watch --apply --socket "$tmp/s.sock" $S >"$tmp/d.out" 2>"$tmp/d.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/d.err"' 10
-wait_for 'grep -q "watch: первый проход" "$tmp/d.err"' 10
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/d.err"' 10
+wait_for 'grep -q "INFO failover: first pass" "$tmp/d.err"' 10
 sleep 1
 check "демон: правило IPv6 на месте" "1" "$(ours6)"
 ip -6 rule flush
@@ -239,7 +239,7 @@ wait_for '[ "$(ours6)" = 1 ]' 5
 ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 check "  через ≤ 3 с страж вернул правило IPv6" "yes" \
     "$([ "$(ours6)" = 1 ] && [ $ms -le 3000 ] && echo yes || echo "no:$ms ms, $(ours6)")"
-check "  в журнале демона — строка о починке" "1" "$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d.err")"
+check "  в журнале демона — строка о починке" "1" "$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d.err")"
 check "  клиент снова ходит в туннель" "ok" "$(ping6c 2001:db8:1::1)"
 kill "$D" 2>/dev/null
 wait "$D" 2>/dev/null

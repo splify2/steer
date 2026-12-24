@@ -349,7 +349,7 @@ static int revive_with_stderr(const struct output *o, const char *dev, char *buf
     fflush(stderr);
     int saved = dup(fileno(stderr));
     dup2(fd, fileno(stderr));
-    int rc = revive(&g_spec, o, dev, 0);
+    int rc = revive(&g_spec, o, dev);
     fflush(stderr);
     dup2(saved, fileno(stderr));
     close(saved);
@@ -727,7 +727,7 @@ static void pin_event(void *arg, const struct fo_event *e) {
 
 static void pin_pass(struct route_events *e) {
     g_cmd_n = 0;
-    failover_pass(&g_spec, &fo_store_files, 0, pin_event, e);
+    failover_pass(&g_spec, &fo_store_files, pin_event, e);
 }
 
 static struct loop *lat_loop;
@@ -971,7 +971,7 @@ static void strict_gate_pass(enum fo_hs health) {
     struct loop *l = loop_new();
     geo_fixture_health = health;
     g_cmd_n = 0;
-    struct fo_run *pass = l ? fo_pass_start(l, &g_spec, &fo_store_files, 0, NULL, NULL, geo_fixture_done, l) : NULL;
+    struct fo_run *pass = l ? fo_pass_start(l, &g_spec, &fo_store_files, NULL, NULL, geo_fixture_done, l) : NULL;
     if (!pass) { fputs("strict_gate_pass: no loop/pass\n", stderr); exit(1); }
     fo_pass_helpers(pass, &src);
     loop_run(l);
@@ -991,7 +991,7 @@ static void blackhole_events(void) {
             g_routes = "";
             g_cmd_n = 0;
             g_blackhole_fault = fault ? op : NULL;
-            failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+            failover_pass(&g_spec, &fo_store_files, route_event, &events);
             check("проход запросил нужный маршрут", cmd_seen(op), 1);
             check("событие перехода — только после подтверждения", events.switched + events.failed, !fault);
             if (live)
@@ -1004,7 +1004,7 @@ static void blackhole_events(void) {
                 g_routes = live ? "default dev lo scope link\n" : "blackhole default metric 65535\n";
                 g_blackhole_fault = NULL;
                 g_cmd_n = 0;
-                failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+                failover_pass(&g_spec, &fo_store_files, route_event, &events);
                 check("повтор действительно подтвердил обязательный маршрут", cmd_seen(op), 1);
             }
             check("ровно один нужный переход", events.switched == live && events.failed == !live, 1);
@@ -1013,7 +1013,7 @@ static void blackhole_events(void) {
             g_routes = live ? "default dev lo scope link\nblackhole default metric 65535\n"
                             : "blackhole default\nblackhole default metric 65535\n";
             g_cmd_n = 0;
-            failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+            failover_pass(&g_spec, &fo_store_files, route_event, &events);
             check("стабильный проход — без события и повторной привязки", events.switched + events.failed == 1 && !cmd_seen(op), 1);
         }
     }
@@ -1022,11 +1022,11 @@ static void blackhole_events(void) {
     out_set("nodev", FAIL_DROP);
     state_write("active", "vl lo 0\n");
     g_blackhole_fault = "ip route replace blackhole default table 300";
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     g_blackhole_fault = NULL;
     out_set("lo", FAIL_DROP);
     g_cmd_n = 0;
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     check("возврат к исходному выбору подтверждается без ложной пары событий",
           !events.switched && !events.failed && cmd_seen("default dev lo table 300"), 1);
 
@@ -1037,13 +1037,13 @@ static void blackhole_events(void) {
     g_rules = RULES_WITH;
     g_routes = "default dev lo scope link\nblackhole default metric 65535\n";
     g_blackhole_fault = "ip route replace blackhole default metric 65535 table 301";
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     check("член уже переключён, группа ещё нет", events.switched == 1 && !strcmp(events.out, "wg"), 1);
     g_blackhole_fault = NULL;
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     check("группа подтвердилась позже и называет своего живого члена", events.switched == 2 &&
           !strcmp(events.out, "all") && !strcmp(events.member, "wg") && !strcmp(events.why, "recovered"), 1);
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     check("событие группы не дублируется", events.switched + events.failed, 2);
 
     /* В промежутке может прийти ручной select: даже если статус уже называет
@@ -1054,7 +1054,7 @@ static void blackhole_events(void) {
     steer_set_keep_dir_of(path);
     state_write("active", "wg lo 0\nall - 0\n");
     g_blackhole_fault = "ip route replace blackhole default metric 65535 table 301";
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     check("select не поглощает ожидающий переход при отказе",
           fog_select(&g_spec, &fo_store_files, "all", "wg", 1, route_event, &events, stdout), 1);
     check("до подтверждения select тоже молчит", events.switched + events.failed, 0);
@@ -1062,7 +1062,7 @@ static void blackhole_events(void) {
     check("select подтвердил ожидающий переход",
           fog_select(&g_spec, &fo_store_files, "all", "wg", 1, route_event, &events, stdout), 0);
     check("один switched от select", events.switched == 1 && !strcmp(events.why, "select") && !strcmp(events.member, "wg"), 1);
-    failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+    failover_pass(&g_spec, &fo_store_files, route_event, &events);
     check("после select сторож не повторяет событие", events.switched + events.failed, 1);
     /* Сохранённое предпочтение применяется к живым членам, не заменяя pick при отказе. */
     struct output *group = &g_spec.out[1];
@@ -1114,10 +1114,10 @@ static void blackhole_events(void) {
     for (int pick = PICK_ORDER; pick <= PICK_LATENCY; pick++) {
         group->grp.pick=pick;
         strcpy(backup_cc,"FI");
-        failover_pass(&g_spec,&fo_store_files,0,NULL,NULL);
+        failover_pass(&g_spec,&fo_store_files,NULL,NULL);
         check("из двух живых выбран финский без замера задержки",fog_groups_cur(&fo_store_files,&g_spec,group),1);
         strcpy(backup_cc,"PL");
-        failover_pass(&g_spec,&fo_store_files,0,NULL,NULL);
+        failover_pass(&g_spec,&fo_store_files,NULL,NULL);
         check("смена страны снимает текущего без перезапуска",fog_groups_cur(&fo_store_files,&g_spec,group),-1);
     }
     g_latency_probe=NULL;
@@ -1209,15 +1209,15 @@ int main(int argc, char **argv) {
         test_default = "wan0";
         revive_with_stderr(&wan, "wan0", why, sizeof(why));
         check("default роутера: предупреждение, без ifdown/ifup",
-              strstr(why, "default роутера") && !cmd_seen("ifdown") && !cmd_seen("ifup"), 1);
+              strstr(why, "WARN failover: wan0: not restarting the interface: it carries the router default route") && !cmd_seen("ifdown") && !cmd_seen("ifup"), 1);
         test_default = NULL;
         defaults_error = -1;
         revive_with_stderr(&wan, "wan0", why, sizeof(why));
-        check("ошибка дампа main не разрешает ifdown", strstr(why, "проверить default") && !cmd_seen("ifdown"), 1);
+        check("ошибка дампа main не разрешает ifdown", strstr(why, "cannot read default routes in main") && !cmd_seen("ifdown"), 1);
         defaults_error = 0;
         gw_error = ENODATA;
         revive_with_stderr(&wan, "wan0", why, sizeof(why));
-        check("без шлюза — не перезапускать", strstr(why, "нет шлюза") && !cmd_seen("ifdown"), 1);
+        check("без шлюза — не перезапускать", strstr(why, "has no IPv4 gateway") && !cmd_seen("ifdown"), 1);
         gw_error = 0;
     }
     {
@@ -1227,15 +1227,15 @@ int main(int argc, char **argv) {
         g_routes = "default via 10.0.2.2 dev lo onlink\nblackhole default metric 65535\n";
         gw4 = "10.0.2.2";
         g_cmd_n = 0;
-        failover_pass(&g_spec, &fo_store_files, 0, NULL, NULL);
+        failover_pass(&g_spec, &fo_store_files, NULL, NULL);
         check("совпавший шлюз не переписываем", cmd_seen("route replace default"), 0);
         gw4 = "10.0.2.3";
-        failover_pass(&g_spec, &fo_store_files, 0, NULL, NULL);
+        failover_pass(&g_spec, &fo_store_files, NULL, NULL);
         check("DHCP сменил шлюз без смены устройства — перепривязка", cmd_seen("route replace default via 10.0.2.3 dev lo table 300"), 1);
         g_cmd_n = 0;
         gw_error = ENODATA;
         struct route_events events = {0};
-        failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+        failover_pass(&g_spec, &fo_store_files, route_event, &events);
         check("без шлюза — on_fail с причиной, без эха и перезапуска", events.failed &&
               !strcmp(events.why, "no_gateway") && cmd_seen("blackhole default table 300") &&
               !cmd_seen("icmp-probe") && !cmd_seen("ifdown"), 1);
@@ -1796,7 +1796,7 @@ int main(int argc, char **argv) {
         int rc = revive_with_stderr(&o, "vlA", err, sizeof(err));
         check("нет приговора: сторож ждёт procd", g_slept, 10);
         check("нет приговора: возврат 0", rc, 0);
-        check("нет приговора: сказано, что ждём", strstr(err, "жду") != NULL, 1);
+        check("нет приговора: сказано, что ждём", strstr(err, "waiting for") != NULL, 1);
 
         /* Ни один узел не ответил — ждать по-прежнему осмысленно: узлы есть, следующая
          * попытка procd может застать один из них живым. */
@@ -1811,11 +1811,11 @@ int main(int argc, char **argv) {
         rc = revive_with_stderr(&o, "vlC", err, sizeof(err));
         check("номер вне подписки: не ждём вовсе", g_slept, 0);
         check("номер вне подписки: возврат 0", rc, 0);
-        check("номер вне подписки: «жду» не обещаем", strstr(err, "жду") == NULL, 1);
+        check("номер вне подписки: «жду» не обещаем", strstr(err, "waiting for") == NULL, 1);
         check("номер вне подписки: назван выбранный номер", strstr(err, "31") != NULL, 1);
         check("номер вне подписки: названо число пригодных", strstr(err, "29") != NULL, 1);
         check("номер вне подписки: сказано, что сам не поднимется",
-              strstr(err, "сам не поднимется") != NULL, 1);
+              strstr(err, "fix the node number") != NULL, 1);
 
         if (d) {
             char path[512];

@@ -56,6 +56,6 @@ ip route del default; ip -6 route del default; wait_set ""
 check "3. маршрутов нет — набор пуст" "" "$(set_of)"
 ip route add default via 10.2.0.1 dev d1 table 100; sleep 0.5
 check "4. маршрут чужой таблицы набор не трогает" "" "$(set_of)"
-check "   в журнале — смена WAN" "1" "$(grep -c 'wan_dev: WAN сменился: d1$' "$tmp/err")"
+check "   в журнале — смена WAN" "1" "$(grep -c 'WAN changed: d1$' "$tmp/err")"
 echo "wandevmatch: $pass проверок пройдено, $fail провалено"
 [ "$fail" = 0 ]

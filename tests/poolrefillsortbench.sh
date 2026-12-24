@@ -8,7 +8,7 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 set -- -O2 -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections
 for inc in $(profile_var INC_DIRS); do set -- "$@" "-I$inc"; done
 cp "$driver" "$dir/driver.c"
-${CC:-cc} "$@" -Itests "$dir/driver.c" src/lib/evline.c src/lib/jsonw.c $(profile_var PLATFORM_SRC) \
+${CC:-cc} "$@" -Itests "$dir/driver.c" src/lib/evline.c src/proto/whyen.c src/lib/jsonw.c $(profile_var PLATFORM_SRC) \
     -Wl,--gc-sections,--wrap=qsort,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock src/proto/vless/vldial.c src/proto/vless/vless_proto.c src/proto/vless/vision.c -pthread -ldl -o "$dir/bench"
 printf 'candidates,free,sorted,rounds,cpu_us_first_lock\n'
 for args in '16 8' '1024 512' '8192 64' '8192 4096' '65536 32'; do

@@ -138,7 +138,7 @@ rules:
             assert took < 8, f"SERVFAIL came too late ({took:.1f}s)"
             # The once-a-minute report names the question and the path.
             until = time.monotonic() + 3
-            while not re.search(r"без ответа сверху \d+ .*silent\.other\.test через прежний путь", log.read_text()):
+            while not re.search(r"WARN dnsd: no answer from upstream to \d+ queries .*last: silent\.other\.test via router DNS", log.read_text()):
                 assert time.monotonic() < until, "no unanswered-question report in the log"
                 time.sleep(.1)
             # A normal question still works afterwards.

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 set -- -O2 -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections
 for inc in $(profile_var INC_DIRS); do set -- "$@" "-I$inc"; done
-${CC:-cc} "$@" tests/poolwatchfaultmatch.c src/lib/evline.c src/lib/jsonw.c \
+${CC:-cc} "$@" tests/poolwatchfaultmatch.c src/lib/evline.c src/proto/whyen.c src/lib/jsonw.c \
     $(profile_var PLATFORM_SRC) -Wl,--gc-sections,--wrap=pthread_create -pthread -ldl -o "$dir/check"
 
 # stdout is the real evline pipe. Read through EOF, not a timed "no events yet".

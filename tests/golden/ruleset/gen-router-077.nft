@@ -3,7 +3,7 @@
 # env: STEER_NFT_INGRESS=0
 # env: STEER_PLUGINS_ETC=TMP/plugetc
 # env: STEER_PLUGINS_ROOT=TMP/plugins
-# stderr: steer[warn] apply: output host: ipv6: routed — у LAN нет адреса из префикса хоста: задайте ip6prefix у интерфейса wg1 и ip6assign у LAN (или prefix: у выхода)
+# stderr: WARN apply: output host: ipv6: routed: the LAN has no address from the host prefix; set ip6prefix on interface wg1 and ip6assign on the LAN, or prefix: for this output
 table inet steer {
     set host_ip {
         type ipv4_addr

@@ -75,7 +75,7 @@ check "помощников поднято по числу выходов ($N)" 
 check "  и все разные" "$N" "$(grep '^proxy ' "$tmp/log" | awk '{print $2}' | sort -u | wc -l | tr -d ' ')"
 check "  демон принял сорок флагов и двадцать uid (не отказал при разборе)" "yes" \
     "$(kill -0 $D 2>/dev/null && echo yes || echo no)"
-DN="$(grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
+DN="$(grep -o 'INFO supervise: dnsd started (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
 if [ -n "$DN" ]; then
     check "  резолвер получил все двадцать флагов --listen-port" "20" \
         "$(tr '\0' '\n' < "/proc/$DN/cmdline" 2>/dev/null | grep -c -- '^--listen-port$')"

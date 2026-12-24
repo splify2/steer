@@ -204,21 +204,21 @@ lat() { st outputs.hs.group.latency | tr ',' '\n' | awk -F= -v m="$1" '$1 == m {
 start_daemon() {
     "$BIN" daemon --watch --watch-period 3 --apply --socket "$tmp/steer.sock" $S >>"$tmp/d.out" 2>>"$tmp/d.err" &
     D=$!
-    wait_for '[ -S "$tmp/steer.sock" ] && grep -q "watch: первый проход" "$tmp/d.err"' 15
+    wait_for '[ -S "$tmp/steer.sock" ] && grep -q "INFO failover: first pass" "$tmp/d.err"' 15
 }
 
 # ---- А. хранилище корней без нашего CA ----
 mount --bind "$tmp/ca2.pem" /etc/ssl/certs/ca-certificates.crt 2>/dev/null || skip "/etc/ssl/certs/ca-certificates.crt не подменить"
 MNT=1
 start_daemon
-wait_for 'grep -q "группа hs: ни у одного живого члена нет замера" "$tmp/d.err"' 20
+wait_for 'grep -q "group hs: no latency result for any live member" "$tmp/d.err"' 20
 check "А. чужое хранилище: замера нет ни у кого — группа по порядку (b), status — no_measure" "b no_measure b,a" \
     "$(st outputs.hs.group.selected) $(st outputs.hs.group.why) $(st outputs.hs.group.latency_failed)"
 check "  в журнале — строка, что группа идёт по порядку из-за замера" "1" \
-    "$(grep -c 'группа hs: ни у одного живого члена нет замера' "$tmp/d.err")"
-why="сертификат не принят: сертификат не сошёлся с корнями или выдан не на это"
+    "$(grep -c 'group hs: no latency result for any live member' "$tmp/d.err")"
+why="certificate rejected: certificate is not trusted, expired or issued for another name"
 check "  причина названа у каждого члена, с группой, членом и адресом" "yes yes" \
-    "$(for m in b a; do grep -q "latency: группа hs, член $m: замер https://probe.test:8443/generate_204 не удался — $why" "$tmp/d.err" && echo yes || echo no; done | tr '\n' ' ' | sed 's/ $//')"
+    "$(for m in b a; do grep -q "WARN failover: group hs: latency test of $m via https://probe.test:8443/generate_204 failed: $why" "$tmp/d.err" && echo yes || echo no; done | tr '\n' ' ' | sed 's/ $//')"
 check "  журнал — валидный UTF-8: причина не обрезана посреди буквы" "yes" \
     "$(python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' < "$tmp/d.err" 2>/dev/null && echo yes || echo no)"
 check "  сервер видел попытки TLS с адресов обоих членов (запрос шёл через каждого)" "2" \
@@ -241,7 +241,7 @@ check "  группа на быстром a, хотя он второй по п�
     "$(st outputs.hs.group.selected) $(st outputs.hs.group.why)"
 check "  сервер отвечал 204 запросам с адресов обоих членов" "2" \
     "$(grep '^/generate_204 ' "$tmp/http.log" | awk '{ print $2 }' | sort -u | grep -c '^10\.9\.[12]\.1$')"
-check "  в журнале строк о неудаче замера нет" "0" "$(grep -c 'latency: группа' "$tmp/d.err")"
+check "  в журнале строк о неудаче замера нет" "0" "$(grep -c 'latency test of' "$tmp/d.err")"
 
 echo "urlhttps: $pass ok, $fail fail"
 [ "$fail" = 0 ]

@@ -250,12 +250,12 @@ dns:
     def test_signal(self):
         for sig in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(sig=sig):
-                self.start(env={"DNS_TEST_SIGNAL": str(int(sig))})
+                self.start(env={"DNS_TEST_SIGNAL": str(int(sig)), "STEER_LOG_LEVEL": "debug"})
                 if sig == signal.SIGTERM:
                     self.assertEqual(self.proc.wait(timeout=1), 0)
                 else:
                     end = time.monotonic() + 1
-                    while self.log.read_text().count("1 rule(s)") < 2:
+                    while self.log.read_text().count(": 1 rules\n") < 2:
                         self.assertLess(time.monotonic(), end, self.log.read_text())
                         time.sleep(.01)
 
@@ -450,10 +450,10 @@ dns:
             self.client.send(q)
             self.assertEqual(self.client.recv(4096), reply(q, 2))
         end = time.monotonic() + 1
-        while self.log.read_text().count("без ответа сверху 1 ") < 2:
+        while self.log.read_text().count("no answer from upstream to 1 queries") < 2:
             self.assertLess(time.monotonic(), end, self.log.read_text())
             time.sleep(.01)
-        self.assertIn("slow.2.ruled.test через апстрим канала", self.log.read_text())
+        self.assertIn("slow.2.ruled.test via channel upstream", self.log.read_text())
 
     def test_edns(self):
         self.start()

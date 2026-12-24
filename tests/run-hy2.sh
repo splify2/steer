@@ -204,7 +204,7 @@ start_client() {
     . tests/lib-redir.sh
     redir_dev "$NSC" hy || return 1   # TCP — к слушателю модуля (R-152), как на роутере
     # Соединение с сервером поднимается сразу, но не мгновенно: ждём принятую авторизацию.
-    for _ in $(seq 40); do grep -q "принял авторизацию" "$WORK/client.log" && return 0; sleep 0.1; done
+    for _ in $(seq 40); do grep -q "accepted authentication" "$WORK/client.log" && return 0; sleep 0.1; done
     return 1
 }
 stop_client() {
@@ -565,7 +565,7 @@ stop_client
 # рукопожатие и прыгал втрое (живой роутер: переподключение раз в 1,5–3 минуты). И сервер со сроком
 # простоя короче нашего PING (у apernet от 4 с) не должен ронять соединение: PING — чаще его срока.
 echo "7. соединение без потоков"
-auths() { grep -c "принял авторизацию" "$WORK/client.log"; }
+auths() { grep -c "accepted authentication" "$WORK/client.log"; }
 start_server "" || exit 1
 write_sub "$URI#idle"
 start_client

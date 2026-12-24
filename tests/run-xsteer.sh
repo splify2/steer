@@ -147,11 +147,11 @@ ip netns exec $NSB "$EXT" xsteer vpnb --spec "$WORK/b.json" \
 # ВТОРУЮ строку, и сравнение числа падало бы с «Illegal number» — ровно это и случилось при
 # первом прогоне. Поэтому счётчик снимается одной подстановкой без запасного echo.
 # Считаются РАЗНЫЕ ПИРЫ, а не строки: пир открывает по соединению на ядро, и строк
-# «поднялся» у неё столько же. Проверять число строк значило бы вписать в стенд число ядер
+# «is up from» у неё столько же. Проверять число строк значило бы вписать в стенд число ядер
 # машины, на которой он запущен.
-count_up() { grep -h 'поднялся' "$WORK/hub.log" 2>/dev/null | sed 's/.*пир \([^ ]*\) .*/\1/' \
+count_up() { grep -h 'peer .* is up from' "$WORK/hub.log" 2>/dev/null | sed 's/.*peer \([^ ]*\) .*/\1/' \
              | sort -u | grep -c .; }
-count_lines() { grep -c 'поднялся' "$WORK/hub.log" 2>/dev/null | head -1; }
+count_lines() { grep -c 'peer .* is up from' "$WORK/hub.log" 2>/dev/null | head -1; }
 for i in $(seq 1 80); do
     [ "$(count_up)" -ge 2 ] && break
     sleep 0.25
@@ -239,7 +239,7 @@ if [ "$new" -lt "$tmtu" ]; then
     ok "путь сузился: пир опустил MTU ($tmtu → $new)"
 else
     bad "путь сузился: пир опустил MTU"
-    grep -E "MTU|путь" "$WORK/a.log" | tail -4
+    grep -E "MTU|path" "$WORK/a.log" | tail -4
 fi
 # И новый предел обязан РАБОТАТЬ: опуститься куда угодно мало, надо опуститься туда, где ходят
 # полные пакеты. Зерно поиска — 8 байт, поэтому найденное значение может быть чуть ниже
@@ -264,7 +264,7 @@ if [ "$back" = "$tmtu" ]; then
 else
     bad "путь расширился: пир вернулся к прежнему MTU ($tmtu)"
     printf '     есть: %s\n' "$back"
-    grep -E "MTU|путь" "$WORK/a.log" | tail -4
+    grep -E "MTU|path" "$WORK/a.log" | tail -4
 fi
 
 # ---- хаб перезапустили -------------------------------------------------------

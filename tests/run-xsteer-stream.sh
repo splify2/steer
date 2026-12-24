@@ -137,7 +137,7 @@ sleep 1
 ip netns exec $NSA "$EXT" xsteer vpna --spec "$WORK/a.json" \
     --state-dir "$WORK/state-a" > "$WORK/a.log" 2>&1 &
 
-up_count() { grep -c 'поднялся потоком' "$WORK/hub.log" 2>/dev/null | head -1; }
+up_count() { grep -c 'peer .* is up from' "$WORK/hub.log" 2>/dev/null | head -1; }
 for i in $(seq 1 60); do
     [ "$(up_count)" -ge 1 ] && break
     sleep 0.25
@@ -247,9 +247,9 @@ if [ "$before_up" != "$after_up" ]; then
     echo "--- журнал пира ---"; grep -i 'warn' "$WORK/a.log" | tail -5
 fi
 
-if grep -q 'не расшифровалась' "$WORK/a.log"; then
+if grep -q 'was not decrypted' "$WORK/a.log"; then
     bad "ни одна запись не осталась нерасшифрованной"
-    grep 'не расшифровалась' "$WORK/a.log" | tail -3
+    grep 'was not decrypted' "$WORK/a.log" | tail -3
 else
     ok "ни одна запись не осталась нерасшифрованной"
 fi
@@ -272,7 +272,7 @@ ip netns exec $NSA ip link set dev xsm mtu 1439 up
 ip netns exec $NSA "$EXT" xsteer --config "$WORK/a.conf" --device xsm --stream \
     --stream-port "$PORT" > "$WORK/a2.log" 2>&1 &
 for i in $(seq 1 40); do
-    grep -q 'рукопожатие' "$WORK/a2.log" 2>/dev/null && break
+    grep -q 'handshake with the hub done' "$WORK/a2.log" 2>/dev/null && break
     sleep 0.25
 done
 if ip netns exec $NSA ping -c 3 -W 2 -q -I xsm 10.79.0.1 >/dev/null 2>&1; then

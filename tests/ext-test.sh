@@ -342,7 +342,7 @@ $CC -O2 -w $STEER_INC -o "$BUILD/devupmatch" tests/devupmatch.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/h2.c \
-	src/lib/jsonw.c src/lib/evline.c \
+	src/lib/jsonw.c src/lib/evline.c src/proto/whyen.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
 "$BUILD/devupmatch"
 

@@ -561,7 +561,7 @@ check "  запасной prerouting не считал пакет после п�
 "$BIN" daemon --apply --socket "$tmp/s.sock" $S >"$tmp/d.out" 2>"$tmp/d.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/d.err"' 10
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/d.err"' 10
 old_ifindex="$(cat /sys/class/net/br-lan/ifindex)"
 ip link del br-lan
 mkbridge

@@ -603,9 +603,9 @@ check "source_ip_cidr — вторым ip saddr в правиле доп. гру
 check "исключения-подсети — свой набор" yes "$(has "$L" 'set vpn_ip_c0_e2_x {')"
 check "… с элементом исключения" yes "$(has "$L" 'elements = { 10.10.1.0/24 }')"
 check "… и проверка перед поиском" yes "$(has "$L" 'ip daddr != @vpn_ip_c0_e2_x ip daddr @vpn_ip_c0_e2')"
-check "приложения на роутере — предупреждение" yes "$(has "$E" 'правила про приложения сняты')"
-check "снятые правила набора названы" yes "$(has "$E" 'снято правил: 4')"
-check "предупреждения с уровнем steer[warn]" 0 "$(grep -vc '^steer\[warn\]' "$tmp/logic.err")"
+check "приложения на роутере — предупреждение" yes "$(has "$E" 'app rules are skipped, channel "logic" serves clients')"
+check "снятые правила набора названы" yes "$(has "$E" 'logic.srs: rules skipped: 4 (processes')"
+check "предупреждения с меткой WARN и компонентом" 0 "$(grep -vc '^WARN apply: ' "$tmp/logic.err")"
 
 # ---- 8. IPv6 и пропавший файл ----------------------------------------------------------------
 run v6 env <<EOF
@@ -663,7 +663,7 @@ run gone env <<EOF
 }
 EOF
 check "набора нет: apply не отказывает" 0 "$rc"
-check "… говорит о нём" yes "$(has "$(cat "$tmp/gone.err")" 'nope.srs')"
+check "… говорит о нём" yes "$(has "$(cat "$tmp/gone.err")" 'nope.srs: No such file or directory; channel "gone"')"
 check "… и правило остаётся с пустым набором, а не «весь трафик»" yes "$(has "$(cat "$tmp/gone.nft")" 'ip daddr @vpn_ip')"
 
 # ---- 9. телефон: package_name → UID приложения -----------------------------------------------
@@ -680,12 +680,12 @@ check "телефон: принят" 0 "$rc"
 check "приложение набора — UID в правиле" yes "$(has "$P" 'meta skuid 10123 ct direction original ip daddr @vpn_ip_c0_e')"
 check "«весь трафик приложения» — правило без набора" yes "$(has "$P" 'meta skuid 10200 ct direction original meta nfproto ipv4 ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } meta mark set')"
 check "… и набора у него нет" no "$(has "$P" 'set vpn_all_c0_e')"
-check "клиенты (source_ip_cidr) у канала на телефон сняты" yes "$(has "$(cat "$tmp/phone.err")" 'source_ip_cidr) сняты')"
+check "клиенты (source_ip_cidr) у канала на телефон сняты" yes "$(has "$(cat "$tmp/phone.err")" 'client rules (source_ip_cidr) are skipped')"
 
 printf 'org.telegram.messenger 10123xyz 0\ncom.example.app 999999999999999999999999 0\n' > "$tmp/bad.list"
 run bad_uid env STEER_PLATFORM=android STEER_PACKAGES_LIST="$tmp/bad.list" < "$tmp/phone.json"
 check "битые UID в packages.list не ломают сборку" 0 "$rc"
-check "битые UID не задают клиентов" yes "$(has "$(cat "$tmp/bad_uid.err")" 'на устройстве нет (2)')"
+check "битые UID не задают клиентов" yes "$(has "$(cat "$tmp/bad_uid.err")" '2 apps of the set are not installed')"
 
 # ---- 11. таблица резолвера: выбор клауз и сужение -------------------------------------------
 # Семейство «46»: выход-интерфейс несёт IPv6.
@@ -734,7 +734,7 @@ PY
 EOF
     check "большой смешанный список: принят" 0 "$rc"
     check "… составного набора нет" no "$(has "$(cat "$tmp/big.nft")" 'inet_proto')"
-    check "… и сказано почему" yes "$(has "$(cat "$tmp/big.err")" 'элементов 17001 (больше 16384)')"
+    check "… и сказано почему" yes "$(has "$(cat "$tmp/big.err")" '17001 items (over 16384)')"
     python3 "$FIX/mksrs.py" "$tmp/big6.json" "$tmp/big6.srs"
     run big6 env STEER_NFT_CONCAT=1 <<EOF
 {
@@ -760,7 +760,7 @@ EOF
   ]
 }
 EOF
-    check "IPv6 тоже входит в предел составного набора" yes "$(has "$(cat "$tmp/big6.err")" 'элементов 17001 (больше 16384)')"
+    check "IPv6 тоже входит в предел составного набора" yes "$(has "$(cat "$tmp/big6.err")" '17001 items (over 16384)')"
     check "… и разбиение сохранило IPv6" yes "$(has "$(cat "$tmp/big6.nft")" '2001:db8::84ce')"
 fi
 
@@ -802,7 +802,7 @@ M="$(cat "$tmp/many.nft")"
 check "… первый порт на месте" yes "$(has "$M" '198.51.100.0/24 . 17 . 20000')"
 check "… последний порт на месте" yes "$(has "$M" '198.51.100.0/24 . 17 . 20598')"
 check "… все 300 ящиков" 300 "$(printf '%s' "$M" | grep -o '198.51.100.0/24 \. 17 \. ' | wc -l)"
-check "… без жалоб на пределы" "" "$(grep -E 'больше 64|не вошли' "$tmp/many.err")"
+check "… без жалоб на пределы" "" "$(grep -E '.' "$tmp/many.err")"
 
 python3 - "$tmp/twins.json" <<'PY'
 import json, sys
@@ -875,12 +875,12 @@ EOF
 done
 printf '999.0.0.1\nfirst.example\n203.0.113.8\n' > "$tmp/lines.pfx"
 run sample env < "$tmp/lines0.json"
-check "после битого адреса названы первая доменная строка и её номер" yes "$(has "$(cat "$tmp/sample.err")" '2: «first.example»')"
+check "после битого адреса названы первая доменная строка и её номер" yes "$(has "$(cat "$tmp/sample.err")" 'at line 2: "first.example"')"
 
 mkdir "$tmp/dir"
 sed "s|lines.pfx|dir|" "$tmp/lines0.json" > "$tmp/dir-list.json"
 run unreadable env < "$tmp/dir-list.json"
-check "каталог вместо списка не считается пустым файлом" yes "$(has "$(cat "$tmp/unreadable.err")" 'список канала не читается')"
+check "каталог вместо списка не считается пустым файлом" yes "$(has "$(cat "$tmp/unreadable.err")" 'cannot read the list')"
 
 printf '\nsrsgen: %d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi

@@ -416,7 +416,7 @@ def resources(lab, a, case):
     log = next(lab.log.glob('*-steerd.log'))
     def worker_count():
         need(pid in children(lab.daemon.pid), f'первоначальный VLESS PID {pid} завершился')
-        counts = re.findall(r'потоков (\d+) из (\d+) запрошенных', log.read_text())
+        counts = re.findall(r': (\d+) of (\d+) threads', log.read_text())
         return tuple(map(int, counts[-1])) if counts else None
     actual = wait('подтверждение числа workers', worker_count, 8)
     need(actual == (workers, workers), f'VLESS workers: поднялось {actual[0]}, запрошено {workers}')

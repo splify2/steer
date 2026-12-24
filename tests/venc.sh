@@ -194,7 +194,7 @@ for mode in $modes; do
 			STEER_VENC_TRACE=1 "$PROBE" bulk "$url" "$ECHO" 1 3 >"$W/$name.probe" 2>&1 && rc=0 || rc=$?
 			result "$name: три соединения подряд" $rc
 			if [ "$rtt" = 0rtt ]; then
-				n0=$(grep -c "0-RTT по билету" "$W/$name.probe" || true)
+				n0=$(grep -c "0-RTT with a ticket" "$W/$name.probe" || true)
 				[ "$n0" -eq 2 ] && rc=0 || rc=1
 				result "$name: соединения 2 и 3 — по билету" $rc
 			fi
@@ -263,7 +263,7 @@ xray_start stale "$p" && {
 	result "отклонённый билет назван" $rc
 	grep -Fxq "билет 0-RTT отклонён сервером, будет полное рукопожатие" "$W/stale.out" && rc=0 || rc=1
 	result "подробная причина отказа целиком" $rc
-	[ "$(grep -Fc 'steer[venc]: полное рукопожатие' "$W/stale.out")" -ge 2 ] && rc=0 || rc=1
+	[ "$(grep -Fc 'VLESS encryption: full handshake' "$W/stale.out")" -ge 2 ] && rc=0 || rc=1
 	result "после отказа — полное рукопожатие" $rc
 	xray_stop
 }

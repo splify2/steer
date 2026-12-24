@@ -79,7 +79,7 @@ fail=0
 if [ "$up" = 1 ]; then echo "  устройство поднялось за $dt с (мёртвых узлов перед живым: 4)"; else
     echo "  устройство не поднялось за 60 с"; fail=1; fi
 [ "$up" = 1 ] && { awk -v d="$dt" 'BEGIN{exit !(d < 5.0)}' || { echo "  ОШИБКА: подъём дольше 5 с — кандидаты проверяются по очереди"; fail=1; }; }
-grep -q "выбран live" "$WORK/tun.log" || { echo "  ОШИБКА: выбран не живой узел"; fail=1; }
+grep -q "node live chosen" "$WORK/tun.log" || { echo "  ОШИБКА: выбран не живой узел"; fail=1; }
 if [ "$fail" = 0 ]; then echo "run-tunnel-race: ok"; else
     echo "--- журнал туннеля ---"; tail -15 "$WORK/tun.log" | sed 's/^/  /'; echo "run-tunnel-race: ПРОВАЛ"; fi
 exit "$fail"

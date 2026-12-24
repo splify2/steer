@@ -98,7 +98,7 @@ done
 if ! ip netns exec "$NS" ip link show vl >/dev/null 2>&1; then
     echo "устройство vl не поднялось:"; sed 's/^/  /' "$WORK/tun.log"; exit 1
 fi
-sed -n 's/^/  /p' "$WORK/tun.log" | grep -iE "разгрузк|потоков" || true
+sed -n 's/^/  /p' "$WORK/tun.log" | grep -iE "offload|threads" || true
 
 # Куда угодно, кроме localhost: адрес поддельному серверу не важен, важно попасть в туннель.
 TARGET=203.0.113.7
@@ -157,9 +157,9 @@ if [ -n "$TRACE" ]; then
 fi
 # Какие потоки реально работали: «стало быстрее» и «всё село в одну очередь» в остальных
 # числах выглядят одинаково.
-busy=$(grep -o '^tun-stats\[[0-9]\]' "$WORK/tun.log" 2>/dev/null | sort -u | tr -d 'tun-satsm[]' | tr '\n' ' ')
-work=$(grep '^tun-stats' "$WORK/tun.log" 2>/dev/null | grep -v ' 0.0 МБ/с ' |
-    grep -o '^tun-stats\[[0-9]\]' | sort -u | wc -l)
+busy=$(grep -o 'tun-stats\[[0-9]\]' "$WORK/tun.log" 2>/dev/null | sort -u | tr -d 'tun-satsm[]' | tr '\n' ' ')
+work=$(grep 'tun-stats\[' "$WORK/tun.log" 2>/dev/null | grep -v ' 0.0 MB/s ' |
+    grep -o 'tun-stats\[[0-9]\]' | sort -u | wc -l)
 echo "  потоков с трафиком: $work (всего отчитывалось: $busy)"
 
 awk -v s="$s" -v e="$e" -v ok="$ok" -v n="$STREAMS" -v mb="$MB" -v l="$LOSS" -v d="${dropped:-0}" 'BEGIN{

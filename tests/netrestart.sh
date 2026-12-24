@@ -338,10 +338,10 @@ check "  отбросили правила steer-guard группы" "yes" \
 "$BIN" daemon --watch --watch-period 3 --apply --socket "$tmp/s.sock" $S >"$tmp/d.out" 2>"$tmp/d.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/d.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/d.err"' 15
 wait_for 'grep -q "^wg t0 " "$tmp/st/active" 2>/dev/null' 15
 check "демон: спека применена, выход wg на t0" "1 yes" \
-    "$(grep -c 'спека применена при старте' "$tmp/d.err") $(grep -q '^wg t0 ' "$tmp/st/active" && echo yes || echo no)"
+    "$(grep -c 'INFO daemon: spec applied at startup' "$tmp/d.err") $(grep -q '^wg t0 ' "$tmp/st/active" && echo yes || echo no)"
 STEER_SOCKET="$tmp/s.sock" "$BIN" subscribe $S > "$tmp/sub.out" 2>&1 &
 SUB=$!
 pids="$pids $SUB"
@@ -351,7 +351,7 @@ sleep 4   # первый проход и его следствия — до оп
 # ---- A2. netifd снимает все правила под трафиком ----------------------------------------------
 P0="$(pref_of)"
 W0="$(cnt "$IW" real)" WP0="$(cnt "$IW" pool)" T0="$(cnt "$IT" real1)" G0="$(guards)"
-n0="$(grep -c 'сняты снаружи — возвращены' "$tmp/d.err")"
+n0="$(grep -c 'INFO daemon: output rules were removed by someone else, restored' "$tmp/d.err")"
 send_start 198.18.0.1
 sleep 0.3
 t0="$(now_ms)"
@@ -372,7 +372,7 @@ check "  туннель получал" "yes" \
 check "  окно было, и его закрыл steer-guard (отброшено > 0)" "yes" \
     "$([ $(($(guards) - G0)) -gt 0 ] && echo yes || echo no)"
 check "  в журнале — «возвращены: wg»" "yes" \
-    "$([ "$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d.err")" -gt "$n0" ] && echo yes || echo no)"
+    "$([ "$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d.err")" -gt "$n0" ] && echo yes || echo no)"
 wait_for 'grep -q "\"ev\":\"repaired\"" "$tmp/sub.out"' 3
 check "  подписчику repaired" '{"v":1,"ev":"repaired","outputs":["wg","wg.t0","wg.t2"],"masq":false}' \
     "$(grep '"ev":"repaired"' "$tmp/sub.out" | tail -n 1)"
@@ -382,7 +382,7 @@ sleep 6   # внеочередной проход сторожа после по
 ing_on_br0() { "$real_nft" list chain inet steer ingress_mark 2>/dev/null | grep -q 'device "br0"' && echo yes || echo no; }
 check "A3: до опыта цепочка ingress_mark висит на br0" "yes" "$(ing_on_br0)"
 W0="$(cnt "$IW" real)" WP0="$(cnt "$IW" pool)" T0="$(cnt "$IT" real1)"
-n0="$(grep -c 'устройство раздачи появилось заново' "$tmp/d.err")"
+n0="$(grep -c 'INFO daemon: LAN device appeared again' "$tmp/d.err")"
 send_start 198.18.0.1
 sleep 0.3
 "$real_ip" link del br0
@@ -402,7 +402,7 @@ check "  у провайдера ни одного пакета (отправл�
 check "  цепочка ingress_mark на новом br0 и правило на месте быстрее двух секунд" "yes" \
     "$([ "$(ing_on_br0)" = yes ] && [ "$(ours)" = 1 ] && [ $ms -lt 2000 ] && echo yes || echo "no:$ms ms")"
 check "  в журнале — сверка по новому устройству раздачи" "yes" \
-    "$([ "$(grep -c 'устройство раздачи появилось заново' "$tmp/d.err")" -gt "$n0" ] && echo yes || echo no)"
+    "$([ "$(grep -c 'INFO daemon: LAN device appeared again' "$tmp/d.err")" -gt "$n0" ] && echo yes || echo no)"
 check "  туннель получал" "yes" \
     "$([ $(($(cnt "$IT" real1) - T0)) -gt 20 ] && echo yes || echo "no:$(($(cnt "$IT" real1) - T0))")"
 sleep 6
@@ -441,7 +441,7 @@ for k in 1 2 3 4 5 6; do
     wait_for '[ "$(ours)" = 1 ]' 4 && ok6=$((ok6 + 1))
 done
 check "A6: шесть снятий подряд — правило каждый раз назад (≤ 3 с)" "6" "$ok6"
-check "  в журнале — шторм, одной строкой" "1" "$(grep -c 'снимают снаружи снова и снова' "$tmp/d.err")"
+check "  в журнале — шторм, одной строкой" "1" "$(grep -c 'WARN rules: output rules are being removed again and again' "$tmp/d.err")"
 
 # NETRESTART_KEEP=ФАЙЛ — журнал демона сохранить (разбор упавшего опыта).
 [ -n "${NETRESTART_KEEP:-}" ] && cp "$tmp/d.err" "$NETRESTART_KEEP"
@@ -453,7 +453,7 @@ wait "$D" 2>/dev/null
 "$BIN" daemon --watch --watch-period 3 --apply --socket "$tmp/s.sock" $S >"$tmp/d7.out" 2>"$tmp/d7.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/d7.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/d7.err"' 15
 sleep 4
 TW="$(awk '$1 == "wg" { print $3 }' "$tmp/st/registry")"
 ours6() { "$real_ip" -6 rule show | grep -c "fwmark 0x$MW/"; }
@@ -467,7 +467,7 @@ burst 2001:db8:77::10 20
 check "  IPv6 канала v6 — в туннель, у провайдера ни одного" "yes 0" \
     "$([ $(($(cnt "$IT" real6) - T6)) -ge 18 ] && echo yes || echo "no:$(($(cnt "$IT" real6) - T6))") $(($(cnt "$IW" real6) - W6))"
 W6="$(cnt "$IW" real6)"
-nr0="$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d7.err")"
+nr0="$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d7.err")"
 send_start 2001:db8:77::10
 sleep 0.3
 t0="$(now_ms)"
@@ -478,7 +478,7 @@ echo "     (запрет IPv6 назад через $ms мс после lo down)
 check "  lo down: ядро сняло запрет IPv6, страж вернул его быстрее 300 мс" "yes" \
     "$([ "$(bs6)" = 1 ] && [ $ms -lt 300 ] && echo yes || echo "no:$ms ms")"
 check "  в журнале — «запрет IPv6 … возвращён: wg»" "1" \
-    "$(grep -c 'запрет IPv6 в таблице выхода снят .* возвращён: wg' "$tmp/d7.err")"
+    "$(grep -c 'INFO daemon: IPv6 block in the output table was removed .* restored: wg' "$tmp/d7.err")"
 v6off 1
 wait_for '[ "$(dev6)" = 0 ]' 3
 t0="$(now_ms)"
@@ -493,7 +493,7 @@ echo "     (правила обоих семейств назад через $ms
 check "  правило IPv6 назад быстрым путём стража, быстрее 300 мс" "yes" \
     "$([ "$(ours6)" = 1 ] && [ $ms -lt 300 ] && echo yes || echo "no:$ms ms, $(ours6)")"
 check "  в журнале — «возвращены: wg», а не перепривязка reload" "yes 0" \
-    "$([ "$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d7.err")" -gt "$nr0" ] && echo yes || echo no) $(grep -c 'правила fwmark IPv6 нет' "$tmp/d7.err")"
+    "$([ "$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d7.err")" -gt "$nr0" ] && echo yes || echo no) $(grep -c 'no IPv6 fwmark rule' "$tmp/d7.err")"
 "$real_ip" link set lo up
 v6off 0
 v6up
@@ -528,7 +528,7 @@ ms=$(( $(now_ms) - t0 ))
 echo "     (цепочка ingress, правила и запрет IPv6 назад через $ms мс)"
 check "  цепочка ingress_mark на новом br0, правила обоих семейств и запрет IPv6 — быстрее 500 мс" "yes" \
     "$([ "$(ing_on_br0)" = yes ] && [ "$(ours)" = 1 ] && [ "$(ours6)" = 1 ] && [ $ms -lt 500 ] && echo yes || echo "no:$ms ms")"
-check "  reload не перепривязывал правило IPv6" "0" "$(grep -c 'правила fwmark IPv6 нет' "$tmp/d7.err")"
+check "  reload не перепривязывал правило IPv6" "0" "$(grep -c 'no IPv6 fwmark rule' "$tmp/d7.err")"
 "$real_ip" link set lo up
 v6off 0
 v6up
@@ -554,15 +554,15 @@ printf '#!/bin/sh\nsleep 0.15\nexec %s "$@"\n' "$real_nft" > "$tmp/bin/nft"
 chmod +x "$tmp/bin/ip" "$tmp/bin/nft"
 check "A8: до опыта цепочка ingress_mark на br0" "yes" "$(ing_on_br0)"
 W0="$(cnt "$IW" real)" W6="$(cnt "$IW" real6)"
-nl0="$(grep -c 'устройство раздачи появилось заново' "$tmp/d7.err")"
-nb0="$(grep -c 'привязываю заново' "$tmp/d7.err")"
-nr0="$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d7.err")"
+nl0="$(grep -c 'INFO daemon: LAN device appeared again' "$tmp/d7.err")"
+nb0="$(grep -c 'setting the route again' "$tmp/d7.err")"
+nr0="$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d7.err")"
 send_start 198.18.0.1
 sleep 0.3
 "$real_ip" link del br0
 mkbr
 i=0
-while [ "$(grep -c 'устройство раздачи появилось заново' "$tmp/d7.err")" -le "$nl0" ] && [ $i -lt 300 ]; do
+while [ "$(grep -c 'INFO daemon: LAN device appeared again' "$tmp/d7.err")" -le "$nl0" ] && [ $i -lt 300 ]; do
     sleep 0.01; i=$((i + 1))
 done
 sleep 0.05
@@ -578,13 +578,13 @@ wait_for '[ "$(ing_on_br0)" = yes ]' 10
 msi=$(( $(now_ms) - t0 ))
 echo "     (правила назад через $msr мс, цепочка ingress — через $msi мс после снятия правил)"
 check "  сверка по новому мосту шла, когда сняли правила" "yes" \
-    "$([ "$(grep -c 'устройство раздачи появилось заново' "$tmp/d7.err")" -gt "$nl0" ] && echo yes || echo no)"
+    "$([ "$(grep -c 'INFO daemon: LAN device appeared again' "$tmp/d7.err")" -gt "$nl0" ] && echo yes || echo no)"
 check "  правила обоих семейств назад быстрее 300 мс — стражем, а не сверкой" "yes yes" \
-    "$([ "$(ours)" = 1 ] && [ "$(ours6)" = 1 ] && [ $msr -lt 300 ] && echo yes || echo "no:$msr ms") $([ "$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d7.err")" -gt "$nr0" ] && echo yes || echo no)"
+    "$([ "$(ours)" = 1 ] && [ "$(ours6)" = 1 ] && [ $msr -lt 300 ] && echo yes || echo "no:$msr ms") $([ "$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d7.err")" -gt "$nr0" ] && echo yes || echo no)"
 check "  цепочка ingress_mark на новом br0 быстрее 500 мс" "yes" \
     "$([ "$(ing_on_br0)" = yes ] && [ $msi -lt 500 ] && echo yes || echo "no:$msi ms")"
 check "  сверка выход не перепривязывала" "0" \
-    "$(($(grep -c 'привязываю заново' "$tmp/d7.err") - nb0))"
+    "$(($(grep -c 'setting the route again' "$tmp/d7.err") - nb0))"
 sleep 0.5
 sent="$(send_stop)"
 check "  у провайдера ни одного пакета (отправлено $sent)" "0 0" \
@@ -611,14 +611,14 @@ printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = -f ] && { i=0; while [ ! -e %s ] &
 chmod +x "$tmp/bin/nft"
 TW="$("$real_ip" rule show | grep "fwmark 0x$MW/" | head -n 1 | sed -n 's/.*lookup \([^ ]*\).*/\1/p')"
 W0="$(cnt "$IW" real)" W6="$(cnt "$IW" real6)"
-nb0="$(grep -c 'привязываю заново' "$tmp/d7.err")"
-nr0="$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d7.err")"
+nb0="$(grep -c 'setting the route again' "$tmp/d7.err")"
+nr0="$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d7.err")"
 send_start 198.18.0.1
 sleep 0.3
 h="$("$real_nft" -a list chain inet steer prerouting_mark | grep 'comment "steer:' | head -n 1 | sed -n 's/.*# handle \([0-9]*\).*/\1/p')"
 "$real_nft" delete rule inet steer prerouting_mark handle "$h"
 "$real_ip" route flush table "$TW"
-wait_for '[ "$(grep -c "привязываю заново" "$tmp/d7.err")" -gt "$nb0" ]' 12
+wait_for '[ "$(grep -c "setting the route again" "$tmp/d7.err")" -gt "$nb0" ]' 12
 wait_for '"$real_ip" route show table "$TW" | grep -q default' 10
 sleep 0.15
 busy=no
@@ -635,10 +635,10 @@ echo "     (правила назад через $msr мс после сняти
 touch "$tmp/nft.go"
 check "A9: правила сняты, пока apply-commit сверки ещё идёт" "yes" "$busy"
 check "  правила обоих семейств назад быстрее 300 мс — стражем, а не сверкой" "yes yes" \
-    "$([ "$(ours)" = 1 ] && [ "$(ours6)" = 1 ] && [ $msr -lt 300 ] && echo yes || echo "no:$msr ms") $([ "$(grep -c 'сняты снаружи — возвращены: wg' "$tmp/d7.err")" -gt "$nr0" ] && echo yes || echo no)"
+    "$([ "$(ours)" = 1 ] && [ "$(ours6)" = 1 ] && [ $msr -lt 300 ] && echo yes || echo "no:$msr ms") $([ "$(grep -c 'INFO daemon: output rules were removed by someone else, restored: wg' "$tmp/d7.err")" -gt "$nr0" ] && echo yes || echo no)"
 sleep 1.5
 check "  выход перепривязывался один раз — до снятия, не после" "1" \
-    "$(($(grep -c 'привязываю заново' "$tmp/d7.err") - nb0))"
+    "$(($(grep -c 'setting the route again' "$tmp/d7.err") - nb0))"
 sent="$(send_stop)"
 check "  у провайдера ни одного пакета (отправлено $sent)" "0 0" \
     "$(($(cnt "$IW" real) - W0)) $(($(cnt "$IW" real6) - W6))"
@@ -700,7 +700,7 @@ PY
 : > "$tmp/up.log"
 python3 "$tmp/up.py" 15615 "$tmp/up.log" & UP=$!
 pids="$pids $UP"
-"$BIN" dnsd $BS --listen-port 15611 --upstream-port 15615 >"$tmp/dnsd.log" 2>&1 & DN=$!
+STEER_LOG_LEVEL=debug:dnsd "$BIN" dnsd $BS --listen-port 15611 --upstream-port 15615 >"$tmp/dnsd.log" 2>&1 & DN=$!
 pids="$pids $DN"
 wait_for 'grep -q "listening on" "$tmp/dnsd.log"' 5
 state_row() {
@@ -709,7 +709,7 @@ state_row() {
          END { if (ok) print "yes"; else print "no" }' "$tmp/bst/fakeip.state"
 }
 check "B: резолвер поднят до набора правил — подмену ставить некуда" "yes" \
-    "$(grep -q '0 map rehydrated' "$tmp/dnsd.log" && echo yes || echo no)"
+    "$(grep -q ' 0 in the map' "$tmp/dnsd.log" && echo yes || echo no)"
 "$BIN" apply $BS >/dev/null 2>&1
 check "  набор правил поставлен (карта засеяна из файла)" "1" \
     "$("$real_nft" list map inet steer fakeip 2>/dev/null | grep -c '198.18.0.2 : 203.0.113.10')"
@@ -751,11 +751,11 @@ check "  и карта fakeip6 — с настоящим IPv6 n2" "1" \
 check "  клиент с кэшем DNS не теряет связь: туннель получал (отправлено $sent), без подмены — ни одного" "yes 0" \
     "$([ $(($(cnt "$IT" real1) - T0)) -gt 50 ] && echo yes || echo "no:$(($(cnt "$IT" real1) - T0))") $(($(nomap) - N0))"
 check "  у провайдера ни одного" "0" "$(($(cnt "$IW" real) - W0))"
-n0="$(grep -c 'map, .* routes re-asserted' "$tmp/dnsd.log")"
+n0="$(grep -c 'map entries, .* set elements restored' "$tmp/dnsd.log")"
 kill -HUP "$DN"
-wait_for '[ "$(grep -c "map, .* routes re-asserted" "$tmp/dnsd.log")" -gt "$n0" ]' 5
+wait_for '[ "$(grep -c "map entries, .* set elements restored" "$tmp/dnsd.log")" -gt "$n0" ]' 5
 check "  SIGHUP (таблица появилась): резолвер ставит подмену по сохранённым адресам" "3" \
-    "$(grep 'map, .* routes re-asserted' "$tmp/dnsd.log" | tail -n 1 | sed -n 's/.*fake-IP: \([0-9]*\) map.*/\1/p')"
+    "$(grep 'map entries, .* set elements restored' "$tmp/dnsd.log" | tail -n 1 | sed -n 's/.*fake-IP: \([0-9]*\) map.*/\1/p')"
 kill "$DN" 2>/dev/null
 wait "$DN" 2>/dev/null
 "$BIN" down --state-dir "$tmp/bst" >/dev/null 2>&1
@@ -766,7 +766,7 @@ wait "$DN" 2>/dev/null
 "$BIN" daemon --watch --watch-period 2 --apply --socket "$tmp/c.sock" $S >"$tmp/c.out" 2>"$tmp/c.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/c.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/c.err"' 15
 wait_for 'grep -q "^wg t0 " "$tmp/st/active" 2>/dev/null' 15
 sleep 4
 chan_rules() { "$real_nft" list chain inet steer prerouting_mark 2>/dev/null | grep -c 'comment "steer:'; }
@@ -788,22 +788,22 @@ for k in 1 2 3; do
 done
 check "C1: три снятых правила канала — каждое вернула сверка прохода" "3" "$ok"
 del_chan
-wait_for 'grep -q "починок по сверке уже 3" "$tmp/c.err"' 10
-check "  четвёртое — отказ по лимиту, строка в журнале" "1" "$(grep -c 'починок по сверке уже 3' "$tmp/c.err")"
+wait_for 'grep -q "it was repaired 3 times" "$tmp/c.err"' 10
+check "  четвёртое — отказ по лимиту, строка в журнале" "1" "$(grep -c 'it was repaired 3 times' "$tmp/c.err")"
 sleep 6
 check "  строка одна на окно, правило не вернулось" "1 $((R0 - 1))" \
-    "$(grep -c 'починок по сверке уже 3' "$tmp/c.err") $(chan_rules)"
+    "$(grep -c 'it was repaired 3 times' "$tmp/c.err") $(chan_rules)"
 # Мост снят и не вернулся: расхождение (цепочку сняло ядро) находит проход — оно объяснимо
 # пропажей устройства раздачи и идёт мимо исчерпанного лимита.
 "$real_ip" link del br0
-wait_for 'grep -q "после пересоздания устройства раздачи" "$tmp/c.err"' 10
+wait_for 'grep -q "after a LAN device was recreated" "$tmp/c.err"' 10
 check "C2: мост пропал — сверка прохода мимо лимита (расхождение объяснимо)" "yes" \
-    "$(grep -q 'после пересоздания устройства раздачи' "$tmp/c.err" && echo yes || echo no)"
+    "$(grep -q 'after a LAN device was recreated' "$tmp/c.err" && echo yes || echo no)"
 mkbr
 wait_for '[ "$(ing_on_br0)" = yes ]' 5
 check "  мост вернулся — цепочка ingress на месте" "yes" "$(ing_on_br0)"
 sleep 2
-n0="$(grep -c 'устройство раздачи появилось заново' "$tmp/c.err")"
+n0="$(grep -c 'INFO daemon: LAN device appeared again' "$tmp/c.err")"
 ok=0
 for k in 1 2 3 4 5; do
     "$real_ip" link del br0
@@ -813,7 +813,7 @@ for k in 1 2 3 4 5; do
 done
 check "C3: пять пересозданий моста подряд при исчерпанном лимите — цепочка каждый раз назад" "5" "$ok"
 check "  сверок по новому устройству раздачи — пять" "5" \
-    "$(($(grep -c 'устройство раздачи появилось заново' "$tmp/c.err") - n0))"
+    "$(($(grep -c 'INFO daemon: LAN device appeared again' "$tmp/c.err") - n0))"
 [ -n "${NETRESTART_KEEP:-}" ] && cp "$tmp/c.err" "$NETRESTART_KEEP.c"
 kill "$D" 2>/dev/null
 wait "$D" 2>/dev/null
@@ -828,7 +828,7 @@ wait "$D" 2>/dev/null
 "$BIN" daemon --watch --watch-period 3 --apply --socket "$tmp/s.sock" $S >"$tmp/r1.out" 2>"$tmp/r1.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/r1.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/r1.err"' 15
 sleep 2
 W0="$(cnt "$IW" real)" WP0="$(cnt "$IW" pool)" T0="$(cnt "$IT" real1)"
 send_start 198.18.0.1
@@ -839,7 +839,7 @@ wait "$D" 2>/dev/null
 "$BIN" daemon --watch --watch-period 3 --apply --socket "$tmp/s.sock" $S >"$tmp/r2.out" 2>"$tmp/r2.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/r2.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/r2.err"' 15
 sleep 0.5
 sent="$(send_stop)"
 check "R1: перезапуск службы под трафиком — у провайдера ни одного пакета (отправлено $sent)" "0 0" \
@@ -856,7 +856,7 @@ wait "$D" 2>/dev/null
 "$BIN" daemon --watch --watch-period 3 --apply --socket "$tmp/s.sock" $S >"$tmp/r3.out" 2>"$tmp/r3.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/r3.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/r3.err"' 15
 sleep 0.5
 sent="$(send_stop)"
 leak=$(( $(cnt "$IW" real) - W0 + $(cnt "$IW" pool) - WP0 ))

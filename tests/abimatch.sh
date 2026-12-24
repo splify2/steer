@@ -134,7 +134,7 @@ has "emit: плохое имя и перевод строки — отказ" "$
 has "on_event получил событие подписки" "$out" 'EVENT {"v":1,"ev":"abievent","a":1,"b":"x"}'
 has "set_status → status выхода" "$out" 'STATUS_OUT ,"plugin":{"up":true,"out":"wan"}'
 has "fini при остановке" "$out" "FINI"
-has "журнал плагина с приставкой steer[id]" "$out" "steer[abitest] INIT"
+has "журнал плагина — INFO plugin: id" "$out" "INFO plugin: abitest: INIT"
 
 # ---- 4. цикл: таймеры, дескрипторы, имена, HTTPS -----------------------------------------------
 st
@@ -178,7 +178,7 @@ out="$("$HOST" "$tmp/ok.so" abitest watchdog 2>&1)"
 has "сторож: срок принадлежит текущему вызову" "$out" 'WATCH done'
 has "сторож: время без знакового переполнения" "$out" 'CLOCK ok'
 out="$(LC_ALL=C ABI_NO_THREAD=1 "$HOST" "$tmp/ok.so" abitest load 2>&1)"
-has "сторож: причина отказа pthread_create" "$out" 'сторожевой поток не создан: Resource temporarily unavailable'
+has "сторож: причина отказа pthread_create" "$out" 'WARN plugin: watchdog thread not started: Resource temporarily unavailable'
 
 # ---- 6. падения, журнал, отключение ------------------------------------------------------------------
 crash_of() {   # crash_of ФАЙЛ СЦЕНАРИЙ — одна жизнь процесса; код выхода в $rc, вывод в $out
@@ -190,7 +190,7 @@ crash_of "$tmp/crashhealth.so" health 2>/dev/null
 check "падение в вызове — процесс умер от SIGSEGV" 139 "$rc"
 has "запись: плагин, функция, сигнал, где" "$(cat "$tmp/st/plugin/so.crash")" "abitest health SIGSEGV "
 has "запись: падение в коде .so" "$(cat "$tmp/st/plugin/so.crash")" " so"
-has "человеку в журнал" "$out" "steer[err] plugin: abitest упал: health SIGSEGV"
+has "человеку в журнал" "$out" "ERROR plugin: abitest crashed: health SIGSEGV"
 crash_of "$tmp/crashhealth.so" health 2>/dev/null
 crash_of "$tmp/crashhealth.so" health 2>/dev/null
 check "три записи за окно" 3 "$(grep -c '^abitest ' "$tmp/st/plugin/so.crash")"
@@ -284,11 +284,11 @@ if [ -x "$STEERD" ]; then
     daemon "$tmp/ok.so"
     sleep 0.3
     s="$(PATH="$tmp/bin:$PATH" "$STEERD" ctl --socket "$tmp/d/s.sock" status 2>&1 | sed 's/\\"/"/g')"
-    has "steerd: плагин загружен из so.load" "$(cat "$tmp/d/err")" "abitest 1.0.0 загружен (.so)"
+    has "steerd: плагин загружен из so.load" "$(cat "$tmp/d/err")" "INFO plugin: abitest 1.0.0 loaded (.so)"
     has "steerd: status показывает плагин" "$s" '"plugins_so":[{"id":"abitest","state":"loaded","crashes":0,"version":"1.0.0"}]'
     has "steerd: каталог состояния плагина создан" "$([ -d "$tmp/d/state/plugin/abitest" ] && echo yes)" "yes"
     kill -TERM "$SRVPID" 2>/dev/null; wait "$SRVPID" 2>/dev/null
-    has "steerd: fini при остановке" "$(cat "$tmp/d/err")" "steer[abitest] FINI"
+    has "steerd: fini при остановке" "$(cat "$tmp/d/err")" "INFO plugin: abitest: FINI"
     # Падение демона из таймера плагина — три раза, на четвёртом старте плагин OFF, демон живёт.
     daemon "$tmp/crashtimer.so"
     for n in 1 2; do
@@ -339,7 +339,7 @@ if [ -x ./build/steerd-static ]; then
     i=0
     while [ $i -lt 50 ] && [ ! -S "$tmp/ss.sock" ]; do sleep 0.1; i=$((i + 1)); done
     sleep 0.3
-    has "steerd-static: отказ в журнале" "$(cat "$tmp/ss.err")" "эта сборка steerd статическая"
+    has "steerd-static: отказ в журнале" "$(cat "$tmp/ss.err")" "ERROR plugin: abitest not loaded: this steerd is a static build"
     check "steerd-static: демон жив" 1 "$(kill -0 "$SP" 2>/dev/null && echo 1 || echo 0)"
     kill -TERM "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
 fi
@@ -359,7 +359,7 @@ if [ -f "$SDK/include/steer/plugin.h" ]; then
         cc -shared -fPIC -fvisibility=hidden -O2 -I"$tmp/inc" -DPLUGIN_ID='"example-so"' -DPLUGIN_VERSION='"0.0.0"' \
             -o "$tmp/example-so.so" "$SDK/templates/so/src/example.c" $LF -Wl,-soname,example-so.so
         st
-        r="$("$HOST" "$tmp/example-so.so" example-so load 2>&1 | grep -E '^LOAD|steer\[example-so\]' | tr '\n' ' ')"
+        r="$("$HOST" "$tmp/example-so.so" example-so load 2>&1 | grep -E '^LOAD|plugin: example-so' | tr '\n' ' ')"
         has "шаблон SDK грузится" "$r" "LOAD rc=0 state=1"
         has "шаблон SDK: init с таблицей ядра" "$r" "example-so 0.0.0 загружен, ядро "
     fi

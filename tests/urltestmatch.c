@@ -267,7 +267,7 @@ int main(void) {
     check("  причина названа: https:// в этой сборке нет", 1, strstr(urltest_why(), "https://") != NULL);
     check("негодный адрес — итог сразу", 1,
           urltest_start(g_l, "gopher://x/", AF_INET, 0, NULL, 1000, on_done, NULL, &ms) == NULL && ms == -1);
-    check("  причина названа: адрес негоден", 1, strstr(urltest_why(), "негоден") != NULL);
+    check("  причина названа: адрес негоден", 1, strstr(urltest_why(), "bad test URL") != NULL);
     ms = 5;
     check("IPv6 к литералу IPv4 — итог сразу: -1 (AAAA не спросить)", 1,
           urltest_start(g_l, "http://127.0.0.1/", AF_INET6, 0, NULL, 1000, on_done, NULL, &ms) == NULL &&
@@ -295,17 +295,17 @@ int main(void) {
     check("200 — тоже годен", 1, run(url, 2000, NULL) >= 0);
     url_of(url, sizeof(url), M404, "/");
     check("404 — не измерилось", -1, run(url, 2000, NULL));
-    check("  причина: ответ 404 вместо 204/200", 1, strstr(g_whyc, "ответ 404 вместо 204/200") != NULL);
+    check("  причина: ответ 404 вместо 204/200", 1, strstr(g_whyc, "HTTP 404 instead of 204/200") != NULL);
     url_of(url, sizeof(url), MGARBAGE, "/");
     check("мусор вместо HTTP — не измерилось", -1, run(url, 2000, NULL));
-    check("  причина: не похож на HTTP", 1, strstr(g_whyc, "не похож на HTTP") != NULL);
+    check("  причина: не похож на HTTP", 1, strstr(g_whyc, "is not HTTP") != NULL);
     url_of(url, sizeof(url), MCLOSE, "/");
     check("закрыл без ответа — не измерилось", -1, run(url, 2000, NULL));
-    check("  причина: закрыто до ответа", 1, strstr(g_whyc, "закрыто до ответа") != NULL);
+    check("  причина: закрыто до ответа", 1, strstr(g_whyc, "closed before the answer") != NULL);
     url_of(url, sizeof(url), MSILENT, "/");
     r = run(url, 500, &took);
     check("молчит — не измерилось по сроку", -1, r);
-    check("  причина: срок вышел, ответа нет", 1, strstr(g_whyc, "срок вышел: ответа нет") != NULL);
+    check("  причина: срок вышел, ответа нет", 1, strstr(g_whyc, "timed out: no answer") != NULL);
     check("  срок соблюдён (≈500 мс)", 1, took >= 450 && took < 1400);
     url_of(url, sizeof(url), MSPLIT, "/");
     r = run(url, 2000, NULL);
@@ -320,7 +320,7 @@ int main(void) {
     close(dead);
     snprintf(url, sizeof(url), "http://127.0.0.1:%u/", ntohs(da.sin_port));
     check("порт закрыт — не измерилось", -1, run(url, 2000, NULL));
-    check("  причина: соединение отвергнуто", 1, strstr(g_whyc, "соединение:") != NULL &&
+    check("  причина: соединение отвергнуто", 1, strstr(g_whyc, "connect:") != NULL &&
           strstr(g_whyc, strerror(ECONNREFUSED)) != NULL);
 
     /* Имя, а не литерал: через рабочий поток gaiw, затем из кэша. */
@@ -346,7 +346,7 @@ int main(void) {
     /* Имя, которого нет: -1 (по отказу DNS или по сроку). */
     check("несуществующее имя — не измерилось", -1, run("http://no-such-host.invalid/", 2500, NULL));
     check("  причина: имя не разрешилось (или срок на DNS вышел)", 1,
-          strstr(g_whyc, "не разрешилось") != NULL);
+          strstr(g_whyc, "not resolved") != NULL);
 
     /* IPv6: имя с AAAA на ::1 — запрос из сокета AF_INET6 доходит до ответчика на [::1], а тот же
      * адрес по IPv4 — нет (там ответчика на этом порту нет). Нет IPv6 на петле или имени с AAAA —

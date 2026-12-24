@@ -35,7 +35,7 @@ for option in --report --punch-out; do
     done
 done
 expect "fit без права создавать файлы" 0 denied fit "$tmp/in" --report "$tmp/link"
-grep -Fq "steer[warn] fit:" "$tmp/err" && grep -q '"fits":true' "$tmp/target/saved" || exit 1
+grep -Fq "WARN steer: fit:" "$tmp/err" && grep -q '"fits":true' "$tmp/target/saved" || exit 1
 expect "fit при отказе синхронизации каталога" 2 dir fit "$tmp/in" --report "$tmp/link"
 grep -Fq "не сохранить изменения каталога $tmp/target/" "$tmp/err" || exit 1
 expect "srs после сигнала" 0 signal srs-read tests/srs/youtube.srs --out "$tmp/dom"

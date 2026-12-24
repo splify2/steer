@@ -233,7 +233,7 @@ h6_none="$(h6 '')"
 h6_r="$(h6 ', ipv6: routed, prefix: "2001:db8:1::/56"')"
 check "ipv6: routed на телефоне — набор правил как без ключа" "$h6_none" "$h6_r"
 check "  и apply говорит, что ключ не действует" "1" \
-    "$(grep -c 'ipv6: routed на этой платформе не действует' "$tmp/h6.err")"
+    "$(grep -c 'ipv6: routed has no effect on this platform' "$tmp/h6.err")"
 h6_n="$(h6 ', ipv6: nat')"
 check "ipv6: nat на телефоне — набор правил как без ключа" "$h6_none" "$h6_n"
 h6_o="$(h6 ', ipv6: off')"

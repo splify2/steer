@@ -77,7 +77,7 @@ done
 if ! ip netns exec "$NS" ip link show vl >/dev/null 2>&1; then
     echo "устройство vl не поднялось:"; sed 's/^/  /' "$WORK/tun.log"; exit 1
 fi
-grep -iE "разгрузк|потоков" "$WORK/tun.log" | sed 's/^/  /' || true
+grep -iE "offload|threads" "$WORK/tun.log" | sed 's/^/  /' || true
 
 TARGET=203.0.113.8
 ip netns exec "$NS" ip route replace "$TARGET/32" dev vl
@@ -119,7 +119,7 @@ echo "  пакетов в TUN за прогон: $txp"
 [ "${txp:-0}" -lt 200 ] || { echo "  ОШИБКА: TCP шёл через TUN, а не через слушатель"; fail=1; }
 echo "  прямое подключение к порту модуля: $direct"
 [ "$direct" = "закрыто" ] || { echo "  ОШИБКА: прямое подключение к порту модуля не закрыто"; fail=1; }
-if grep -q "слушатель TCP .* не встал" "$WORK/tun.log"; then echo "  ОШИБКА: слушатель не встал"; fail=1; fi
+if grep -q "no TCP listener on port\|cannot add the TCP listener" "$WORK/tun.log"; then echo "  ОШИБКА: слушатель не встал"; fail=1; fi
 
 if [ "$fail" = 0 ]; then echo "run-tunnel-redirect: рабочих $THREADS, соединений $CONNS: ok"; else
     echo "--- журнал туннеля ---"; grep -v "^tun-stats" "$WORK/tun.log" | tail -${TAILN:-20} | sed 's/^/  /'; echo "run-tunnel-redirect: ПРОВАЛ"; exit 1; fi

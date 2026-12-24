@@ -63,7 +63,7 @@ static int cmd_seen(const char *needle) {
  * У подъёма устройства нет ни возвращаемого значения, ни следующей команды, по которой можно
  * судить со стороны: единственное его наблюдаемое следствие при отказе — строка в журнале.
  * Поэтому stderr на время вызова уводится в файл. Уровень строки проверяется отдельно:
- * `steer[warn]` против `steer[info]` — это контракт с интерфейсом, а не оформление. */
+ * WARN против INFO — по нему отбирает logread, это не оформление. */
 static char g_logpath[] = "/tmp/hubmatch-log.XXXXXX";
 static int  g_logfd = -1, g_saved_err = -1;
 static char g_log[8192];
@@ -1343,13 +1343,13 @@ int main(void) {
         check("маршрут к сети второго пира", 1,
               cmd_seen("ip route replace 192.168.9.0/24 dev xshub-tst0"));
         check("0.0.0.0/0 маршрутом не заводится", 0, cmd_seen("route replace 0.0.0.0/0"));
-        check("на успешном подъёме журнал молчит", 0, log_lines_with(log, "steer["));
+        check("на успешном подъёме журнал молчит", 0, log[0] != 0);
 
         g_cmd_n = 0; g_fail_on = "addr replace";
         log_begin();
         hub_dev_up(DEV);
         log = log_end();
-        check("отказ адреса назван предупреждением", 1, log_lines_with(log, "steer[warn]") > 0);
+        check("отказ адреса назван предупреждением", 1, log_lines_with(log, "WARN ") > 0);
         check("и в нём сам адрес — видно, что именно не встало", 1,
               strstr(log, "10.77.0.1/24") != NULL);
         check("остальные команды всё равно отданы", 4, g_cmd_n);
@@ -1358,7 +1358,7 @@ int main(void) {
         log_begin();
         hub_dev_up(DEV);
         log = log_end();
-        check("отказ подъёма назван предупреждением", 1, log_lines_with(log, "steer[warn]") > 0);
+        check("отказ подъёма назван предупреждением", 1, log_lines_with(log, "WARN ") > 0);
         check("названы обе настройки той команды — MTU тоже", 1,
               strstr(log, "1380") != NULL);
 
@@ -1369,13 +1369,13 @@ int main(void) {
         log_begin();
         hub_dev_up(DEV);
         log = log_end();
-        check("отказ маршрута к сети пира назван", 1, log_lines_with(log, "steer[warn]") > 0);
+        check("отказ маршрута к сети пира назван", 1, log_lines_with(log, "WARN ") > 0);
         check("и названа именно та сеть, что не встала", 1,
               strstr(log, "192.168.9.0/24") != NULL);
         check("а сеть, маршрут к которой встал, в журнале не поминается", 0,
               strstr(log, "10.77.2.0/24") != NULL);
         check("ровно одна строка — по одному отказу, не по всем пирам", 1,
-              log_lines_with(log, "steer[warn]"));
+              log_lines_with(log, "WARN "));
     }
 
     printf(fails ? "\nПРОВАЛОВ: %d\n" : "\nвсе проверки прошли\n", fails);

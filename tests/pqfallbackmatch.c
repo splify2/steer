@@ -23,6 +23,7 @@ extern long tr_nopq_ttl_s;      /* шов trsec.c */
 static char g_cur[64];
 static int g_dials, g_hs, g_last_pq, g_short_hello_profile;
 
+const char *transport_strerror(int rc) { (void)rc; return ""; }
 int tr_dial(const char *host, uint16_t port, int timeout_s) {
     (void)port; (void)timeout_s;
     g_dials++;

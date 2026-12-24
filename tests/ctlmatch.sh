@@ -328,7 +328,7 @@ if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1 &&
    setpriv --reuid 65533 --regid 65533 --clear-groups true 2>/dev/null; then
     r="$(setpriv --reuid 65534 --regid 65534 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" status)"
     check "uid 65534 — denied" "denied" "$(printf '%s' "$r" | j error)"
-    check "  и отказ записан в журнал сервера" "1" "$(grep -c 'steer\[warn\] ctl: отказ: uid 65534' "$tmp/serve.err")"
+    check "  и отказ записан в журнал сервера" "1" "$(grep -c 'WARN daemon: denied: uid 65534' "$tmp/serve.err")"
     r="$(setpriv --reuid 65533 --regid 65533 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" version)"
     check "uid из --allow-uid — пускается" "0" "$(printf '%s' "$r" | j code)"
     r="$(setpriv --reuid 65533 --regid 65533 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" dns-map)"
@@ -359,7 +359,7 @@ for i in range(400):
 print(got)
 PY
     chmod 644 "$tmp/flood.py"
-    d0="$(grep -c 'ctl: отказ: uid 65534' "$tmp/serve.err")"
+    d0="$(grep -c 'daemon: denied: uid 65534' "$tmp/serve.err")"
     t0="$(date +%s)"
     setpriv --reuid 65534 --regid 65534 --clear-groups python3 "$tmp/flood.py" "$tmp/s.sock" > "$tmp/flood.out" 2>/dev/null &
     FL=$!
@@ -369,8 +369,8 @@ PY
     t1="$(date +%s)"
     check "  400 чужих соединений по мегабайту разобраны быстро (≤ 10 с)" "yes" "$([ $((t1 - t0)) -le 10 ] && echo yes || echo "no: $((t1 - t0)) с")"
     check "  в журнале не строка на каждого (5 за минуту и одна о пределе)" "yes" \
-        "$([ $(($(grep -c 'ctl: отказ: uid 65534' "$tmp/serve.err") - d0)) -le 6 ] && echo yes || echo no)"
-    check "  и сказано, что дальше счёт молча" "1" "$(grep -c 'отказов больше 5 за минуту, дальше считаю молча' "$tmp/serve.err")"
+        "$([ $(($(grep -c 'daemon: denied: uid 65534' "$tmp/serve.err") - d0)) -le 6 ] && echo yes || echo no)"
+    check "  и сказано, что дальше счёт молча" "1" "$(grep -c 'over 5 per minute, counting the rest silently' "$tmp/serve.err")"
     check "  чужой процесс ответ получал (denied, а не сброс)" "yes" \
         "$([ "$(cat "$tmp/flood.out" 2>/dev/null || echo 0)" -gt 0 ] && echo yes || echo no)"
     check "  после потока сервер отвечает" "0" "$(ctl version | j code)"
@@ -620,7 +620,7 @@ for i in range(int(sys.argv[3])):
     s.sendall(b"reload\n"); s.shutdown(socket.SHUT_WR)
     while s.recv(65536): pass
     s.close()
-    if i % 25 == 0 and "не забирает события" in open(sys.argv[2], errors="replace").read():
+    if i % 25 == 0 and "a subscriber does not read events" in open(sys.argv[2], errors="replace").read():
         break
 print(i + 1)
 PY
@@ -630,7 +630,7 @@ wait_for '[ -e "$tmp/slow.ready" ]' 5
 sleep 0.2
 n="$(python3 "$tmp/flood.py" "$tmp/s.sock" "$tmp/serve.err" 3000)"
 check "медленный подписчик отключён по переполнению очереди" "1" \
-    "$(grep -c 'подписчик не забирает события' "$tmp/serve.err")"
+    "$(grep -c 'WARN daemon: a subscriber does not read events' "$tmp/serve.err")"
 touch "$tmp/slow.stop"; wait $SLOW 2>/dev/null
 check "  и видит закрытое соединение" "closed" "$(cat "$tmp/slow.out")"
 check "  демон отвечает остальным" "0" "$(ctl version | j code)"
@@ -713,7 +713,7 @@ ipv6 udp 41001 vpn - cnt" "$(printf '%s\n' "$out" | grep -v '^total')"
     kill $CPY 2>/dev/null; wait $CPY 2>/dev/null
     "$real_nft" delete table inet ctt
 
-    "$BIN" dnsd --spec "$tmp/spec.json" --state-dir "$tmp/state" \
+    STEER_LOG_LEVEL="info debug:dnsd" "$BIN" dnsd --spec "$tmp/spec.json" --state-dir "$tmp/state" \
         --fakeip-state "$tmp/state/fakeip" 2>"$tmp/dnsd.err" &
     DNSD=$!
     wait_for '[ -s "$tmp/state/dnsd.sig" ]' 5
@@ -760,7 +760,7 @@ only-tcp.test null null 1" \
         "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j reload.dnsd)"
     sleep 0.5
     check "  резолвер жив и перечитал списки" "yes 2" \
-        "$(kill -0 $DNSD 2>/dev/null && echo yes || echo no) $(grep -c 'channel .*rule(s)' "$tmp/dnsd.err")"
+        "$(kill -0 $DNSD 2>/dev/null && echo yes || echo no) $(grep -c 'DEBUG dnsd: channel .* rules$' "$tmp/dnsd.err")"
     spec D3.json "$tmp/p1.lst" "$tmp/d1.lst,$tmp/d2.lst" "Мои сайты"
     r="$(ctl apply < "$tmp/D3.json")"
     check "apply со сменой состава доменных каналов: резолверу перезапуск" "0 restart" \
@@ -958,7 +958,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     check "  процессов на проход нет (новых PID в пространстве демона за 6 с, кроме своих)" "0" \
         "$(( p1 - p0 - 1 ))"
     check "  журнал сторожа — с уровнем" "0" \
-        "$(grep -v '^steer\[\(warn\|info\)\]' "$tmp/w.err" | grep -c .)"
+        "$(grep -v '^\(ERROR\|WARN\|INFO\|DEBUG\) [a-z0-9]*: ' "$tmp/w.err" | grep -c .)"
     wstop
     ip link del sw1; ip link del sw2
     kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null

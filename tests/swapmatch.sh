@@ -481,7 +481,7 @@ sleep 0.3
 "$BIN" daemon --apply --socket "$tmp/s.sock" $S >"$tmp/d.out" 2>"$tmp/d.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/d.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/d.err"' 15
 sleep 0.5
 kill -9 "$D" 2>/dev/null
 wait "$D" 2>/dev/null
@@ -489,7 +489,7 @@ wait "$D" 2>/dev/null
 "$BIN" daemon --apply --socket "$tmp/s.sock" $S >"$tmp/d2.out" 2>"$tmp/d2.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/d2.err"' 15
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/d2.err"' 15
 sleep 0.5
 # Расхождение с ядром (чужой набор в нашей таблице): reload демона ставит набор правил заново —
 # apply-commit --ruleset, тот же путь, что после снятого руками правила.
@@ -604,15 +604,15 @@ while True:
 PY
 python3 "$tmp/up.py" 15575 & UP=$!
 pids="$pids $UP"
-"$BIN" dnsd $CS --listen-port 15571 --upstream-port 15575 >"$tmp/dnsd.log" 2>&1 & DN=$!
+STEER_LOG_LEVEL=debug:dnsd "$BIN" dnsd $CS --listen-port 15571 --upstream-port 15575 >"$tmp/dnsd.log" 2>&1 & DN=$!
 pids="$pids $DN"
-wait_for 'grep -q "routes re-asserted" "$tmp/dnsd.log"' 5
+wait_for 'grep -q "set elements restored" "$tmp/dnsd.log"' 5
 check "  резолвер поднялся, отрезок тот же" "198.18.0.1-198.18.0.3" "$(els "$CA")"
 printf 'x1.a.test\nx3.a.test\n' > "$tmp/a.lst"
 printf 'zz.b.test\nx2.a.test\n' > "$tmp/b.lst"
-n0="$(grep -c 'routes re-asserted' "$tmp/dnsd.log")"
+n0="$(grep -c 'set elements restored' "$tmp/dnsd.log")"
 kill -HUP "$DN"
-wait_for '[ "$(grep -c "routes re-asserted" "$tmp/dnsd.log")" -gt "$n0" ]' 5
+wait_for '[ "$(grep -c "set elements restored" "$tmp/dnsd.log")" -gt "$n0" ]' 5
 check "имя ушло в другой канал: отрезок разделён, соседи на месте" "198.18.0.1, 198.18.0.3" "$(els "$CA")"
 check "  адрес — в наборе нового канала" "198.18.0.2" "$(els "$CB")"
 kill "$DN" 2>/dev/null
@@ -656,13 +656,13 @@ EOF
 mkdir -p "$tmp/rst"
 printf 's19.test\t198.18.0.1\t203.0.113.10\n' > "$tmp/rst/fakeip.state"
 "$BIN" down --state-dir "$tmp/st" >/dev/null 2>&1
-"$BIN" daemon --supervise --apply --socket "$tmp/r.sock" --spec "$tmp/rspec.json" \
+STEER_LOG_LEVEL="info debug:dnsd" "$BIN" daemon --supervise --apply --socket "$tmp/r.sock" --spec "$tmp/rspec.json" \
     --state-dir "$tmp/rst" --dnsd-flag --listen-port --dnsd-flag 15581 \
     --dnsd-flag --upstream-port --dnsd-flag 15575 >"$tmp/rd.out" 2>"$tmp/rd.err" &
 D=$!
 pids="$pids $D"
-wait_for 'grep -q "спека применена при старте" "$tmp/rd.err"' 15
-wait_for 'grep -q "channel .*rule(s)" "$tmp/rd.err"' 5
+wait_for 'grep -q "INFO daemon: spec applied at startup" "$tmp/rd.err"' 15
+wait_for 'grep -q "DEBUG dnsd: channel .* rules$" "$tmp/rd.err"' 5
 tabr="$("$BIN" dnsd-table --spec "$tmp/rspec.json" --state-dir "$tmp/rst" 2>/dev/null)"
 RS="$(printf '%s\n' "$tabr" | awk -F'|' '$5 == "r" { print $1 }')"
 FS="$(printf '%s\n' "$tabr" | awk -F'|' '$5 == "s" { print $1 }')"
@@ -838,7 +838,7 @@ start7() {   # start7 ЖУРНАЛ
         --dnsd-flag 15591 --dnsd-flag --upstream-port --dnsd-flag 15595 >/dev/null 2>"$1" &
     D=$!
     pids="$pids $D"
-    wait_for "grep -q 'спека применена при старте' '$1'" 15
+    wait_for "grep -q 'INFO daemon: spec applied at startup' '$1'" 15
     wait_for "grep -q 'listening on' '$1'" 5
 }
 qa7() { python3 "$tmp/qa2.py" 15591 "$@"; }
@@ -854,7 +854,7 @@ del_chan7() {
     "$real_nft" delete rule inet steer prerouting_mark handle "$h"
 }
 start7 "$tmp/fd1.err"
-check "7: демон с резолвером поднялся" "1" "$(grep -c 'спека применена при старте' "$tmp/fd1.err")"
+check "7: демон с резолвером поднялся" "1" "$(grep -c 'INFO daemon: spec applied at startup' "$tmp/fd1.err")"
 check "7: DNS cache выключен в таблице" "1" \
     "$("$BIN" dnsd-table $F7 2>/dev/null | head -n 1 | awk '{print NF}')"
 
@@ -968,11 +968,11 @@ check "  после apply: файл обновлён до .12, .11 отсутс�
 check "  перед SIGHUP: карта действительно испорчена, файл остаётся .12" "1 0 1" \
     "$(inmap fakeip "$F" 203.0.113.99) $(inmap fakeip "$F" 203.0.113.12) $(grep -c "^b3n1.s19.test	$F	203.0.113.12$" "$tmp/fst/fakeip.state")"
 DN="$(pgrep -P "$D" -f dnsd | head -n 1)"
-n0="$(grep -c 'заменён на тот, что знает резолвер' "$tmp/fd2.err")"
+n0="$(grep -c 'names had an outdated address in the kernel map, replaced' "$tmp/fd2.err")"
 kill -HUP "$DN" 2>/dev/null
-wait_for "[ \"\$(grep -c 'заменён на тот, что знает резолвер' '$tmp/fd2.err')\" -gt $n0 ]" 5
+wait_for "[ \"\$(grep -c 'names had an outdated address in the kernel map, replaced' '$tmp/fd2.err')\" -gt $n0 ]" 5
 check "  карта испорчена руками, SIGHUP: резолвер вернул свой адрес и сказал об этом" "1 0 yes" \
-    "$(inmap fakeip "$F" 203.0.113.12) $(inmap fakeip "$F" 203.0.113.99) $([ "$(grep -c 'заменён на тот, что знает резолвер' "$tmp/fd2.err")" -gt "$n0" ] && echo yes || echo no)"
+    "$(inmap fakeip "$F" 203.0.113.12) $(inmap fakeip "$F" 203.0.113.99) $([ "$(grep -c 'names had an outdated address in the kernel map, replaced' "$tmp/fd2.err")" -gt "$n0" ] && echo yes || echo no)"
 check "  после SIGHUP: .11 отсутствует в карте и файле, файл остаётся .12" "0 0 1" \
     "$(inmap fakeip "$F" 203.0.113.11) $(grep -c "^b3n1.s19.test	$F	203.0.113.11$" "$tmp/fst/fakeip.state") $(grep -c "^b3n1.s19.test	$F	203.0.113.12$" "$tmp/fst/fakeip.state")"
 check "  B3: clock seam сработал именно в дочернем dnsd" "yes" \

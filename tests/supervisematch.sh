@@ -75,7 +75,7 @@ sleep 4
 check "убитый помощник: за 4 с ещё не перезапущен (пауза 5 с)" "1" "$(running a)"
 wait_for '[ "$(running a)" = 2 ]' 4
 check "убитый помощник перезапущен через 5 с" "2" "$(running a)"
-check "  и о перезапуске сказано" "1" "$(grep -c 'supervise: proxy a вышел' "$tmp/sup.err")"
+check "  и о перезапуске сказано" "1" "$(grep -c 'WARN supervise: proxy a exited' "$tmp/sup.err")"
 
 spec bb ccc
 kill -HUP $SUP
@@ -111,7 +111,7 @@ check "SIGHUP: параметры bb изменились — помощник �
     "$(running bb) $(alive bb)"
 check "  прежний помощник bb погашен" "no" "$(kill -0 "$bb_pid" 2>/dev/null && echo yes || echo no)"
 check "  ccc не тронут" "2 yes" "$(running ccc) $(alive ccc)"
-check "  и о причине сказано" "1" "$(grep -c 'supervise: proxy bb — параметры выхода изменились' "$tmp/sup.err")"
+check "  и о причине сказано" "1" "$(grep -c 'INFO supervise: proxy bb: output settings changed' "$tmp/sup.err")"
 # Та же спека ещё раз: подпись та же — никого не трогать.
 kill -HUP $SUP
 sleep 3
@@ -138,7 +138,7 @@ check "падающий сразу: к 12-й секунде два запуск�
 sleep 5
 check "  третий — через 10 с после второго" "3" "$(grep -c '^proxy d ' "$tmp/crash.log")"
 check "  и пауза растёт в журнале: 5, затем 10 с" "1 1" \
-    "$(grep -c 'через 5 с' "$tmp/crash.err") $(grep -c 'через 10 с' "$tmp/crash.err")"
+    "$(grep -c 'restart in 5 s$' "$tmp/crash.err") $(grep -c 'restart in 10 s$' "$tmp/crash.err")"
 kill -TERM $SUP; wait $SUP 2>/dev/null
 
 # Метка цели via — в подписи помощника, а не только её имя. Цель убрали из спеки и вернули под тем
@@ -179,7 +179,7 @@ sed -i 's/^t .*/t 500000 304/' "$st/registry"
 kill -HUP $SUP
 wait_for '[ "$(running a)" = 2 ] && [ "$(alive a)" = yes ]' 8
 check "via: у цели другая метка — помощник перезапущен" "2 yes" "$(running a) $(alive a)"
-check "  и о причине сказано" "1" "$(grep -c 'supervise: proxy a — параметры выхода изменились' "$tmp/via.err")"
+check "  и о причине сказано" "1" "$(grep -c 'INFO supervise: proxy a: output settings changed' "$tmp/via.err")"
 kill -TERM $SUP; wait $SUP 2>/dev/null
 
 rm -rf "$tmp"

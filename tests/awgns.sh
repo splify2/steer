@@ -128,7 +128,7 @@ zbit=0; [ "${AWG_FWMARK:-off}" = off ] && zbit=$((0x40000000))
 check "метка сокета туннеля без via" "${AWG_FWMARK:-0x40000000}" "$(wg show nl fwmark 2>/dev/null)"
 check "адрес из Address" "1" "$(ip -4 addr show dev nl | grep -c '10.77.0.2/24')"
 check "MTU по умолчанию 1420" "1" "$(ip link show nl | grep -c 'mtu 1420')"
-check "предупреждение про DNS из файла" "1" "$(printf '%s\n' "$err" | grep -c 'DNS из файла не применяется')"
+check "предупреждение про DNS из файла" "1" "$(printf '%s\n' "$err" | grep -c 'DNS from the config is ignored')"
 # Таблицы IPv4 — `ip -4`: с 1.9 у выхода awg (KC_IPV6) есть и таблица IPv6 с тем же номером, а
 # `ip route show table all` здешнего iproute2 печатает оба семейства.
 check "таблица выхода ведёт в nl" "1" "$(ip -4 route show table all 2>/dev/null | grep -c '^default dev nl table')"
@@ -201,7 +201,7 @@ H3 = 300
 H4 = 400"
 mkspec nl2
 err="$("$BIN" apply $S 2>&1 >/dev/null)"
-check "отказ назван" "1" "$(printf '%s\n' "$err" | grep -c 'нет модуля AmneziaWG')"
+check "отказ назван" "1" "$(printf '%s\n' "$err" | grep -c 'the kernel has no AmneziaWG module')"
 check "устройство nl2 не создано" "0" "$(ip link show nl2 2>/dev/null | grep -c nl2)"
 check "устройство выхода, убранного из спеки, снято" "0" "$(ip link show nl 2>/dev/null | grep -c 'nl:')"
 check "таблица выхода без устройства — blackhole (on_fail=drop)" "1" \
@@ -269,7 +269,7 @@ nltable="$(st | grep -o '"nl":{[^}]*' | grep -o '"table":[0-9]*' | cut -d: -f2)"
 check "via: ux жив — nl в работе" "1" "$(ip route show table "$nltable" | grep -c 'default dev nl')"
 ip link set ux0 down
 "$BIN" failover $S >"$tmp/fo.out" 2>&1
-check "via: ux лёг — nl объявлен нерабочим" "1" "$(grep -c 'выход nl: идёт через ux' "$tmp/fo.out")"
+check "via: ux лёг — nl объявлен нерабочим" "1" "$(grep -c 'WARN failover: output nl: runs via ux' "$tmp/fo.out")"
 check "via: у nl blackhole" "1" "$(ip route show table "$nltable" | nobs | grep -c blackhole)"
 ip link set ux0 up
 ip route replace 192.0.2.99/32 via 10.78.0.2 dev ux0
@@ -284,7 +284,7 @@ check "via + Endpoint IPv6: --dry-run называет причину" "1" \
       "$(printf '%s\n' "$err" | grep -c 'адрес IPv6 (2001:db8::9), а туннель идёт через via ux')"
 err="$("$BIN" apply $S 2>&1 >/dev/null)"
 check "via + Endpoint IPv6: apply отказывает туннелю с причиной" "1" \
-      "$(printf '%s\n' "$err" | grep -c 'туннель не поднят')"
+      "$(printf '%s\n' "$err" | grep -c 'tunnel not started')"
 check "via + Endpoint IPv6: адрес IPv6 на устройство не лёг" "0" \
       "$(wg show nl endpoints 2>/dev/null | grep -c '2001:db8::9')"
 sed -i 's/^Endpoint = .*/Endpoint = 203.0.113.9:51820/' "$tmp/nl.conf"
@@ -338,12 +338,12 @@ kill "$pinger" 2>/dev/null; wait "$pinger" 2>/dev/null
 check "круг: замеры счётчиков не пишутся в файлы" "0" "$(ls "$tmp/state" | grep -c '^awg-.*\.hs$')"
 check "круг: выбор устройств без перемен не переписывается" "$act1" "$act2"
 check "круг: мёртвый dd объявлен по замеру прошлого прохода (память между проходами)" "1" \
-      "$(grep -c 'выход dd: живых устройств нет, трафик остановлен' "$tmp/loop.out")"
+      "$(grep -c 'ERROR failover: output dd: no live devices, traffic blocked' "$tmp/loop.out")"
 check "круг: у dd запрет" "1" "$(ip route show table "$ddtable" | nobs | grep -c 'blackhole default')"
 check "круг: живой nl не тронут" "1" "$(ip -4 route show table all | grep -c '^default dev nl table')"
 check "круг: подпись dd при починке не переписана (та же)" "$sig0" \
       "$(stat -c %y "$tmp/state/awg-dd.sig" 2>/dev/null)"
-check "круг: починка dd была" "1" "$([ "$(grep -c 'dd: туннель молчит' "$tmp/loop.out")" -ge 1 ] && echo 1 || echo 0)"
+check "круг: починка dd была" "1" "$([ "$(grep -c 'dd: the tunnel is silent' "$tmp/loop.out")" -ge 1 ] && echo 1 || echo 0)"
 
 # ---- 7. down снимает туннель -------------------------------------------------------------
 "$BIN" down --state-dir "$tmp/state" >/dev/null 2>&1

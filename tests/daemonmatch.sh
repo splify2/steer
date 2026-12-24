@@ -312,18 +312,18 @@ STEER_SUPERVISE_EXE="$tmp/helper" unshare -m sh -c "mount -t sysfs sysfs /sys &&
     --dnsd-flag --listen-port --dnsd-flag $LPORT --dnsd-flag --upstream-port --dnsd-flag $UPORT" \
     >"$tmp/d.out" 2>"$tmp/d.err" &
 D=$!
-wait_for '[ -S "$tmp/steer.sock" ] && grep -q "спека применена при старте" "$tmp/d.err"' 10
-check "демон при старте применил спеку сам (--apply)" "1" "$(grep -c 'спека применена при старте' "$tmp/d.err")"
+wait_for '[ -S "$tmp/steer.sock" ] && grep -q "INFO daemon: spec applied at startup" "$tmp/d.err"' 10
+check "демон при старте применил спеку сам (--apply)" "1" "$(grep -c 'INFO daemon: spec applied at startup' "$tmp/d.err")"
 check "  набор правил в ядре" "0" "$("$real_nft" list table inet steer >/dev/null 2>&1; echo $?)"
 check "  демон — это steerd (клиент отдал ему себя execv'ом)" "steerd" \
     "$(basename "$(readlink "/proc/$D/exe" 2>/dev/null)")"
 # Строка номер N журнала, где впервые встретилось слово (0 — нет).
 line_of() { grep -n "$1" "$2" | head -n 1 | cut -d: -f1 | grep . || echo 0; }
 order_ok() {
-    a=$(line_of 'спека применена при старте' "$1") w=$(line_of 'watch: первый проход' "$1")
+    a=$(line_of 'INFO daemon: spec applied at startup' "$1") w=$(line_of 'INFO failover: first pass' "$1")
     [ "$a" -gt 0 ] && [ "$w" -gt "$a" ] && echo ok || echo "apply:$a pass:$w"
 }
-wait_for 'grep -q "watch: первый проход" "$tmp/d.err"' 5
+wait_for 'grep -q "INFO failover: first pass" "$tmp/d.err"' 5
 check "старт: первый проход сторожа — после стартового apply" "ok" "$(order_ok "$tmp/d.err")"
 
 "$BIN" subscribe $S > "$tmp/sub.out" 2>&1 &
@@ -339,7 +339,7 @@ check "  помощник жив и получил путь своей конф�
 check "  конфигурация помощника соответствует первому серверу" "o 10.99.0.3:4443" "$(helper_conf)"
 check "  первый помощник прочитал свой сервер при старте" "$initial_pid o 10.99.0.3:4443" \
     "$(helper_receipt "$initial_pid")"
-DN="$(grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
+DN="$(grep -o 'INFO supervise: dnsd started (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
 check "  резолвер — ребёнок демона, argv[0] прежний (…/steer dnsd)" "1" \
     "$(tr '\0' ' ' < "/proc/$DN/cmdline" 2>/dev/null | grep -c '/steer dnsd --table-fd ')"
 wait_for '[ "$(python3 "$tmp/qaaaa.py" "$LPORT" other.test)" = 1 ]' 5
@@ -367,7 +367,7 @@ check "  чужой каталог состояния — движку" "1" "$?"
 spec 10.99.0.3:4443 q
 out="$(STEER_ENGINE=/bin/false "$BIN" apply $S 2>"$tmp/a.err")"; rc=$?
 check "apply через клиент: код 0, вывод подкоманды" "0 steer: applied 3 channel(s), 4 output(s)" "$rc $out"
-check "  применил демон" "1" "$(grep -c 'ctl: спека применена$' "$tmp/d.err")"
+check "  применил демон" "1" "$(grep -c 'INFO daemon: spec applied in [0-9]* ms$' "$tmp/d.err")"
 # Между p и q стоит другое действие: подсети находятся в разных сегментах.
 qset="$("$BIN" explain 10.2.1.1 $S 2>/dev/null | sed -n 's/^10\.2\.1\.1 -> address set "\([^"]*\)" -> output "vpn".*/\1/p')"
 check "  подсеть нового канала — в наборе выхода в ядре" "1" \
@@ -437,7 +437,7 @@ check "  через ≤ 3 с правило на месте" "yes" "$([ "$(ours)
 wait_for '[ "$(reps)" = 1 ]' 3
 check "  подписчику repaired с перечнем" '{"v":1,"ev":"repaired","outputs":["vpn"],"masq":false}' \
     "$(grep '"ev":"repaired"' "$tmp/sub.out")"
-check "  в журнале демона — строка о починке" "1" "$(grep -c 'сняты снаружи — возвращены: vpn' "$tmp/d.err")"
+check "  в журнале демона — строка о починке" "1" "$(grep -c 'INFO daemon: output rules were removed by someone else, restored: vpn' "$tmp/d.err")"
 # Как netd при (пере)запуске: все правила, кроме приоритета 0. Свои (main, default) netd ставит
 # сам — здесь их возвращает стенд.
 ip rule flush
@@ -466,7 +466,7 @@ sleep 6   # проход сторожа после apply (выходы изме�
 
 # Строки «разъехалась» до steer down — их быть не должно (проверка у перезапуска ниже); после down
 # проход сторожа возвращает снятое сам (ctl.c, srv_table_flushed), и они законны.
-raz0="$(grep -c 'разъехал' "$tmp/d.err")"
+raz0="$(grep -c 'routing differs' "$tmp/d.err")"
 # steer down движком при живом демоне (так снимает правила init): таблиц и правил нет — не починка.
 "$BIN" down --state-dir "$tmp/st" >/dev/null 2>&1
 check "steer down при живом демоне: наших правил нет" "0" "$(ours)"
@@ -504,13 +504,13 @@ STEER_SUPERVISE_EXE="$tmp/helper" unshare -m sh -c "mount -t sysfs sysfs /sys &&
     --dnsd-flag --listen-port --dnsd-flag $LPORT --dnsd-flag --upstream-port --dnsd-flag $UPORT" \
     >"$tmp/d2.out" 2>"$tmp/d2.err" &
 D=$!
-wait_for 'grep -q "watch: первый проход" "$tmp/d2.err"' 10
+wait_for 'grep -q "INFO failover: first pass" "$tmp/d2.err"' 10
 sleep 1
 check "перезапуск: первый проход — после стартового apply" "ok" "$(order_ok "$tmp/d2.err")"
-check "  строк «разъехалась» нет" "0" "$(grep -c 'разъехал' "$tmp/d2.err")"
+check "  строк «разъехалась» нет" "0" "$(grep -c 'routing differs' "$tmp/d2.err")"
 # Перезапуск службы (restart в init.d): файл-просьба и SIGTERM — без `steer down`. Набор правил и
 # правила выходов всё время в ядре, резолвер не гаснет и достаётся новому демону; помощник гаснет.
-DN2="$(grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d2.err" | grep -o '[0-9]*$')"
+DN2="$(grep -o 'INFO supervise: dnsd started (pid [0-9]*' "$tmp/d2.err" | grep -o '[0-9]*$')"
 po2="$(pid_of o)"
 check "restart: новый помощник жив до TERM и отличается от прежнего" "yes" \
     "$([ -n "$po2" ] && [ "$po2" != "$pn" ] && alive "$po2" && echo yes || echo no)"
@@ -529,9 +529,9 @@ STEER_SUPERVISE_EXE="$tmp/helper" unshare -m sh -c "mount -t sysfs sysfs /sys &&
     --dnsd-flag --listen-port --dnsd-flag $LPORT --dnsd-flag --upstream-port --dnsd-flag $UPORT" \
     >"$tmp/d3.out" 2>"$tmp/d3.err" &
 D=$!
-wait_for 'grep -q "dnsd подхвачен (pid $DN2)" "$tmp/d3.err" && grep -q "спека применена при старте" "$tmp/d3.err"' 10
-check "  новый демон забрал тот же резолвер" "1" "$(grep -c "dnsd подхвачен (pid $DN2)" "$tmp/d3.err")"
-check "  и применил спеку" "1" "$(grep -c 'спека применена при старте' "$tmp/d3.err")"
+wait_for 'grep -q "INFO supervise: took over running dnsd (pid $DN2)" "$tmp/d3.err" && grep -q "INFO daemon: spec applied at startup" "$tmp/d3.err"' 10
+check "  новый демон забрал тот же резолвер" "1" "$(grep -c "INFO supervise: took over running dnsd (pid $DN2)" "$tmp/d3.err")"
+check "  и применил спеку" "1" "$(grep -c 'INFO daemon: spec applied at startup' "$tmp/d3.err")"
 check "  правила выходов на месте" "$r0" "$(ours)"
 # Без просьбы SIGTERM — остановка: резолвер гаснет, как прежде (забранный — не ребёнок демона, и
 # его выход демон ждёт по закрытию соединения; процесс исчезает из /proc чуть позже).
@@ -577,7 +577,7 @@ STEER_SUPERVISE_EXE="$tmp/helper" unshare -m -p -f sh -c "mount -t sysfs sysfs /
     --dnsd-flag --listen-port --dnsd-flag $LPORT --dnsd-flag --upstream-port --dnsd-flag $UPORT" \
     >"$tmp/d4.out" 2>"$tmp/d4.err" &
 DU=$!
-wait_for '[ -S "$tmp/s4.sock" ] && grep -q "watch: первый проход" "$tmp/d4.err" && grep -q "supervise: dnsd запущен" "$tmp/d4.err"' 10
+wait_for '[ -S "$tmp/s4.sock" ] && grep -q "INFO failover: first pass" "$tmp/d4.err" && grep -q "INFO supervise: dnsd started" "$tmp/d4.err"' 10
 D="$(cat "/proc/$DU/task/$DU/children" 2>/dev/null | tr -d ' ')"
 [ -n "$D" ] || D="$(pgrep -P "$DU" | head -n 1)"
 c4() { STEER_SOCKET="$tmp/s4.sock" STEER_ENGINE=/bin/false "$BIN" "$@" $S4; }
@@ -615,7 +615,7 @@ sleep 7
 p1=$(nspid); e1=$(echos)
 check "сверка на проходе: за 7 с (период 3) проходы были, новых процессов нет" "yes 0" \
     "$([ $((e1 - e0)) -ge 2 ] && echo yes || echo "no:$((e1 - e0))") $((p1 - p0 - 1))"
-check "  расхождений на здоровом ядре нет" "0" "$(grep -c 'разошёлся с поставленным' "$tmp/d4.err")"
+check "  расхождений на здоровом ядре нет" "0" "$(grep -c 'ruleset in the kernel differs' "$tmp/d4.err")"
 c4 subscribe > "$tmp/sub4.out" 2>&1 &
 SUB=$!
 wait_for 'grep -q "\"cmd\":\"subscribe\"" "$tmp/sub4.out" 2>/dev/null' 5
@@ -624,8 +624,8 @@ wait_for 'grep -q "\"cmd\":\"subscribe\"" "$tmp/sub4.out" 2>/dev/null' 5
 chan_rule() { "$real_nft" -a list table inet steer 2>/dev/null |
     awk '/^\tchain /{ c = $2 } /comment "steer:vpn_dom"/ { sub(/.*# handle /, ""); print c, $1; exit }'; }
 chan_n() { "$real_nft" list table inet steer 2>/dev/null | grep -c 'comment "steer:vpn_dom"'; }
-drift4() { grep -c "проход сторожа: набор правил в ядре разошёлся с поставленным ($1)" "$tmp/d4.err"; }
-fixed4() { grep -c 'набор правил сверен с ядром проходом сторожа — поставлен заново' "$tmp/d4.err"; }
+drift4() { grep -c "WARN daemon: ruleset in the kernel differs ($1)" "$tmp/d4.err"; }
+fixed4() { grep -c 'INFO daemon: ruleset checked against the kernel after a watchdog pass: loaded again' "$tmp/d4.err"; }
 handle4() { "$real_nft" -a list table inet steer 2>/dev/null | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
 cn="$(chan_n)"
 cr="$(chan_rule)"
@@ -639,7 +639,7 @@ check "снятое правило канала: проход сторожа в�
     "$([ "$(chan_n)" = "$cn" ] && [ $ms -le 5000 ] && echo yes || echo "no:$ms ms")"
 wait_for '[ "$(fixed4)" = 1 ]' 3
 check "  в журнале — почему, одной строкой; и итог починки" "1 1" \
-    "$(drift4 'цепочки, правила или наборы не те, что ставило ядро steer') $(fixed4)"
+    "$(drift4 'chains, rules or sets differ from what steer loaded') $(fixed4)"
 wait_for 'grep -q "\"by\":\"watch\"" "$tmp/sub4.out"' 3
 check "  подписчику — applied с by: watch, набор правил поставлен" "1" \
     "$(grep '"ev":"applied","by":"watch"' "$tmp/sub4.out" | grep -c '"ruleset":true')"
@@ -651,14 +651,14 @@ check "таблица заменена мимо демона: номер дру�
     "$([ -n "$H1" ] && [ "$H1" != "$H0" ] && echo yes || echo no)"
 wait_for '[ "$(fixed4)" = 2 ]' 10
 check "  проход ставит набор правил демона заново" "1 2 yes" \
-    "$(drift4 'таблицу ядра steer заменили мимо демона') $(fixed4) \
+    "$(drift4 'the steer table was replaced behind the daemon') $(fixed4) \
 $([ "$(handle4)" != "$H1" ] && echo yes || echo no)"
 # Свои замены набора правил — не расхождение: apply новой спеки (канал прибавился и убавился)
 # шесть раз подряд, пока идут проходы по периоду 3 с.
 cp "$tmp/spec4.yaml" "$tmp/spec4.bak"
 sed -e "/^lists:/a\\  q: { prefixes_file: $tmp/p2.lst }" "$tmp/spec4.yaml" > "$tmp/spec4.yaml.q"
 echo '  - { name: q, to: q, out: vpn }' >> "$tmp/spec4.yaml.q"
-n0=$(grep -c 'разошёлся с поставленным' "$tmp/d4.err")
+n0=$(grep -c 'ruleset in the kernel differs' "$tmp/d4.err")
 i=0 ok=0
 while [ $i -lt 6 ]; do
     if [ $((i % 2)) = 0 ]; then cp "$tmp/spec4.yaml.q" "$tmp/spec4.yaml"; else cp "$tmp/spec4.bak" "$tmp/spec4.yaml"; fi
@@ -668,7 +668,7 @@ while [ $i -lt 6 ]; do
 done
 sleep 4
 check "свои замены набора правил (6 apply, пока идут проходы): не расхождение" "6 $n0 2" \
-    "$ok $(grep -c 'разошёлся с поставленным' "$tmp/d4.err") $(fixed4)"
+    "$ok $(grep -c 'ruleset in the kernel differs' "$tmp/d4.err") $(fixed4)"
 # Элементы статических наборов проход не сверяет (дорого) — их сверяет apply. У выхода vpn и
 # адресный, и доменный канал: подсеть списка генератор кладёт в доменный набор vpn_dom, рядом с
 # элементами резолвера.
@@ -678,7 +678,7 @@ sleep 4
 check "подсеть списка в доменном наборе снята: проход её не сверяет" "0 2" "$(in_dom) $(fixed4)"
 c4 apply >/dev/null 2>&1
 check "  apply той же спеки возвращает её, в журнале почему" "1 1" \
-    "$(in_dom) $(grep -c 'элементы статических наборов в ядре не те' "$tmp/d4.err")"
+    "$(in_dom) $(grep -c 'WARN apply: static set elements in the kernel differ' "$tmp/d4.err")"
 # `/etc/init.d/firewall stop` — это `fw4 flush`: он снимает ВСЕ таблицы nftables, и наши тоже,
 # а `firewall start` ставит только fw4 (steer#4). Правила выходов при этом стоят — это не
 # `steer down`, и проход сторожа обязан вернуть таблицу сам, не позже периода + починка.
@@ -694,7 +694,7 @@ ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 check "  проход сторожа вернул таблицу движка сам, ≤ 2 периодов + 1 с" "yes" \
     "$([ "$(chan_n)" = "$cn" ] && [ $ms -le 7000 ] && echo yes || echo "no:$ms ms")"
 check "  в журнале — почему" "1" \
-    "$(drift4 'таблицы ядра steer нет в ядре Linux, а правила выходов стоят — её снял кто-то другой')"
+    "$(drift4 'the steer table is missing while output rules are in place, someone removed it')"
 kill $SUB 2>/dev/null; wait $SUB 2>/dev/null; SUB=""
 
 # Без шлюза Ethernet-выход ждёт маршрут в main: on_fail, причина в status, предупреждение в diag,
@@ -750,14 +750,14 @@ cs1=$(csw); e1=$(echos)
 check "выключенный движок: за 20 с тишины демон переключается не больше раза" "ok" \
     "$([ $((cs1 - cs0)) -le 1 ] && echo ok || echo "$((cs1 - cs0))")"
 check "  проб нет, проходов нет, правил нет" "0 0 0" \
-    "$((e1 - e0)) $(grep -c 'watch: первый проход' "$tmp/d3.err") $(ip rule show | grep -c fwmark)"
+    "$((e1 - e0)) $(grep -c 'INFO failover: first pass' "$tmp/d3.err") $(ip rule show | grep -c fwmark)"
 check "  детей у демона нет (резолвер не поднят)" "" "$(cat "/proc/$D/task/$D/children" 2>/dev/null | tr -d ' ')"
 echo 1 > "$tmp/enabled"
 r="$(c3 reload)"
 check "включили и reload: код 0, движок включён" "0 True" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j enabled)"
 wait_for 'grep -q "^vpn sw1 0$" "$tmp/st3/active" 2>/dev/null' 5
-check "  проход сторожа сразу после reload" "1" "$(grep -c 'watch: первый проход' "$tmp/d3.err")"
+check "  проход сторожа сразу после reload" "1" "$(grep -c 'INFO failover: first pass' "$tmp/d3.err")"
 sleep 1
 e0=$(echos)
 sleep 10
@@ -775,7 +775,7 @@ sleep 10
 cs1=$(csw); e1=$(echos)
 check "  снова тишина: переключений не больше одного, проб нет" "ok 0" \
     "$([ $((cs1 - cs0)) -le 1 ] && echo ok || echo "$((cs1 - cs0))") $((e1 - e0))"
-check "  выключение не порождает починку правил" "0" "$(grep -c 'сняты снаружи' "$tmp/d3.err")"
+check "  выключение не порождает починку правил" "0" "$(grep -c 'output rules were removed by someone else' "$tmp/d3.err")"
 kill "$D"; wait $D 2>/dev/null; D=""
 
 echo "daemonmatch: $pass passed, $fail failed"

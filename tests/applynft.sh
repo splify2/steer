@@ -39,7 +39,7 @@ if [ "${APPLYNFT_INNER:-}" != 1 ]; then
 EOF
         result="$(trap '' XFSZ; ulimit -f 0 || exit 2
             PATH="$tmp:$PATH" "$BIN" apply-commit --ruleset --spec "$tmp/spec.json" --state-dir "$tmp/st" 2>&1)"
-        if [ "$?" = 0 ] || [ -e "$tmp/load" ] || ! echo "$result" | grep -q 'не записать.*набор правил'; then
+        if [ "$?" = 0 ] || [ -e "$tmp/load" ] || ! echo "$result" | grep -q 'ERROR apply: cannot write the ruleset to a temporary file'; then
             echo "FAIL applynft: обрыв записи не обработан: $result"
             exit 1
         fi
@@ -132,7 +132,7 @@ check "список с испорченными строками: apply прох
 check "  годные адреса списка в ядре" "2" \
     "$(nft list set inet steer vpn_ip 2>/dev/null | grep -oE '203\.0\.113\.0/24|198\.51\.100\.7' | grep -c .)"
 check "  о пропуске — одна строка на список, со счётом и первой строкой" "1" \
-    "$(printf '%s\n' "$err" | grep -c "a.lst: испорченных адресных строк 7 из 9, пропускаю их (первая — 2: «999.1.1.1»)")"
+    "$(printf '%s\n' "$err" | grep -c "a.lst: 7 of 9 address lines are broken and skipped, first at line 2: \"999.1.1.1\"")"
 check "  в загруженный текст испорченные не попали" "0" \
     "$(grep -cE '999\.1\.1\.1|/33|1\.\.\.2|104\.16\.0\.[, ]|10\.0\.0\.9-|/129' "$tmp/loaded.nft")"
 printf '203.0.113.0/24\n' > "$tmp/a.lst"
@@ -146,7 +146,7 @@ err="$("$BIN" apply $S 2>&1 >/dev/null)"
 check "отвергнутый набор — отказ" "1" "$?"
 check "и прежняя таблица стоит" "1 0" \
     "$(nft list set inet steer vpn_ip 2>/dev/null | grep -c '203.0.113.0/24') $(nft list set inet steer vpn_ip 2>/dev/null | grep -c '192.0.2.0/24')"
-kept="$(printf '%s\n' "$err" | sed -n 's/.*(файл набора: \(.*\))$/\1/p')"
+kept="$(printf '%s\n' "$err" | sed -n 's/.*(rejected file: \(.*\))$/\1/p')"
 check "отвергнутый файл назван и лежит" "yes" "$([ -n "$kept" ] && [ -f "$kept" ] && echo yes || echo no)"
 check "  имя постоянное" "steer-ruleset.rejected" "$(basename "$kept")"
 # Каталог временных файлов у ядра steer общий на машину: считается прирост после первого отказа.
@@ -175,16 +175,16 @@ check "цепочка снятия бита стоит" "1" \
 : > "$tmp/reject"
 STEER_BOOT_RETRY_MS=1000 "$BIN" daemon --apply --socket "$tmp/steer.sock" $S >"$tmp/d.out" 2>"$tmp/d.err" &
 D=$!
-i=0; while [ $i -lt 100 ] && ! grep -q 'применение при старте не прошло' "$tmp/d.err"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 100 ] && ! grep -q 'ERROR daemon: apply at startup failed' "$tmp/d.err"; do sleep 0.1; i=$((i + 1)); done
 check "демон: стартовое применение отвергнуто — сказано, и назначен повтор" "1 1" \
-    "$(grep -c 'применение при старте не прошло' "$tmp/d.err") $(grep -c 'стартовое применение: попытка 2 через 1 с' "$tmp/d.err")"
+    "$(grep -c 'ERROR daemon: apply at startup failed' "$tmp/d.err") $(grep -c 'INFO daemon: startup apply: attempt 2 in 1 s' "$tmp/d.err")"
 check "  таблицы в ядре нет" "1" "$(nft list table inet steer >/dev/null 2>&1; echo $?)"
 rm -f "$tmp/reject"
-i=0; while [ $i -lt 100 ] && ! grep -q 'спека применена при старте' "$tmp/d.err"; do sleep 0.1; i=$((i + 1)); done
-check "  причина ушла — повтор применил спеку сам" "1" "$(grep -c 'спека применена при старте — с попытки 2' "$tmp/d.err")"
+i=0; while [ $i -lt 100 ] && ! grep -q 'INFO daemon: spec applied at startup' "$tmp/d.err"; do sleep 0.1; i=$((i + 1)); done
+check "  причина ушла — повтор применил спеку сам" "1" "$(grep -c 'INFO daemon: spec applied at startup in [0-9]* ms, attempt 2' "$tmp/d.err")"
 check "  набор правил в ядре" "1" "$(nft list set inet steer vpn_ip 2>/dev/null | grep -c '203.0.113.0/24')"
 sleep 2
-check "  после удачи повторов больше нет" "1" "$(grep -c 'стартовое применение: попытка' "$tmp/d.err")"
+check "  после удачи повторов больше нет" "1" "$(grep -c 'INFO daemon: startup apply: attempt' "$tmp/d.err")"
 kill "$D" 2>/dev/null; wait "$D" 2>/dev/null
 "$BIN" down --state-dir "$tmp/state" >/dev/null 2>&1
 
@@ -195,13 +195,13 @@ ip link add applynft0 type dummy 2>/dev/null && ip link set applynft0 up && ip a
 STEER_BOOT_RETRY_MS=600000 "$BIN" daemon --apply --watch --watch-period 2 --socket "$tmp/steer.sock" $S \
     >"$tmp/d.out" 2>"$tmp/d2.err" &
 D=$!
-i=0; while [ $i -lt 100 ] && ! grep -q 'применение при старте не прошло' "$tmp/d2.err"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 100 ] && ! grep -q 'ERROR daemon: apply at startup failed' "$tmp/d2.err"; do sleep 0.1; i=$((i + 1)); done
 check "демон со сторожем: стартовое применение отвергнуто, правила выхода стоят" "1 1" \
-    "$(grep -c 'применение при старте не прошло' "$tmp/d2.err") $(ip rule show | grep -c 'fwmark 0x100000/')"
+    "$(grep -c 'ERROR daemon: apply at startup failed' "$tmp/d2.err") $(ip rule show | grep -c 'fwmark 0x100000/')"
 rm -f "$tmp/reject"
 i=0; while [ $i -lt 150 ] && ! nft list table inet steer >/dev/null 2>&1; do sleep 0.1; i=$((i + 1)); done
 check "  проход сторожа счёл это расхождением" "yes" \
-    "$(grep -q 'а набора правил в ядре Linux нет' "$tmp/d2.err" && echo yes || echo no)"
+    "$(grep -q 'ruleset in the kernel differs (steer is on and has a spec, but its table is missing)' "$tmp/d2.err" && echo yes || echo no)"
 check "  и поставил набор правил" "1" "$(nft list set inet steer vpn_ip 2>/dev/null | grep -c '203.0.113.0/24')"
 kill "$D" 2>/dev/null; wait "$D" 2>/dev/null
 "$BIN" down --state-dir "$tmp/state" >/dev/null 2>&1

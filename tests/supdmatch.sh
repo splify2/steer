@@ -205,10 +205,10 @@ D=$!
 wait_for '[ -S "$tmp/s.sock" ] && [ "$(runs a)" = 1 ] && [ "$(runs b)" = 1 ]' 5
 check "поднято по помощнику на выход" "1 1 1" "$(runs a) $(runs t) $(runs b)"
 check "  в порядке via: цель t раньше a, идущего через неё (b — в порядке спеки)" "t b a" \
-    "$(grep -o 'supervise: proxy [a-z]* запущен' "$tmp/d.err" | awk '{print $3}' | tr '\n' ' ' | sed 's/ $//')"
+    "$(grep -o 'INFO supervise: proxy [a-z]* started' "$tmp/d.err" | awk '{print $4}' | tr '\n' ' ' | sed 's/ $//')"
 check "  каждому — своя труба событий (STEER_EVENT_FD)" "3" \
     "$(grep '^proxy ' "$tmp/log" | awk '$4 != "-"' | wc -l | tr -d ' ')"
-DN="$(grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
+DN="$(grep -o 'INFO supervise: dnsd started (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
 check "резолвер поднят демоном — на таблице" "1" \
     "$(tr '\0' ' ' < "/proc/$DN/cmdline" 2>/dev/null | grep -c -- ' dnsd --table-fd ')"
 
@@ -280,7 +280,7 @@ wait_for '[ "$(runs b)" = 2 ] && [ "$(alive b)" = yes ]' 5
 check "reload со сменой параметров b: b поднят заново" "2 yes" "$(runs b) $(alive b)"
 check "  прежний b погашен" "no" "$(kill -0 "$pb" 2>/dev/null && echo yes || echo no)"
 check "  a и t не тронуты" "$pa $pt" "$(pid_of a) $(pid_of t)"
-check "  и о причине сказано" "1" "$(grep -c 'supervise: proxy b — параметры выхода изменились' "$tmp/d.err")"
+check "  и о причине сказано" "1" "$(grep -c 'INFO supervise: proxy b: output settings changed' "$tmp/d.err")"
 
 check "  подписчику — helper-down с нашей причиной" \
     '{"v":1,"ev":"helper-down","out":"b","helper":"proxy","why":"перезапуск: параметры выхода изменились","code":"supd.restart_params","args":{}}' \
@@ -293,7 +293,7 @@ sleep 1
 check "резолвер: после reload без канала swap.test уходит наверх" "1" \
     "$(python3 "$tmp/qaaaa.py" "$LPORT" swap.test)"
 check "  тем же процессом" "$DN yes" "$DN $(kill -0 "$DN" 2>/dev/null && echo yes || echo no)"
-check "  и новую таблицу он принял" "1" "$(grep -c 'таблица от демона: 0 доменных' "$tmp/d.err")"
+check "  и новую таблицу он принял" "1" "$(grep -c 'INFO dnsd: table from the daemon: 0 domain channels' "$tmp/d.err")"
 
 # Отказ: помощник пишет down и выходит с кодом 3 — helper-down с причиной, перезапуск через 5 с.
 touch "$tmp/crash.b"
@@ -301,16 +301,16 @@ wait_for 'grep -q "стенд: отказ" "$tmp/sub.out"' 5
 check "down из трубы — подписчику helper-down с причиной" \
     '{"v":1,"ev":"helper-down","out":"b","helper":"proxy","why":"стенд: отказ"}' \
     "$(grep '"ev":"helper-down"' "$tmp/sub.out" | grep 'стенд')"
-check "  в журнале — выход и пауза 5 с" "1" "$(grep -c 'supervise: proxy b вышел (код 3) — перезапуск через 5 с' "$tmp/d.err")"
+check "  в журнале — выход и пауза 5 с" "1" "$(grep -c 'WARN supervise: proxy b exited (code 3) after [0-9]* s, restart in 5 s' "$tmp/d.err")"
 sleep 4
 check "  за 4 с ещё не перезапущен" "2" "$(runs b)"
 wait_for '[ "$(runs b)" = 3 ]' 4
 check "  через 5 с перезапущен" "3" "$(runs b)"
 wait_for '[ "$(grep -c "\"ev\":\"helper-up\"" "$tmp/sub.out")" -ge 5 ]' 3
 touch "$tmp/crash.b"
-wait_for 'grep -q "supervise: proxy b вышел (код 3) — перезапуск через 10 с" "$tmp/d.err"' 5
+wait_for 'grep -q "WARN supervise: proxy b exited (code 3) after [0-9]* s, restart in 10 s" "$tmp/d.err"' 5
 check "  упал снова сразу — пауза растёт до 10 с" "1" \
-    "$(grep -c 'supervise: proxy b вышел (код 3) — перезапуск через 10 с' "$tmp/d.err")"
+    "$(grep -c 'WARN supervise: proxy b exited (code 3) after [0-9]* s, restart in 10 s' "$tmp/d.err")"
 
 # Молча убитый после up — тоже helper-down: причина — сигнал.
 kill -KILL "$(pid_of t)"
@@ -364,7 +364,7 @@ check "  помощники и резолвер погашены" "" "$live"
 check "  помощники — по одному, в обратном порядке подъёма" "a b t" \
     "$(tail -n +$((before + 1)) "$tmp/log" | awk '$1 == "stop" {print $2}' | tr '\n' ' ' | sed 's/ $//')"
 check "  журнал демона — с уровнем" "0" \
-    "$(grep -v '^steer\[\(warn\|info\)\]' "$tmp/d.err" | grep -v '^steer dnsd: ' | grep -c .)"
+    "$(grep -v '^\(ERROR\|WARN\|INFO\|DEBUG\) [a-z0-9]*: ' "$tmp/d.err" | grep -c .)"
 D=""
 
 # ---- резолвер переживает демона (src/dnsd/adopt.c) ------------------------------------------
@@ -386,7 +386,7 @@ d5() {   # d5 ЖУРНАЛ [СПЕКА] — демон стенда в фоне,
         --dnsd-flag --listen-port --dnsd-flag "$LPORT5" --dnsd-flag --upstream-port --dnsd-flag "$UPORT" \
         --dnsd-flag --orphan-timeout --dnsd-flag 4 2>"$tmp/$1" &
 }
-dn5() { grep -o "supervise: dnsd $2 (pid [0-9]*" "$tmp/$1" | tail -1 | grep -o '[0-9]*$'; }
+dn5() { grep -o "INFO supervise: $2 (pid [0-9]*" "$tmp/$1" | tail -1 | grep -o '[0-9]*$'; }
 gone() { kill -0 "$1" 2>/dev/null && echo alive || echo gone; }
 cat > "$tmp/q5.py" <<'PY'
 import socket, struct, sys, time
@@ -412,28 +412,50 @@ print(ok, bad)
 PY
 spec5 "$tmp/l5a.lst"
 d5 d5a.err; D=$!
-wait_for '[ -n "$(dn5 d5a.err запущен)" ] && [ "$(python3 "$tmp/qaaaa.py" "$LPORT5" other.test)" = 1 ]' 5
-DN5="$(dn5 d5a.err запущен)"
+wait_for '[ -n "$(dn5 d5a.err "dnsd started")" ] && [ "$(python3 "$tmp/qaaaa.py" "$LPORT5" other.test)" = 1 ]' 5
+DN5="$(dn5 d5a.err "dnsd started")"
 check "переживание: резолвер поднят, канал из таблицы — swap.test, new.test ещё нет" "0 1" \
     "$(python3 "$tmp/qaaaa.py" "$LPORT5" swap.test) $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+# Уровень журнала меняется на ходу у демона и у резолвера (общая страница памяти, src/lib/log.c),
+# процесс тот же. --save кладёт уровень рядом со спекой — новый демон начинает с него, и забранный
+# резолвер получает страницу нового демона.
+lvl5() { STEER_SOCKET="$tmp/s5.sock" "$BIN" log-level "$@" --spec "$tmp/spec5.json" --state-dir "$tmp/st5" 2>&1; }
+dbg5() {   # dbg5 ЖУРНАЛ — сколько строк DEBUG резолвера прибавил один запрос
+    n0=$(grep -c '^DEBUG dnsd: ' "$tmp/$1"); python3 "$tmp/qaaaa.py" "$LPORT5" swap.test >/dev/null
+    sleep 0.3; [ "$(grep -c '^DEBUG dnsd: ' "$tmp/$1")" -gt "$n0" ] && echo есть || echo нет
+}
+check "журнал: обычный уровень — info, запрос DNS в журнал не идёт" "info нет" "$(lvl5) $(dbg5 d5a.err)"
+check "  log-level debug:dnsd: запрос виден у резолвера сразу, демон остался на info" "info debug:dnsd есть 0" \
+    "$(lvl5 debug:dnsd) $(dbg5 d5a.err) $(grep -c '^DEBUG supervise: ' "$tmp/d5a.err")"
+check "  процесс резолвера тот же" "$DN5 alive" "$(dn5 d5a.err "dnsd started") $(gone "$DN5")"
+check "  log-level info: снова тихо; без --save файла нет" "info нет no" \
+    "$(lvl5 info) $(dbg5 d5a.err) $([ -e "$tmp/log-level" ] && echo yes || echo no)"
+r="$(lvl5 loud)"; rc=$?
+check "  негодный уровень — отказ, уровень прежний" "no info" "$([ $rc = 0 ] && echo yes || echo no) $(lvl5)"
+check "  --save пишет файл рядом со спекой" "info debug:dnsd|info debug:dnsd" \
+    "$(lvl5 debug:dnsd --save)|$(cat "$tmp/log-level")"
 python3 "$tmp/q5.py" "$LPORT5" 6 > "$tmp/q5.out" & Q5=$!
 sleep 1
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
 sleep 1
 check "  kill -9 демона: резолвер жив и сказал, что ждёт нового" "alive 1" \
-    "$(gone "$DN5") $(grep -c 'steer\[warn\] dnsd: демон пропал' "$tmp/d5a.err")"
+    "$(gone "$DN5") $(grep -c 'WARN dnsd: the daemon is gone' "$tmp/d5a.err")"
 check "  и отвечает по последней таблице" "0 1" \
     "$(python3 "$tmp/qaaaa.py" "$LPORT5" swap.test) $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
 spec5 "$tmp/l5b.lst"
 d5 d5b.err; D=$!
-wait_for '[ -n "$(dn5 d5b.err подхвачен)" ]' 5
-check "  новый демон забрал тот же резолвер" "$DN5" "$(dn5 d5b.err подхвачен)"
-check "  своего не запускал" "" "$(dn5 d5b.err запущен)"
+wait_for '[ -n "$(dn5 d5b.err "took over running dnsd")" ]' 5
+check "  новый демон забрал тот же резолвер" "$DN5" "$(dn5 d5b.err "took over running dnsd")"
+check "  своего не запускал" "" "$(dn5 d5b.err "dnsd started")"
 wait_for '[ "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)" = 0 ]' 5
 check "  таблица нового демона дошла: new.test теперь в канале" "0" \
     "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
 check "  журнал резолвера — в stderr нового демона" "1" \
-    "$(grep -c 'steer\[info\] dnsd: новый демон забрал резолвер' "$tmp/d5b.err")"
+    "$(grep -c 'INFO dnsd: taken over by a new daemon' "$tmp/d5b.err")"
+check "  сохранённый уровень действует у нового демона и у забранного резолвера" "info debug:dnsd есть" \
+    "$(lvl5) $(dbg5 d5b.err)"
+check "  и смена уровня новым демоном доходит до забранного резолвера" "info нет" "$(lvl5 info --save) $(dbg5 d5b.err)"
+rm -f "$tmp/log-level"
 wait "$Q5"; Q5=""
 check "  DNS без перерыва: ни одного запроса без ответа (запрос каждые 100 мс)" "ok 0" \
     "$(awk '{ print ($1 >= 40 ? "ok" : "мало:" $1), $2 }' "$tmp/q5.out")"
@@ -449,8 +471,8 @@ check "  SIGTERM новому демону гасит и забранный ре
 mkdir -p "$tmp/pkg"
 cp "$(dirname "$BIN")/steerd" "$tmp/pkg/steerd"
 d5 oldpkg.err; D=$!
-wait_for '[ -n "$(dn5 oldpkg.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
-DN5="$(dn5 oldpkg.err запущен)"
+wait_for '[ -n "$(dn5 oldpkg.err "dnsd started")" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+DN5="$(dn5 oldpkg.err "dnsd started")"
 # Один и тот же state-dir не даёт права останавливать обслуживающий процесс другого демона.
 printf '0\n' > "$tmp/pkg/empty.table"
 timeout 5 "$tmp/pkg/steerd" dnsd --table-fd 3 --retire-orphan "${DN5:-0}" --state-dir "$tmp/st5" \
@@ -461,41 +483,41 @@ check "замена при живом хозяине: отказ, прежний
 kill -TERM "$D"; wait "$D"; D=""
 check "restart пакета: старый dnsd отвечает до запуска нового демона" "0" "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
 D5_BIN="$tmp/pkg/steerd"; d5 newpkg.err; D=$!; unset D5_BIN
-wait_for '[ -n "$(dn5 newpkg.err запущен)" ] && grep -q "dnsd table result seq=1 accepted" "$tmp/newpkg.err"' 8
+wait_for '[ -n "$(dn5 newpkg.err "dnsd started")" ] && grep -q "dnsd table result seq=1 accepted" "$tmp/newpkg.err"' 8
 check "замена inode: старый не забран, новый принял таблицу и отвечает" "1 0" \
-    "$(grep -c "pid $DN5) — другой сборки" "$tmp/newpkg.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+    "$(grep -c "pid $DN5) is from another build" "$tmp/newpkg.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
 # Снова restart без смены inode; смерть уже подхваченного процесса приходит по EOF, не SIGCHLD.
 : > "$tmp/st5/restart"
 kill -TERM "$D"; wait "$D"; D=""
 D5_BIN="$tmp/pkg/steerd"; d5 adopted.err; D=$!; unset D5_BIN
-wait_for '[ -n "$(dn5 adopted.err подхвачен)" ]' 5
-DN5="$(dn5 adopted.err подхвачен)"
+wait_for '[ -n "$(dn5 adopted.err "took over running dnsd")" ]' 5
+DN5="$(dn5 adopted.err "took over running dnsd")"
 if [ -n "$DN5" ]; then kill -KILL "$DN5"; fi
-wait_for '[ -n "$(dn5 adopted.err запущен)" ] && [ "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)" = 0 ]' 10
+wait_for '[ -n "$(dn5 adopted.err "dnsd started")" ] && [ "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)" = 0 ]' 10
 check "потеря подхваченного dnsd: причина без выдуманного кода, запущена замена" "1 0" \
-    "$(grep -c 'соединение с подхваченным процессом закрыто — перезапуск' "$tmp/adopted.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+    "$(grep -c 'WARN supervise: dnsd: connection to the adopted process closed, restart' "$tmp/adopted.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
 kill -TERM "$D"; wait "$D"; D="" DN5=""
 
 d5 d5c.err; D=$!
-wait_for '[ -n "$(dn5 d5c.err запущен)" ]' 5
-DN5="$(dn5 d5c.err запущен)"
+wait_for '[ -n "$(dn5 d5c.err "dnsd started")" ]' 5
+DN5="$(dn5 d5c.err "dnsd started")"
 wait_for '[ "$(python3 "$tmp/qaaaa.py" "$LPORT5" other.test)" = 1 ]' 5
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
 sleep 2
 check "без нового демона: через 2 с резолвер ещё жив" "alive" "$(gone "$DN5")"
 wait_for '[ "$(gone "$DN5")" = gone ]' 6
 check "  через срок (--orphan-timeout 4) вышел сам" "gone 1" \
-    "$(gone "$DN5") $(grep -c 'нового демона нет 4 с — выхожу' "$tmp/d5c.err")"
+    "$(gone "$DN5") $(grep -c 'WARN dnsd: no new daemon in 4 s, exiting' "$tmp/d5c.err")"
 
 d5 d5d.err; D=$!
-wait_for '[ -n "$(dn5 d5d.err запущен)" ]' 5
-DN5="$(dn5 d5d.err запущен)"
+wait_for '[ -n "$(dn5 d5d.err "dnsd started")" ]' 5
+DN5="$(dn5 d5d.err "dnsd started")"
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
 sleep 0.5
 d5 d5e.err "$tmp/nospec.json"; D=$!
 wait_for '[ "$(gone "$DN5")" = gone ]' 5
 check "демон без спеки гасит оставшийся резолвер сразу" "gone 1" \
-    "$(gone "$DN5") $(grep -c "резолвер прежнего демона (pid $DN5) погашен" "$tmp/d5e.err")"
+    "$(gone "$DN5") $(grep -c "INFO supervise: previous dnsd (pid $DN5) stopped" "$tmp/d5e.err")"
 kill -TERM "$D"; wait "$D" 2>/dev/null; D="" DN5=""
 
 # ---- помощники не переживают демона (src/daemon/supd.c, «Помощники демона не переживают») -------
@@ -554,13 +576,13 @@ check "глухой к SIGTERM помощник пережил kill -9 демо�
 d6 d6c.err "$tmp/spec6.json" "$tmp/st6" "$LPORT6"; D=$!
 wait_for '[ "$(runs6 v)" = 3 ]' 8
 check "  новый демон погасил его до запуска своего: SIGTERM, по сроку SIGKILL" "gone 1 1" \
-    "$(gone "$PV") $(grep -c "помощник прежнего демона (pid $PV, .*) остался без него — гашу" \
-        "$tmp/d6c.err") $(grep -c "помощник прежнего демона (pid $PV) не вышел по SIGTERM за 3 с — SIGKILL" \
+    "$(gone "$PV") $(grep -c "INFO supervise: stopping a helper left by the previous daemon (pid $PV, .*)" \
+        "$tmp/d6c.err") $(grep -c "WARN supervise: helper of the previous daemon (pid $PV) ignored SIGTERM for 3 s, sending SIGKILL" \
         "$tmp/d6c.err")"
 check "  свой поднят без отказа «занято», помощника соседа уборка не тронула" "0 alive 0" \
     "$(grep -c '^busy' "$tmp/log6") $(gone "$PW") $(grep -c "pid $PW" "$tmp/d6c.err")"
 check "  журнал демона — с уровнем" "0" \
-    "$(grep -v '^steer\[\(warn\|info\)\]' "$tmp/d6c.err" | grep -v '^steer dnsd: ' | grep -c .)"
+    "$(grep -v '^\(ERROR\|WARN\|INFO\|DEBUG\) [a-z0-9]*: ' "$tmp/d6c.err" | grep -c .)"
 kill -TERM "$D" "$DO6"; wait "$D" "$DO6" 2>/dev/null; D="" DO6=""
 
 # ---- stderr резолвера без демона — в syslog с заголовком (src/dnsd/adopt.c, stderr_rescue) -------
@@ -622,7 +644,7 @@ def logd(d):                   # ubox logd/syslog.c, syslog_handle_log
     if len(p) > 16 and p[3:4] == b' ' and p[6:7] == b' ' and p[9:10] == b':' and \
        p[12:13] == b':' and p[15:16] == b' ':
         p = p[16:]
-    if pri >> 3 != 1: return 'facility %d (pri %d)' % (pri >> 3, pri)
+    if pri >> 3 != 3: return 'facility %d (pri %d)' % (pri >> 3, pri)
     return 'ok' if p == want else 'logread: %r' % p
 
 def journald(d):               # systemd, journald-syslog.c
@@ -631,7 +653,7 @@ def journald(d):               # systemd, journald-syslog.c
     k = next((k for k in (2, 3, 4) if p[k:k + 1] == b'>'), 0)
     if not k or not p[1:k].isdigit(): return 'PRI не разобран'
     pri, p = int(p[1:k]), p[k + 1:]
-    if pri >> 3 != 1: return 'facility %d' % (pri >> 3)
+    if pri >> 3 != 3: return 'facility %d' % (pri >> 3)
     seq = 'LLLSsNSsN:sN:sNS'
     if len(p) < len(seq): return 'коротко'
     for c, want_c in zip(p[:len(seq)], seq):
@@ -668,39 +690,39 @@ d5fifo() {   # d5fifo ЖУРНАЛ — демон, чей stderr — FIFO с ч�
 }
 cutlog() { kill "$CAT"; wait "$CAT" 2>/dev/null; CAT=""; }
 
-# Демон пропал уже без читателя stderr: «демон пропал» — в syslog, warn (12); новый демон забрал
+# Демон пропал уже без читателя stderr: «демон пропал» — в syslog, daemon.warn (28); новый демон забрал
 # резолвер — строки снова в его stderr, и в syslog больше ничего не приходит.
 d5fifo d5h.err; D=$!
-wait_for '[ -n "$(dn5 d5h.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
-DN5="$(dn5 d5h.err запущен)"
+wait_for '[ -n "$(dn5 d5h.err "dnsd started")" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+DN5="$(dn5 d5h.err "dnsd started")"
 cutlog
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
 wait_for 'grep -q . "$tmp/log.out"' 3
 # Эту строку и glibc, и musl пишут двумя write (кусок до %d и остаток) — приходит она одной
 # датаграммой и целой.
-lost="steer[warn] dnsd: демон пропал (труба таблицы закрыта) — отвечаю по последней таблице"
-lost="$lost и жду нового демона 4 с"
+lost="WARN dnsd: the daemon is gone (table pipe closed), answering from the last table,"
+lost="$lost waiting 4 s for a new daemon"
 check "stderr без читателя: строка резолвера — в syslog, warn, заголовок разбирается" \
-    "12 ok ok ok ok" "$(slogchk "$DN5" "$lost")"
+    "28 ok ok ok ok" "$(slogchk "$DN5" "$lost")"
 d5 d5i.err; D=$!
-wait_for '[ -n "$(dn5 d5i.err подхвачен)" ]' 5
+wait_for '[ -n "$(dn5 d5i.err "took over running dnsd")" ]' 5
 sleep 0.3
 check "  забравший демон получает строки резолвера в свой stderr, в syslog — больше ничего" \
-    "$DN5 1 1" "$(dn5 d5i.err подхвачен) \
-$(grep -c 'steer\[info\] dnsd: новый демон забрал резолвер' "$tmp/d5i.err") $(grep -c . "$tmp/log.out")"
+    "$DN5 1 1" "$(dn5 d5i.err "took over running dnsd") \
+$(grep -c 'INFO dnsd: taken over by a new daemon' "$tmp/d5i.err") $(grep -c . "$tmp/log.out")"
 kill -TERM "$D"; wait "$D" 2>/dev/null; D=""
 wait_for '[ "$(gone "$DN5")" = gone ]' 2
 
 # Срок ожидания нового демона вышел: последняя строка перед выходом дочитана и дошла.
 : > "$tmp/log.out"
 d5fifo d5j.err; D=$!
-wait_for '[ -n "$(dn5 d5j.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
-DN5="$(dn5 d5j.err запущен)"
+wait_for '[ -n "$(dn5 d5j.err "dnsd started")" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+DN5="$(dn5 d5j.err "dnsd started")"
 cutlog
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
 wait_for '[ "$(gone "$DN5")" = gone ]' 8
-check "  срок ожидания вышел: последняя строка перед выходом — в syslog" "gone 12 ok ok ok ok" \
-    "$(gone "$DN5") $(slogchk "$DN5" "steer[warn] dnsd: нового демона нет 4 с — выхожу")"
+check "  срок ожидания вышел: последняя строка перед выходом — в syslog" "gone 28 ok ok ok ok" \
+    "$(gone "$DN5") $(slogchk "$DN5" "WARN dnsd: no new daemon in 4 s, exiting")"
 DN5=""
 
 # stop в окне после падения демона: kill -9 и сразу `steerd down` (его зовёт service_stopped
@@ -710,11 +732,11 @@ DN5=""
 # Только в своём сетевом пространстве: down снимает таблицы nft и правила маршрутизации.
 if [ "${SUPD_INNER:-}" = 1 ]; then
     d5 d5f.err; D=$!
-    wait_for '[ -n "$(dn5 d5f.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
-    DN5="$(dn5 d5f.err запущен)"
+    wait_for '[ -n "$(dn5 d5f.err "dnsd started")" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+    DN5="$(dn5 d5f.err "dnsd started")"
     "$BIN" down --state-dir "$tmp/st5" 2>"$tmp/down1.err"
     check "живой демон: steer down резолвер не трогает" "alive 0" \
-        "$(gone "$DN5") $(grep -c 'погашен' "$tmp/down1.err")"
+        "$(gone "$DN5") $(grep -c 'dnsd (pid [0-9]*) stopped' "$tmp/down1.err")"
     kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
     sleep 0.5
     t0="$(date +%s)"
@@ -724,29 +746,29 @@ if [ "${SUPD_INNER:-}" = 1 ]; then
         "$(gone "$DN5") $([ -S "$tmp/st5/dnsd-ctl.sock" ] && echo yes || echo no) \
 $([ $(($(date +%s) - t0)) -lt 3 ] && echo yes || echo no)"
     check "  down сказал, кого погасил; резолвер — почему вышел" "1 1" \
-        "$(grep -c "резолвер, оставшийся без демона (pid $DN5), погашен" "$tmp/down2.err") \
-$(grep -c 'служба остановлена без демона (steerd down) — выхожу' "$tmp/d5f.err")"
+        "$(grep -c "INFO supervise: orphaned dnsd (pid $DN5) stopped" "$tmp/down2.err") \
+$(grep -c 'INFO dnsd: service stopped without a daemon (steerd down), exiting' "$tmp/d5f.err")"
     d5 d5g.err; D=$!
-    wait_for '[ -n "$(dn5 d5g.err запущен)" ]' 5
+    wait_for '[ -n "$(dn5 d5g.err "dnsd started")" ]' 5
     check "  новому демону забирать нечего: свой резолвер" "yes " \
-        "$([ -n "$(dn5 d5g.err запущен)" ] && echo yes || echo no) $(dn5 d5g.err подхвачен)"
+        "$([ -n "$(dn5 d5g.err "dnsd started")" ] && echo yes || echo no) $(dn5 d5g.err "took over running dnsd")"
     kill -TERM "$D"; wait "$D" 2>/dev/null; D="" DN5=""
 
     # То же без читателя stderr (на роутере так и есть: stop закрыл трубу журнала procd) —
-    # последняя строка резолвера, info (14), дочитана перед выходом и дошла до syslog.
+    # последняя строка резолвера, daemon.info (30), дочитана перед выходом и дошла до syslog.
     : > "$tmp/log.out"
     d5fifo d5k.err; D=$!
-    wait_for '[ -n "$(dn5 d5k.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
-    DN5="$(dn5 d5k.err запущен)"
+    wait_for '[ -n "$(dn5 d5k.err "dnsd started")" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+    DN5="$(dn5 d5k.err "dnsd started")"
     cutlog
     kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
     sleep 0.5
     "$BIN" down --state-dir "$tmp/st5" 2>"$tmp/down3.err"
     wait_for '[ "$(gone "$DN5")" = gone ]' 3
     check "  без читателя stderr: строка о выходе по steerd down — в syslog, info" \
-        "gone 14 ok ok ok ok" \
+        "gone 30 ok ok ok ok" \
         "$(gone "$DN5") $(slogchk "$DN5" \
-            "steer[info] dnsd: служба остановлена без демона (steerd down) — выхожу")"
+            "INFO dnsd: service stopped without a daemon (steerd down), exiting")"
     DN5=""
 fi
 
@@ -854,7 +876,7 @@ EOF
     # Маршрут выхода помощника ставит демон по его up с устройством (1.10, шаг 3; src/daemon/supd.c,
     # route_up): помощник-заглушка маршрута не трогает вовсе, а таблица выхода xa смотрит в xa и
     # правило по метке стоит. Номер таблицы — из строки демона о привязке.
-    xat() { sed -n 's/.*supervise: xsteer xa — xa поднят, маршрут выхода привязан (таблица \([0-9]*\)).*/\1/p' "$W/d.err" | head -1; }
+    xat() { sed -n 's/.*supervise: xsteer xa: xa is up, output route set (table \([0-9]*\)).*/\1/p' "$W/d.err" | head -1; }
     wait_for '[ -n "$(xat)" ]' 10
     XT="$(xat)"
     check "up с устройством: демон привязал маршрут выхода xa (строка в журнале)" "yes" \
@@ -866,7 +888,7 @@ EOF
     xrule() { ip rule show table "${XT:-0}" 2>/dev/null | grep -c fwmark; }
     check "  правило по метке выхода xa стоит" "1" "$(xrule)"
     check "  и у vless va — тем же путём" "1" \
-        "$(grep -c 'supervise: vless va — va поднят, маршрут выхода привязан' "$W/d.err")"
+        "$(grep -c 'supervise: vless va: va is up, output route set' "$W/d.err")"
 
     touch "$W/down.xa"
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vpn\",\"from\":\"xa\"" "$W/sub.out"' 40
@@ -891,7 +913,7 @@ EOF
     check "  маршрут выхода xa вернулся (сторож)" "default dev xa" \
         "$(ip route show table "${XT:-0}" 2>/dev/null | grep -o '^default dev xa')"
     check "  демон по второму up того же процесса не привязывал" "1" \
-        "$(grep -c 'supervise: xsteer xa — xa поднят, маршрут выхода привязан' "$W/d.err")"
+        "$(grep -c 'supervise: xsteer xa: xa is up, output route set' "$W/d.err")"
     check "  файлов probe-* и xsteer-*.json в каталоге состояния нет" "" "$(nofiles)"
 
     # Клиент vless, следящий за узлом сам (up с watch): его слово — приговор, пробы TCP нет. Через
@@ -934,7 +956,7 @@ for c in d["checks"]:
     if c["id"] == "output" and c["what"].startswith("выход va:"): print(c["verdict"], c["what"], c["why"], sep="|")' 2>&1)"
     # Член группы с живым клиентом: группа уходит на соседа, а клиент ищет узел сам — его не оживляют.
     check "  оживлять нечего — процесс va демон не перезапускал" "0" \
-        "$(grep -c 'va — выход не отвечает, поднимаю заново\|va: не отвечает — перезапускаю' "$W/d.err")"
+        "$(grep -c 'va: not responding' "$W/d.err")"
     # Узел нашёлся: up с watch — возврат, и никаких следов отказа.
     rm -f "$W/down.va"
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vv\",\"from\":\"vb\"" "$W/sub.out"' 40
@@ -948,7 +970,7 @@ for c in d["checks"]:
     check "  ubus не звался" "" "$(cat "$W/ubus.log" 2>/dev/null)"
     check "  файлов probe-* и xsteer-*.json по-прежнему нет" "" "$(nofiles)"
     check "  журнал демона — с уровнем" "0" \
-        "$(grep -v '^steer\[\(warn\|info\)\]' "$W/d.err" | grep -v '^steer dnsd: ' | grep -c .)"
+        "$(grep -v '^\(ERROR\|WARN\|INFO\|DEBUG\) [a-z0-9]*: ' "$W/d.err" | grep -c .)"
 
     kill $SUB 2>/dev/null; wait $SUB 2>/dev/null; SUB=""
     kill -TERM $WD 2>/dev/null

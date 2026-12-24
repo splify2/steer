@@ -98,7 +98,7 @@ rules:
                 assert time.monotonic()<until,"resolver did not become ready"
                 time.sleep(.02)
             def pid():
-                pids=re.findall(r"supervise: dnsd запущен \(pid (\d+)",log.read_text())
+                pids=re.findall(r"INFO supervise: dnsd started \(pid (\d+)",log.read_text())
                 assert len(pids)==1,pids
                 os.kill(int(pids[0]),0)
                 return int(pids[0])

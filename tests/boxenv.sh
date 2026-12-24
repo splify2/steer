@@ -31,15 +31,15 @@ f=$(gen STEER_MARK_FIELD=0x000000ff)
 check "поле 0xff — метка выхода 0x01" "1" "$(printf '%s\n' "$f" | grep -c 'mark and 0x000000ff == 0x00000001')"
 check "поле 0xff — старого поля нет" "0" "$(printf '%s\n' "$f" | grep -c 0x0ff00000)"
 bad=$(env STEER_MARK_FIELD=0x00000f0f "$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st" 2>&1)
-check "поле не подряд — предупреждение" "1" "$(printf '%s\n' "$bad" | grep -c 'нужна маска из битов подряд')"
+check "поле не подряд — предупреждение" "1" "$(printf '%s\n' "$bad" | grep -c 'WARN .*need a mask of up to 16 adjacent bits')"
 check "поле не подряд — поле платформы" "1" "$(printf '%s\n' "$bad" | grep -c 'mark and 0x0ff00000 == 0x00100000')"
 r=$(gen STEER_MARK_FIELD=0x000000ff STEER_MARK_RESTORE=1)
 check "restore — цепочка на dstnat + 10" "1" "$(printf '%s\n' "$r" | grep -c 'chain prerouting_restore')"
 check "restore — только прямое направление, только при пустом поле" "1" \
     "$(printf '%s\n' "$r" | grep -c 'ct direction original meta mark and 0x000000ff == 0 ct mark and 0x000000ff != 0 meta mark set ct mark and 0x400000ff')"
 # Отдельные процессы нужны для проверки снимка и обоих порядков первого поиска.
-${CC:-cc} -Wall -Wextra -Isrc/platform -Isrc/profile -Wl,--wrap=fopen -o "$tmp/platform-setting-test" \
-    tests/platform_setting_test.c src/platform/platform.c src/platform/openwrt.c src/platform/android.c || exit 1
+${CC:-cc} -Wall -Wextra -Isrc/platform -Isrc/profile -Isrc/lib -Wl,--wrap=fopen -o "$tmp/platform-setting-test" \
+    tests/platform_setting_test.c src/platform/platform.c src/platform/openwrt.c src/platform/android.c src/lib/log.c || exit 1
 mkdir "$tmp/plugin"
 "$tmp/platform-setting-test" "$tmp/plugin" partial
 check "оборванный снимок настроек не применяется" 0 "$?"

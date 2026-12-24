@@ -201,9 +201,9 @@ ip netns exec $CL python3 tests/vless-soak.py --minutes "$MIN" --pid "$TPID" --w
 # Без бед (ONLY=none) узлу умирать не от чего: «узел не отвечает» в журнале — выход сам себя уронил (так
 # выглядел EMFILE под UDP_SPRAY: getaddrinfo без дескриптора — «имя не разрешилось», узел мёртв, а демон
 # роутера по этому down уводит выход в on_fail).
-if [ "${ONLY:-}" = none ] && grep -q "не отвечает" "$W/tun.log"; then
+if [ "${ONLY:-}" = none ] && grep -q "does not answer" "$W/tun.log"; then
     echo "vless-soak: ПРОВАЛ — без бед туннель признал узел мёртвым:"
-    grep "не отвечает" "$W/tun.log" | sort | uniq -c | head -5 | sed 's/^/  /'
+    grep "does not answer" "$W/tun.log" | sort | uniq -c | head -5 | sed 's/^/  /'
     rc=1
 fi
 echo "vless-soak: журнал туннеля (хвост):"

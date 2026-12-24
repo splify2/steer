@@ -221,7 +221,7 @@ PY
 sed 's/^/  /' "$WORK/out.txt"
 if [ "$rc" -ne 0 ] || ! grep -q "^провалов: 0" "$WORK/out.txt"; then
     echo "  --- журнал туннеля:"
-    grep -iE "warn|датаграмм|udp" "$WORK/tun.log" | tail -10 | sed 's/^/    /' || true
+    grep -iE "warn|datagram|udp" "$WORK/tun.log" | tail -10 | sed 's/^/    /' || true
     echo "  --- журнал сервера:"
     tail -5 "$WORK/srv.log" | sed 's/^/    /' || true
     exit 1

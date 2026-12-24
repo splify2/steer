@@ -148,6 +148,6 @@ if [ -n "$ok_t" ] && [ "$alive" = yes ] && grep -q "req 203.0.113.30" "$WORK/srv
 else echo "ПРОВАЛ: после смерти B не C (процесс жив: $alive)"; sed 's/^/    /' "$st" 2>/dev/null; fail=1; fi
 
 echo "  журнал клиента:"
-grep -E "не отвечает|вместо|активный|→|снова" "$WORK/tun.log" | sed 's/^/    /' || true
+grep -E "does not answer|instead|active|->|again" "$WORK/tun.log" | sed 's/^/    /' || true
 [ "$fail" = 0 ] && echo "run-latency: все проверки прошли"
 exit "$fail"

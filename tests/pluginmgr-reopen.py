@@ -333,11 +333,11 @@ def busy_timer(f):
                                 cwd=f.root, stderr=err, env=env)
         try:
             until = time.monotonic() + 6
-            while "фоновое обновление" not in log.read_text() and time.monotonic() < until:
+            while "background plugin update" not in log.read_text() and time.monotonic() < until:
                 assert proc.poll() is None, log.read_text()
                 time.sleep(0.05)
             time.sleep(1.4)
-            assert log.read_text().count("фоновое обновление") == 1, log.read_text()
+            assert log.read_text().count("background plugin update") == 1, log.read_text()
         finally:
             proc.terminate()
             proc.wait(timeout=5)

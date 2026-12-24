@@ -75,7 +75,7 @@ D="" SUB="" RPID="" CPID="" BG="" LP="" FP=""
 cleanup() {
     kill $SUB $BG $LP $FP $RPID $CPID 2>/dev/null
     [ -n "$D" ] && kill "$D" 2>/dev/null
-    [ "$fail" != 0 ] && [ -f "$tmp/d.err" ] && { echo "--- журнал демона (хвост)"; grep -v 'внеочередной' "$tmp/d.err" | tail -n 40; }
+    [ "$fail" != 0 ] && [ -f "$tmp/d.err" ] && { echo "--- журнал демона (хвост)"; grep -v 'extra pass' "$tmp/d.err" | tail -n 40; }
     if [ "${NESTLONG_KEEP:-}" = 1 ]; then echo "каталог стенда: $tmp"; elif [ -n "$tmp" ]; then rm -rf "$tmp"; fi
 }
 trap cleanup EXIT
@@ -242,7 +242,7 @@ R tc qdisc add dev sw4p root netem delay 180ms
 "$BIN" daemon --watch --watch-period 5 --supervise --apply --socket "$tmp/steer.sock" $S \
     >>"$tmp/d.out" 2>>"$tmp/d.err" &
 D=$!
-wait_for '[ -S "$tmp/steer.sock" ] && grep -q "watch: первый проход" "$tmp/d.err"' 20
+wait_for '[ -S "$tmp/steer.sock" ] && grep -q "INFO failover: first pass" "$tmp/d.err"' 20
 # Строки подписчика — с отметкой времени (сверка с захватом пакетов).
 "$CLI" subscribe $S 2>&1 | while IFS= read -r l; do echo "$(date +%T.%N | cut -c1-12) $l"; done > "$tmp/sub.out" &
 SUB=$!

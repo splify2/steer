@@ -71,13 +71,13 @@ static void concurrent_apply(void) {
     if (!l) abort();
     reset(1, 0, 0);
     struct fo_run **pass = watchd_fixture_pass(d.watch);
-    *pass = fo_pass_start(l, &spec, &fo_store_files, 0, NULL, NULL, ended_pass, NULL);
+    *pass = fo_pass_start(l, &spec, &fo_store_files, NULL, NULL, ended_pass, NULL);
     if (!*pass) abort();
     ctl_fixture_commit(l, d.watch, &p);
     check("apply-commit не оставляет писателя со старой спекой", 1, !*pass);
     if (*pass) watchd_preempt(d.watch);
 
-    *pass = fo_pass_start(l, &spec, &fo_store_files, 0, NULL, NULL, ended_pass, NULL);
+    *pass = fo_pass_start(l, &spec, &fo_store_files, NULL, NULL, ended_pass, NULL);
     if (!*pass) abort();
     fo_fixture_down(*pass);
     watchd_preempt(d.watch);

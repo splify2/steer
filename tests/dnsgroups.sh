@@ -382,7 +382,7 @@ EOF
         --dnsd-flag --listen-port --dnsd-flag ${P}13 --dnsd-flag --upstream-port --dnsd-flag ${P}29 \
         > "$tmp/d4.log" 2>&1 &
     echo $! > "$tmp/d4.pid"
-    n=0; while ! grep -q 'слушает\|listening on' "$tmp/d4.log" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    n=0; while ! grep -q 'INFO dnsd: listening on' "$tmp/d4.log" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
     L=${P}13
     check "демон: имя под правилом — своя группа правила (race)" "10.0.0.1" "$(addr "$(ask d.race1.test)")"
     check "демон: имя вне правил — группа dns.other (SERVFAIL — следующий)" "10.0.0.5" "$(addr "$(ask d.example.com)")"

@@ -105,7 +105,7 @@ spec S2.json all vpn
 apply S2.json
 check "p: vpn2 → all — записи vpn2 сняты, у q (vpn) — остались" "41002:vpn" "$(alive)"
 check "  в журнале демона — строка о снятии" "1" \
-    "$(grep -c 'смена выхода правил (p → all): снято соединений метки 0x.* — 2 (целиком)' "$tmp/serve.err")"
+    "$(grep -c 'INFO daemon: rule output changed (p -> all): dropped 2 connections with mark 0x.* (by mark)' "$tmp/serve.err")"
 
 # ---- 2. прежний выход держит и другое правило: снимаются только чужие его наборам -----------------
 spec S3.json vpn vpn
@@ -119,7 +119,7 @@ spec S4.json vpn2 vpn
 apply S4.json
 check "p: vpn → vpn2, q остался на vpn — сняты записи вне наборов q" "41002:vpn 41012:vpn" "$(alive)"
 check "  в журнале — снятие по наборам" "1" \
-    "$(grep -c 'смена выхода правил (p → vpn2): снято соединений метки 0x.* — 2 (по наборам)' "$tmp/serve.err")"
+    "$(grep -c 'INFO daemon: rule output changed (p -> vpn2): dropped 2 connections with mark 0x.* (by sets)' "$tmp/serve.err")"
 
 # ---- 3. выход правил не менялся — ничего не снимается -------------------------------------------
 nft flush chain inet rr o

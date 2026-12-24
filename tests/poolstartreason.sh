@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."; . build/sources.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 set -- -O2 -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections
 for inc in $(profile_var INC_DIRS); do set -- "$@" "-I$inc"; done
-${CC:-cc} "$@" tests/poolstartreason.c src/tunnel/pool.c src/lib/evline.c \
+${CC:-cc} "$@" tests/poolstartreason.c src/tunnel/pool.c src/lib/evline.c src/proto/whyen.c $(profile_var LOG_SRC) \
   -Wl,--gc-sections,--wrap=malloc,--wrap=calloc,--wrap=pthread_create -pthread -ldl -o "$d/check"
 python3 -B - "$d/check" <<'PY'
 import json, os, struct, subprocess, sys

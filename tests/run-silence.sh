@@ -143,7 +143,7 @@ echo "  закачка через A кончилась: ${curl_t:-нет за 12
 echo "  тихое соединение через A: ${idle_t:-не сброшено за 120 с} ($(cat "$WORK/idle.out" 2>/dev/null))"
 echo "  новое соединение работает: ${ok_t:-нет за 120 с}; процесс клиента тот же: $alive"
 echo "  журнал клиента:"
-grep -E "не отвечает|вместо|активный|выхожу|снова" "$WORK/tun.log" | sed 's/^/    /' || true
+grep -E "does not answer|instead|active|exiting|again" "$WORK/tun.log" | sed 's/^/    /' || true
 
 fail=0
 lim=$((SILENCE + 15))

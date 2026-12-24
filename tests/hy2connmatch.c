@@ -329,7 +329,7 @@ static void test_down_log(void) {
     char line[1024];
     int early = 0;
     while (fgets(line,sizeof line,log)) {
-        if (strstr(line,"Brutal") && strstr(line,"остаётся Reno")) reno++;
+        if (strstr(line,"WARN hysteria2:") && strstr(line,"Brutal") && strstr(line,"Reno stays")) reno++;
         if (!strstr(line,"down")) continue;
         count++;
         if (ftell(log) <= first) early++;

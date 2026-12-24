@@ -327,7 +327,7 @@ start_daemon() {
         exec \"$BIN\" daemon --watch --watch-period $PERIOD --apply \
         --socket \"$tmp/steer.sock\" $S" >>"$tmp/d.out" 2>>"$tmp/d.err" &
     D=$!
-    wait_for '[ -S "$tmp/steer.sock" ] && [ "$(grep -c "watch: первый проход" "$tmp/d.err")" -gt "$starts" ]' 15
+    wait_for '[ -S "$tmp/steer.sock" ] && [ "$(grep -c "INFO failover: first pass" "$tmp/d.err")" -gt "$starts" ]' 15
     starts=$((starts + 1))
     # Подписчик — заново у каждого экземпляра демона (соединение уходит вместе с прежним).
     [ -n "$SUB" ] && kill "$SUB" 2>/dev/null
@@ -341,11 +341,11 @@ stop_daemon() { kill "$D" 2>/dev/null; wait "$D" 2>/dev/null; D=""; rm -f "$tmp/
 # Демон без сторожа (1а): стартовый apply и ни одного прохода — таблицы выходов ровно те, что
 # поставил apply при старте, то есть то, что видит клиент в окно до первого прохода.
 start_bare() {
-    n0="$(grep -c 'спека применена при старте' "$tmp/d.err" 2>/dev/null)"
+    n0="$(grep -c 'INFO daemon: spec applied at startup' "$tmp/d.err" 2>/dev/null)"
     unshare -m sh -c "mount -t sysfs sysfs /sys && mount --bind \"$tmp/hosts\" /etc/hosts && \
         exec \"$BIN\" daemon --apply --socket \"$tmp/steer.sock\" $S" >>"$tmp/d.out" 2>>"$tmp/d.err" &
     D=$!
-    wait_for '[ -S "$tmp/steer.sock" ] && [ "$(grep -c "спека применена при старте" "$tmp/d.err")" -gt "${n0:-0}" ]' 15
+    wait_for '[ -S "$tmp/steer.sock" ] && [ "$(grep -c "INFO daemon: spec applied at startup" "$tmp/d.err")" -gt "${n0:-0}" ]' 15
 }
 # «Перезагрузка»: каталог состояния пуст (tmpfs), таблица группы в ядре пуста; спека и файл select
 # рядом с ней — на месте.
@@ -512,7 +512,7 @@ PERIOD=60
 check "оракул кругов отвергает залп, пропуски, неверный период и лишний круг" "yes" \
     "$(python3 tests/groupsrounds.py --selftest)"
 ivs="$(wc -l < "$tmp/http.iv")"
-kicks="$(grep -c 'iv: по замеру быстрее другой член' "$tmp/d.err")"
+kicks="$(grep -c 'INFO failover: group iv: another member is faster' "$tmp/d.err")"
 start_daemon
 wait_for '[ "$(wc -l < "$tmp/http.iv")" -ge $((ivs + 6)) ]' 20
 tail -n "+$((ivs + 1))" "$tmp/http.iv" > "$tmp/iv-first"
@@ -530,7 +530,7 @@ case "$(tdev iv)" in sw1) slow=sw1p want="sw2 b" ;; *) slow=sw2p want="sw1 a" ;;
 R tc qdisc add dev "$slow" root netem delay 200ms
 wait_for '[ "$(tdev iv) $(st outputs.iv.group.selected)" = "$want" ]' 25
 actual="$(tdev iv) $(st outputs.iv.group.selected)"
-new_kicks="$(grep -c 'iv: по замеру быстрее другой член' "$tmp/d.err")"
+new_kicks="$(grep -c 'INFO failover: group iv: another member is faster' "$tmp/d.err")"
 echo "groupsmatch: замедлен $slow, выбор=$actual, ожидается=$want; внеочередные проходы $kicks -> $new_kicks"
 check "  несущий член стал медленным — группа на другом по замеру таймера, не дожидаясь прохода" \
     "$want" "$actual"
@@ -637,13 +637,13 @@ R tc qdisc add dev sw1p root netem delay 5ms
 stop_daemon
 reboot_state rt
 start_daemon
-wait_for 'grep -q "группа rt: ни у одного живого члена нет замера" "$tmp/d.err"' 20
+wait_for 'grep -q "WARN failover: group rt: no latency result for any live member" "$tmp/d.err"' 20
 check "замера нет ни у кого: в журнале — строка, что группа идёт по порядку (не только под -v)" "yes" \
-    "$(grep -q 'группа rt: ни у одного живого члена нет замера' "$tmp/d.err" && echo yes || echo no)"
+    "$(grep -q 'WARN failover: group rt: no latency result for any live member' "$tmp/d.err" && echo yes || echo no)"
 check "  группа по порядку (b), status — no_measure и члены без замера" "sw2 b no_measure b,a" \
     "$(tdev rt) $(st outputs.rt.group.selected) $(st outputs.rt.group.why) $(st outputs.rt.group.latency_failed)"
 check "  причина каждой неудачи — в журнале, с группой, членом и адресом: ответ 503 вместо 204/200" "yes yes" \
-    "$(for m in b a; do grep -q "latency: группа rt, член $m: замер http://10.2.0.1:8080/rt_204 не удался — ответ 503 вместо 204/200" "$tmp/d.err" && echo yes || echo no; done | tr '\n' ' ' | sed 's/ $//')"
+    "$(for m in b a; do grep -q "WARN failover: group rt: latency test of $m via http://10.2.0.1:8080/rt_204 failed: HTTP 503 instead of 204/200" "$tmp/d.err" && echo yes || echo no; done | tr '\n' ' ' | sed 's/ $//')"
 rm -f "$tmp/rt.fail"
 t0="$(date +%s)"
 wait_for '[ "$(tdev rt) $(st outputs.rt.group.selected) $(st outputs.rt.group.why)" = "sw1 a fastest" ]' 45
@@ -652,7 +652,7 @@ check "адрес проверки ожил: группа на самом быс
     "$(tdev rt) $(st outputs.rt.group.selected) $(st outputs.rt.group.why) $([ $((t1 - t0)) -lt 40 ] && echo yes || echo "$((t1 - t0)) с")"
 check "  status: живых без замера нет" "-" "$(st outputs.rt.group.latency_failed)"
 check "  в журнале — замеры снова есть" "yes" \
-    "$(grep -q 'группа rt: замеры снова есть' "$tmp/d.err" && echo yes || echo no)"
+    "$(grep -q 'INFO failover: group rt: latency results are back' "$tmp/d.err" && echo yes || echo no)"
 R tc qdisc del dev sw2p root
 R tc qdisc del dev sw1p root
 
@@ -662,7 +662,7 @@ check "idle_timeout: без трафика через группу — ни од
 check "  status: замер на паузе — why idle (не отказ: latency_failed нет), idle_timeout 3600" "idle - 3600" \
     "$(st outputs.idl.group.why) $(st outputs.idl.group.latency_failed) $(st outputs.idl.group.idle_timeout)"
 check "  в журнале нет «замера нет» для группы на паузе" "0" \
-    "$(grep -c 'группа idl: ни у одного живого члена нет замера' "$tmp/d.err")"
+    "$(grep -c 'WARN failover: group idl: no latency result for any live member' "$tmp/d.err")"
 # Трафик — после того как сторож хотя бы раз прошёл группу (первая встреча берёт отсчёт), и
 # пачками, пока замер не появится.
 sleep 5
@@ -848,7 +848,7 @@ long_open d1 10.6.0.1
 check "молчание члена: до него соединение идёт через a" "a 10.9.1.1" "$(sel po) $(long_say d1 0)"
 emark=$(wc -l < "$tmp/d.err"); smark=$(wc -l < "$tmp/sub.out")
 silence
-wait_for 'tail -n +$((emark + 1)) "$tmp/d.err" | grep -q "выход a: sw1 не отвечает (1 из 3 подряд)"' 30
+wait_for 'tail -n +$((emark + 1)) "$tmp/d.err" | grep -q "WARN failover: output a: sw1 not responding (1/3)"' 30
 wait_for 'on po b' 10
 check "молчание члена: группа ушла на живого, не дожидаясь приговора" "b" "$(sel po)"
 check "  таблица члена — на его устройстве, члену отказ не записан" "sw1 ok" \
@@ -860,7 +860,7 @@ wait_for 'on po a' 60
 check "проба члена снова отвечает — группа вернулась на него" "a" "$(sel po)"
 check "  соединение дожило" "10.9.1.1" "$(long_say d1 2)"
 check "  члена не оживляли и в отказ не ставили" "0 0" \
-    "$(tail -n +$((emark + 1)) "$tmp/d.err" | grep -c 'sw1: не отвечает — ') $(tail -n +$((smark + 1)) "$tmp/sub.out" | grep -c '"ev":"failed","out":"a"')"
+    "$(tail -n +$((emark + 1)) "$tmp/d.err" | grep -c 'WARN failover: sw1: not responding, ') $(tail -n +$((smark + 1)) "$tmp/sub.out" | grep -c '"ev":"failed","out":"a"')"
 # Молчание подтверждено тремя проходами подряд — отказ члена, как и раньше.
 silence
 wait_for 'tail -n +$((smark + 1)) "$tmp/sub.out" | grep -q "\"ev\":\"failed\",\"out\":\"a\""' 90

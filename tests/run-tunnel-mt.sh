@@ -80,7 +80,7 @@ done
 if ! ip netns exec "$NS" ip link show vl >/dev/null 2>&1; then
     echo "устройство vl не поднялось:"; sed 's/^/  /' "$WORK/tun.log"; exit 1
 fi
-grep -iE "разгрузк|потоков" "$WORK/tun.log" | sed 's/^/  /' || true
+grep -iE "offload|threads" "$WORK/tun.log" | sed 's/^/  /' || true
 
 TARGET=203.0.113.8
 ip netns exec "$NS" ip route replace "$TARGET/32" dev vl
@@ -96,15 +96,15 @@ sleep 3.5
 fail=0
 if [ "$rc" != 0 ]; then echo "  ОШИБКА: не все соединения вернули объём байт в байт"; fail=1; fi
 
-# Сколько рабочих несли соединения: наибольшее «соединений N» по каждому рабочему.
-used=$(grep -o '^tun-stats\[[0-9]*\].*соединений [0-9]*' "$WORK/tun.log" |
-    sed 's/^tun-stats\[\([0-9]*\)\].*соединений \([0-9]*\)$/\1 \2/' |
+# Сколько рабочих несли соединения: наибольшее «conns N» по каждому рабочему.
+used=$(grep -o 'tun-stats\[[0-9]*\].*conns [0-9]*' "$WORK/tun.log" |
+    sed 's/^tun-stats\[\([0-9]*\)\].*conns \([0-9]*\)$/\1 \2/' |
     awk '{if ($2 > m[$1]) m[$1]=$2} END{for (k in m) if (m[k] > 0) n++; print n+0}')
 want=2; [ "$THREADS" -lt 2 ] && want=1
 echo "  рабочих с соединениями: $used из $THREADS"
 [ "$used" -ge "$want" ] || { echo "  ОШИБКА: соединения не разошлись по рабочим"; fail=1; }
 
-rst=$(grep -o 'TCP из TUN сброшено всего [0-9]*' "$WORK/tun.log" | grep -o '[0-9]*$' | sort -n | tail -1)
+rst=$(grep -o 'TCP from TUN reset [0-9]*' "$WORK/tun.log" | grep -o '[0-9]*$' | sort -n | tail -1)
 echo "  TCP в устройство: ${rst:-0}"
 [ "${rst:-0}" = 0 ] || { echo "  ОШИБКА: TCP шёл в устройство, а не через слушатель"; fail=1; }
 

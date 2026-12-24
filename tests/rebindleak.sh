@@ -185,7 +185,7 @@ for _ in 1 2 3 4; do
     live_all; fo
 done
 check "пул переключался (t2 и обратно)" "1" \
-      "$([ "$(grep -c 'выход vpn -> t2' "$tmp/fo.log")" -ge 4 ] && echo 1 || echo 0)"
+      "$([ "$(grep -c 'INFO failover: output vpn: switched [^ ]* -> t2' "$tmp/fo.log")" -ge 4 ] && echo 1 || echo 0)"
 phase "переключение t1 ⇄ t2 ×4"
 
 # ---- 3. починка разъехавшейся таблицы -------------------------------------------------------
@@ -194,7 +194,7 @@ for _ in 1 2 3 4; do
     fo
 done
 check "сторож чинил таблицу" "1" \
-      "$([ "$(grep -c 'маршрутизация разъехалась' "$tmp/fo.log")" -ge 4 ] && echo 1 || echo 0)"
+      "$([ "$(grep -c 'routing differs' "$tmp/fo.log")" -ge 4 ] && echo 1 || echo 0)"
 phase "починка таблицы ×4"
 
 # ---- 4. отказ с on_fail=drop и возврат ------------------------------------------------------
@@ -205,9 +205,9 @@ for _ in 1 2 3; do
     live_all; fo
 done
 check "первые проходы без ответа выход не трогали" "1" \
-      "$([ "$(grep -c 'не отвечает (2 из 3 подряд) — трафик пока не трогаю' "$tmp/fo.log")" -ge 3 ] && echo 1 || echo 0)"
+      "$([ "$(grep -c 'not responding (2/3), keeping traffic on it' "$tmp/fo.log")" -ge 3 ] && echo 1 || echo 0)"
 check "отказ объявлялся" "1" \
-      "$([ "$(grep -c 'трафик остановлен (on_fail=drop)' "$tmp/fo.log")" -ge 3 ] && echo 1 || echo 0)"
+      "$([ "$(grep -c 'traffic blocked (on_fail=drop)' "$tmp/fo.log")" -ge 3 ] && echo 1 || echo 0)"
 phase "отказ drop и возврат ×3"
 
 # ---- 5. устройство исчезло ------------------------------------------------------------------

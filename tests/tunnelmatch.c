@@ -1220,12 +1220,12 @@ static void t_bad_uuid(void) {
     struct conn *c = conn_find(&k);
     if (c) conn_drop(c);
     g_now_s += 10;                                   /* ограничитель строки не мешает */
-    int said = stderr_has(syn_bad, &bad, "не разбирается UUID");
+    int said = stderr_has(syn_bad, &bad, "bad UUID of node");
     c = conn_find(&k);
     check(said && !c, "I-097: соединение к узлу с негодным UUID — отказ назван в журнале");
     if (c) conn_drop(c);
     dev_drain(NULL);
-    said = stderr_has(run_bad, &bad, "не разбирается UUID");
+    said = stderr_has(run_bad, &bad, "bad UUID of node");
     check(said && g_run_rc == 1, "I-097: подъём называет негодный UUID до подъёма устройства");
 }
 
@@ -1245,7 +1245,7 @@ static void t_send_refused(void) {
     struct conn *c = open_conn();
     if (!c) { check(0, "I-219: соединение не открылось"); return; }
     g_now_s += 10;
-    int said = stderr_has(send_refused, c, "не принял данные");
+    int said = stderr_has(send_refused, c, "did not take the data");
     struct flow_key k = cli_key();
     c = conn_find(&k);
     check(said && !c, "I-219: отказ сервера на отправку назван в журнале, соединение закрыто");

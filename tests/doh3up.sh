@@ -170,7 +170,7 @@ NAMES="ok st500 st404 rst split silent short close wrong px"
 "$BIN" apply --spec "$tmp/spec.yaml" --state-dir "$tmp/st" >"$tmp/apply.out" 2>&1 || { echo "FAIL apply:"; cat "$tmp/apply.out"; exit 1; }
 "$BIN" dnsd --spec "$tmp/spec.yaml" --state-dir "$tmp/st" --listen-port "$LPORT" --upstream-port 15353 \
     --ca-file "$c/ca.pem" 2>"$tmp/d.err" & echo $! > "$tmp/d.pid"
-n=0; while ! grep -q 'слушает\|listening on' "$tmp/d.err" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+n=0; while ! grep -q 'INFO dnsd: listening on' "$tmp/d.err" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
 sleep 0.5
 dnslog() { "$BIN" dns-log --state-dir "$tmp/st" 2>/dev/null > "$tmp/dnslog.json"; python3 -c '
 import json, sys

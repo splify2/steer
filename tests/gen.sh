@@ -697,7 +697,7 @@ EOF
 # доменного правила — имя молча уехало бы в набор nft и отвергло бы его целиком.
 check "имя с дефисом адресом не считается" "1" \
     "$("$BIN" apply --dry-run --spec "$tmp/dashspec.json" --state-dir "$tmp/state-dash" 2>&1 |
-       grep -c 'адресов нет вовсе, только имена')"
+       grep -c 'WARN apply: .*no addresses, only names')"
 check "и apply на таком списке больше не падает" "0" \
     "$("$BIN" apply --dry-run --spec "$tmp/dashspec.json" --state-dir "$tmp/state-dash" \
        >/dev/null 2>&1; echo $?)"
@@ -713,9 +713,9 @@ check "пустой набор без пустой строки elements" "0" \
        grep -c 'elements = {  *}')"
 # И человеку не обещают «будет работать по именам», когда доменного набора у канала нет:
 # имена из адресного файла резолвер берёт только в доменной группе.
-check "без доменного соседа сказано, что канал ничего не поймает" "1" \
+check "без доменного соседа сказано, что канал matches nothing, add the file to domains_files" "1" \
     "$("$BIN" apply --dry-run --spec "$tmp/dashspec.json" --state-dir "$tmp/state-dash" 2>&1 |
-       grep -c 'ничего не поймает')"
+       grep -c 'matches nothing, add the file to domains_files')"
 
 # ---- правило на устройство старше глобального ВСЕГДА --------------------------
 #
@@ -1966,7 +1966,7 @@ check "спека компилируется" "0" "$?"
 check "одна таблица inet" "1" "$(printf '%s\n' "$mout" | grep -c '^table ')"
 check "интервальный набор со сроками — один доменный набор" "1" \
     "$(printf '%s\n' "$mout" | grep -c 'set vpn_dom {')"
-check "про старое ядро ни слова" "0" "$(grep -c 'старого ядра\|не знает notrack' "$tmp/legacy.err")"
+check "журнал молчит (про старое ядро ни слова)" "0" "$(grep -c . "$tmp/legacy.err")"
 
 # ---- разметка на ingress (compile/generate.c, «разметка на ingress») -----------------------
 # STEER_NFT_INGRESS=all — ядро «принимает» inet ingress, и устройства раздачи «есть»: текст не
@@ -2180,7 +2180,7 @@ h6d_err="$("$BIN" apply --dry-run --spec "$tmp/h6d.yaml" $H6 2>&1 >/dev/null)"
 check "ipv6 routed без prefix: набор объявлен без элементов" "0" \
     "$("$BIN" apply --dry-run --spec "$tmp/h6d.yaml" $H6 2>/dev/null | sed -n '/set v6donor {/,/}/p' | grep -c elements)"
 check "ipv6 routed без prefix: apply говорит, чего не хватает" "1" \
-    "$(printf '%s\n' "$h6d_err" | grep -c 'задайте ip6prefix у интерфейса wg1 и ip6assign у LAN (или prefix: у выхода)')"
+    "$(printf '%s\n' "$h6d_err" | grep -c 'set ip6prefix on interface wg1 and ip6assign on the LAN, or prefix: for this output')"
 # ingress: правило «всё несовпавшее» и на ingress, а метка донора — в карте узнавания.
 h6i="$(STEER_NFT_INGRESS=all "$BIN" apply --dry-run --spec "$tmp/h6r.yaml" $H6 2>/dev/null)"
 check "ipv6 routed, ingress: «всё несовпавшее» — и в ingress_mark" "1" \

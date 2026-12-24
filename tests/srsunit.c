@@ -305,11 +305,11 @@ static void t_logic(void) {
     check("снятое названо одной строкой", 1, sk != NULL);
     if (!sk) sk = "";
     printf("     снято: %s\n", sk);
-    check("… с процессами", 1, strstr(sk, "процессы") != NULL);
-    check("… со «всё, кроме»", 1, strstr(sk, "всё, кроме") != NULL);
-    check("… с двумя назначениями", 1, strstr(sk, "двумя назначениями") != NULL);
-    check("… с правилом без назначения", 1, strstr(sk, "без назначения") != NULL);
-    check("… и их число", 1, strstr(sk, "снято правил: 4") != NULL);
+    check("… с процессами", 1, strstr(sk, "processes") != NULL);
+    check("… со «всё, кроме»", 1, strstr(sk, "everything except") != NULL);
+    check("… с двумя назначениями", 1, strstr(sk, "two destinations") != NULL);
+    check("… с правилом без назначения", 1, strstr(sk, "without a destination") != NULL);
+    check("… и их число", 1, strstr(sk, "rules skipped: 4") != NULL);
     srs_release(s);
     struct coll c;
     walk(FIX "logic.srs", SRS_EL_DOMAIN | SRS_EL_CIDR, NULL, &c);
@@ -791,7 +791,7 @@ static void t_plan(void) {
     }
     check("источник — доп. частью", 1, extra_src);
     check("исключения-подсети — доп. частью", 1, extra_x);
-    check("приложения на роутере сняты с предупреждением", 1, strstr(pl.warn, "приложения") != NULL);
+    check("приложения на роутере сняты с предупреждением", 1, strstr(pl.warn, "app rules are skipped") != NULL);
     srs_plan_free(&pl);
     c = chan(FIX "v6.srs", NULL);
     check("IPv6: разложен", 0, srs_plan_rule(&g_sp, c, 1, &pl, &e));

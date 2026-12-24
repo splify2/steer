@@ -9,7 +9,7 @@ trap 'rm -rf "$dir"' EXIT
 set -- -O2 -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections
 for inc in $(profile_var INC_DIRS); do set -- "$@" "-I$inc"; done
 cp "$driver" "$dir/driver.c"
-${CC:-cc} "$@" -Itests "$dir/driver.c" src/lib/evline.c src/lib/jsonw.c \
+${CC:-cc} "$@" -Itests "$dir/driver.c" src/lib/evline.c src/proto/whyen.c src/lib/jsonw.c \
     $(profile_var PLATFORM_SRC) -Wl,--gc-sections -pthread -ldl -o "$dir/bench"
 printf 'slots\tscenario\taccepted\tcpu_ns_per_probe\n'
 for n in 16 128 1024 8192; do

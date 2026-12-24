@@ -342,7 +342,9 @@ rm -rf "$ROOT/oldapi" "$ROOT/clash"
 : > "$tmp/hooklog"
 spec xp '  x1: { kind: xp, count: 2 }'
 out="$(dry xp)"
-has "check: предупреждение хука дошло до человека" "$out" "steer[warn] плагин xpplug: x1: проверка прошла"
+has "check: предупреждение хука дошло до человека" "$out" "steer: плагин xpplug: x1: проверка прошла"
+has "  в журнале — строка на английском" "$out" "WARN plugin: xpplug: x1: the plugin returned a warning"
+has "  и слова плагина лежат, где сказано" "$(cat "$ETC"/cache/prepared/*.report.json)" '"warnings":["проверка прошла"'
 has "expand: члены разворота в наборе правил" "$out" 'steer-mark:x1.1'
 has "  и второй" "$out" 'steer-mark:x1.2'
 has "  выход под прежним именем стал группой" "$out" 'steer-mark:x1"'
@@ -425,7 +427,7 @@ out="$(dry reserved)"; rc=$?
 check "имя устройства обычного плагина: apply принимает спеку" 0 "$rc"
 msg='выход «all»: Linux не даёт создать устройство с именем «all»'
 advice='переименуйте выход или задайте device'
-has "  предупреждение с причиной и советом" "$out" "steer[warn] apply: $msg — $advice"
+has "  предупреждение с причиной и советом" "$out" 'WARN apply: output all: device name "all" is reserved by Linux; set another one with the device key'
 has "  правило для исправного выхода компилируется" "$out" 'comment "steer:good_all"'
 has "  правило для проблемного выхода остаётся в наборе" "$out" 'comment "steer:all_ip"'
 has "  команда без TUN получает conf проблемного выхода" \
@@ -443,17 +445,18 @@ done
 kill "$sup" 2>/dev/null
 wait "$sup"
 check "  запустился только исправный помощник" "good" "$(cat "$tmp/helper.log" 2>/dev/null)"
-has "  супервизор отказал до запуска" "$(cat "$tmp/supervise.log")" "$msg — $advice"
+has "  супервизор отказал до запуска" "$(cat "$tmp/supervise.log")" \
+    'WARN supervise: output all: device name "all" is reserved by Linux; set another one with the device key'
 spec expand-all '  all: { kind: xp }'
 out="$(dry expand-all)"; rc=$?
 check "имя разворачиваемого выхода не становится устройством" 0 "$rc"
-hasnt "  ложного предупреждения нет" "$out" 'Linux не даёт создать устройство'
+hasnt "  ложного предупреждения нет" "$out" 'is reserved by Linux'
 spec expand-bad '  baddev: { kind: xp }'
 out="$(dry expand-bad)"; rc=$?
 check "имя устройства из expand: apply принимает подготовленную спеку" 0 "$rc"
-has "  назван созданный выход" "$out" 'steer[warn] apply: выход «default»: Linux не даёт создать устройство с именем «default»'
+has "  назван созданный выход" "$out" 'WARN apply: output default: device name "default" is reserved by Linux'
 has "  предупреждение и при повторном применении из кэша" "$(dry expand-bad)" \
-    'steer[warn] apply: выход «default»: Linux не даёт создать устройство'
+    'WARN apply: output default: device name "default" is reserved by Linux'
 # не подготовлена: кэша нет — при чтении (status) выход недоступен, а не отказ спеки
 rm -rf "$ETC/cache"
 st="$(stat xp)"

@@ -435,7 +435,7 @@ nft flush set inet steer v6donor
 check "  набор опустошён снаружи" "0" "$(nft list set inet steer v6donor | grep -c 2001:db8:1::/56)"
 "$BIN" failover $S >"$tmp/fo.out" 2>&1
 check "  проход сторожа вернул префикс в набор" "1" "$(nft list set inet steer v6donor | grep -c '2001:db8:1::/56')"
-check "  и сказал об этом" "1" "$(grep -c 'префикс хоста — 2001:db8:1::/56' "$tmp/fo.out")"
+check "  и сказал об этом" "1" "$(grep -c 'INFO failover: output host: host prefix 2001:db8:1::/56' "$tmp/fo.out")"
 check "  IPv6 несовпавшего — снова в донора" "ok" "$(ping6c 2001:db8:e::3)"
 check "status: префикс донора" "1" \
     "$("$BIN" status $S 2>/dev/null | grep -c '"ipv6":"routed","prefix":"2001:db8:1::/56"')"
@@ -448,7 +448,7 @@ ip -6 route del default from 2001:db8:1::/56 via 2001:db8:9::2 dev isp0
 ip addr add 2001:db8:5:10::1/64 dev r0 nodad
 ip -6 route add unreachable 2001:db8:5::/56 metric 2147483647
 check "два префикса у LAN — не угадывается, apply просит prefix:" "1" \
-    "$("$BIN" apply --dry-run $S 2>&1 >/dev/null | grep -c 'задайте prefix: у выхода')"
+    "$("$BIN" apply --dry-run $S 2>&1 >/dev/null | grep -c 'WARN apply: .*set prefix: for this output')"
 check "  diag — тоже" "1" "$(diagv | grep -c 'префикс хоста не узнать')"
 ip -6 route del unreachable 2001:db8:5::/56
 ip addr del 2001:db8:5:10::1/64 dev r0

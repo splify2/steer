@@ -14,7 +14,7 @@ for dir in $(profile_var INC_DIRS); do set -- "$@" "-I$dir"; done
 ${CC:-cc} "$@" -DSTEER_HY2_INITIAL_READY_TEST \
     -Dclock_gettime=watch_clock -Dpthread_cond_timedwait=watch_wait \
     -c src/proto/hysteria2/hy2main.c -o "$out/main.o"
-${CC:-cc} "$@" tests/hy2watchrecovery.c src/tunnel/pool.c "$out/main.o" \
+${CC:-cc} "$@" tests/hy2watchrecovery.c src/tunnel/pool.c "$out/main.o" src/proto/whyen.c $(profile_var LOG_SRC) \
     -Wl,--gc-sections,--wrap=pool_race_first,--wrap=malloc,--wrap=calloc,--wrap=pthread_create \
     -pthread -o "$out/test"
 "$out/test"

@@ -143,7 +143,7 @@ run() {
     env "$@" "$MOD" vless vl --conf "$tmp/conf.json" >"$tmp/mod.log" 2>&1 &
     MP=$!
     wait_for 'ip link show up dev vl 2>/dev/null | grep -q "state UNKNOWN\|state UP"' 20 || return 1
-    wait_for 'grep -q "запасных сессий" "$tmp/mod.log"' 20 || return 1
+    wait_for 'grep -q "spare sessions to the node" "$tmp/mod.log"' 20 || return 1
     ip route replace "$TARGET/32" dev vl || return 1
     # TCP клиента — к слушателю модуля (порт 9480: единственный выход стенда, место 0).
     nft list table inet rcvwnd_redir >/dev/null 2>&1 || nft -f - <<NFT

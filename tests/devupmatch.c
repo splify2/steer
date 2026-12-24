@@ -17,7 +17,7 @@
  * tests/failovermatch.c). Наблюдаемое здесь — журнал: у подъёма устройства нет ни
  * возвращаемого значения, ни следующей команды, по которой можно судить со стороны, —
  * поэтому stderr на время вызова уводится в файл и читается целиком. Уровень строки
- * (`steer[warn]` против `steer[info]`) проверяется отдельно: у отказа очереди тон обязан
+ * (WARN против INFO) проверяется отдельно: у отказа очереди тон обязан
  * быть осведомляющий, иначе на системах без txqueuelen штатный запуск превратится в поток
  * предупреждений, и это научит не смотреть в журнал вовсе.
  *
@@ -143,11 +143,11 @@ int main(void) {
           cmd_seen("ip link set dev " DEV " txqueuelen 4096"));
     /* Страховка от перестарания: на исправном подъёме журнал молчит. Иначе штатный
      * запуск получил бы предупреждение, которого нечем объяснить. */
-    check("на успешном подъёме предупреждений нет", 0, lines_with(log, "steer[warn]"));
+    check("на успешном подъёме предупреждений нет", 0, lines_with(log, "WARN "));
 
     printf("\n== отказ каждой команды назван, и назван своим тоном ==\n");
     log = bring_up_with("addr replace");
-    check("отказ адреса — предупреждение", 1, lines_with(log, "steer[warn]") > 0);
+    check("отказ адреса — предупреждение", 1, lines_with(log, "WARN ") > 0);
     check("в нём названо устройство", 1, strstr(log, DEV) != NULL);
     check("и сам адрес — по нему видно, что именно не встало", 1,
           strstr(log, "198.51.100.101") != NULL);
@@ -155,20 +155,20 @@ int main(void) {
           cmd_seen("link set dev " DEV " up") && cmd_seen("txqueuelen"));
 
     log = bring_up_with("-6 addr replace");
-    check("отказ адреса IPv6 — не предупреждение (IPv6 может быть выключен)", 0, lines_with(log, "steer[warn]"));
+    check("отказ адреса IPv6 — не предупреждение (IPv6 может быть выключен)", 0, lines_with(log, "WARN "));
     check("но назван, с устройством и адресом", 1,
           strstr(log, DEV) != NULL && strstr(log, "fd73:7465:6572::65") != NULL);
     check("остальные команды выполнены", 1, cmd_seen("link set dev " DEV " up") && cmd_seen("txqueuelen"));
 
     log = bring_up_with(" up");
-    check("отказ подъёма — предупреждение", 1, lines_with(log, "steer[warn]") > 0);
+    check("отказ подъёма — предупреждение", 1, lines_with(log, "WARN ") > 0);
     check("в нём названо устройство", 1, strstr(log, DEV) != NULL);
     check("отказал именно `link set up`, адрес прошёл", 0, lines_with(log, "198.51.100.101"));
 
     log = bring_up_with("txqueuelen");
-    check("отказ очереди назван", 1, lines_with(log, "steer[") > 0);
-    check("но тоном осведомляющим, а не тревожным", 0, lines_with(log, "steer[warn]"));
-    check("именно info", 1, lines_with(log, "steer[info]") > 0);
+    check("отказ очереди назван", 1, lines_with(log, " tunnel: ") > 0);
+    check("но тоном осведомляющим, а не тревожным", 0, lines_with(log, "WARN "));
+    check("именно info", 1, lines_with(log, "INFO ") > 0);
     check("в строке назван размер очереди, о котором просили", 1,
           strstr(log, "4096") != NULL);
 

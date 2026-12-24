@@ -226,7 +226,7 @@ if grep -q 'выход vl -> vl\|vl: vl работает' "$WORK/fo1.log" || inA
     ok "сторож: цель жива — vl в работе"; else bad "сторож: vl не в работе"; sed 's/^/    /' "$WORK/fo1.log"; fi
 inA ip link set vx0 down
 inA "$BIN" failover --spec "$WORK/spec.json" --state-dir "$WORK/state" > "$WORK/fo2.log" 2>&1 || true
-if grep -q 'выход vl: идёт через vx, а тот не работает' "$WORK/fo2.log"; then
+if grep -q 'output vl: runs via vx, which is down' "$WORK/fo2.log"; then
     ok "сторож: vx лёг — vl объявлен нерабочим"; else bad "сторож не связал отказ vl с vx"; sed 's/^/    /' "$WORK/fo2.log"; fi
 tbl=$(awk '$1=="vl"{print $3}' "$WORK/state/registry")
 # Основной запрет, а не запасной (blackhole с метрикой 65535 у выхода с drop лежит всегда).

@@ -210,6 +210,7 @@ LIBSTEER_1 {
     srs_skipped;
     srs_sniff;
     srs_walk;
+    srs_why;
     steer_engine_version;
     steer_tmp_template;
     untar_gz_file;

@@ -132,7 +132,7 @@ cat > "$W/pst/hy.json" <<CONF
 CONF
 o="$(timeout 30 env LD_LIBRARY_PATH="$W/core" "$P/hysteria2/bin/hysteria2" hysteria2 hy --conf "$W/pst/hy.json" 2>&1)"
 check "hysteria2 --conf: выход из {conf} разобран, узлы подписки перебраны" "1 1" \
-    "$(printf '%s' "$o" | grep -c 'узлов 1 (пропущено 0') $(printf '%s' "$o" | grep -c 'ни один узел подписки не отвечает')"
+    "$(printf '%s' "$o" | grep -c 'INFO hysteria2: nodes: 1 (skipped 0') $(printf '%s' "$o" | grep -c 'ERROR hysteria2: no node of the subscription answers')"
 check "  модели спеки ядра у программы нет: ничего, кроме файла состояния, она не пишет" "hy.json hy.status.json" \
     "$(ls "$W/pst" | grep '^hy' | tr '\n' ' ' | sed 's/ $//')"
 

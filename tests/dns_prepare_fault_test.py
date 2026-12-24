@@ -94,7 +94,7 @@ rules:
                 assert time.monotonic()<until,"resolver readiness"
                 time.sleep(.02)
             def resolver_pid():
-                pids=re.findall(r"supervise: dnsd запущен \(pid (\d+)",log.read_text())
+                pids=re.findall(r"INFO supervise: dnsd started \(pid (\d+)",log.read_text())
                 assert len(pids)==1,pids
                 os.kill(int(pids[0]),0)
                 return int(pids[0])
@@ -109,7 +109,7 @@ rules:
             assert ack1["reload"]["dnsd"]=="table",ack1
             assert ack1["changed"]["dnsd"] is True,ack1
             print("first B daemon ack:",ack1,flush=True)
-            wait_for(lambda: "таблица отклонена, сохранена прежняя" in log.read_text(),"resolver rejection missing")
+            wait_for(lambda: "table rejected, the previous one stays" in log.read_text(),"resolver rejection missing")
             wait_for(lambda:"dnsd table result seq=2 rejected" in log.read_text(),"rejection receipt missing")
             data=log.read_text()
             matches=re.findall(r"DNS_TEST_PREPARE_ENOMEM pid=(\d+)",data)
@@ -121,14 +121,14 @@ rules:
             assert count("192.0.2.2","cold-after.switch.test")==1
             assert count("192.0.2.3","cold-after.switch.test")==0
             print("after rejection: cold=A, warm=A; A cold=1, A warm=1, B cold=0",flush=True)
-            before=data.count("таблица от демона:")
+            before=data.count("table from the daemon:")
             unchanged_b=spec.read_bytes()
             ack2=json.loads(subprocess.check_output([binary,"ctl","--socket",str(ctl),"reload"],timeout=5))
             assert ack2["reload"]["dnsd"]=="table",ack2
             assert ack2["changed"]["dnsd"] is False,ack2
             assert spec.read_bytes()==unchanged_b
             print("identical B retry daemon ack:",ack2,flush=True)
-            wait_for(lambda:log.read_text().count("таблица от демона:")>before,
+            wait_for(lambda:log.read_text().count("table from the daemon:")>before,
                      "identical B was not accepted")
             wait_for(lambda:"dnsd table result seq=3 accepted" in log.read_text(),"B acceptance receipt missing")
             assert resolver_pid()==pid
@@ -162,7 +162,7 @@ rules:
                 process=subprocess.Popen([binary,"daemon","--supervise","--allow-uid",str(os.geteuid()),
                     "--socket",str(ctl),"--state-dir",str(state),"--spec",str(spec),
                     "--dnsd-flag","--listen-port","--dnsd-flag","15311"],stdout=out,stderr=out,env=env)
-            wait_for(lambda:"supervise: dnsd подхвачен (pid "+str(pid) in log.read_text(),"resolver adoption missing")
+            wait_for(lambda:"supervise: took over running dnsd (pid "+str(pid) in log.read_text(),"resolver adoption missing")
             wait_for(lambda:log.read_text().count("dnsd table result seq=1 accepted")>=2,
                      "new session did not confirm its own first frame")
             assert resolver_pid()==pid

@@ -177,7 +177,7 @@ now="$(kids steer-vless)"
 check "после нагрузки у демона те же модули: pid не менялись" "$mods" "$now"
 check "  и оба живы" "1 1" "$(kill -0 $M1 2>/dev/null && echo 1 || echo 0) $(kill -0 $M2 2>/dev/null && echo 1 || echo 0)"
 check "в журнале демона нет «вышел» (и «сигнал 13»)" "0" \
-    "$(tail -n +$((err0 + 1)) "$tmp/d.err" | grep -c 'вышел\|сигнал 13\|перезапуск через')"
+    "$(tail -n +$((err0 + 1)) "$tmp/d.err" | grep -c 'exited\|signal 13\|restart in')"
 ping_tunnel $TLS; check "туннель TLS отвечает сразу после нагрузки" "0" "$?"
 ping_tunnel $NONE; check "туннель без шифрования отвечает сразу после нагрузки" "0" "$?"
 early() { grep '^узел:' "$1" | tail -n 1 | grep -o 'рано закрыто=[0-9]*' | sed 's/.*=//'; }
