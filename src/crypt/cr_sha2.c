@@ -90,20 +90,25 @@ static void sha256_hw(uint32_t s[8], const unsigned char *p, size_t blocks) {
     __m128i abef = _mm_alignr_epi8(t, u, 8), cdgh = _mm_blend_epi16(u, t, 0xf0);
     while (blocks--) {
         const __m128i a0 = abef, c0 = cdgh;
-        __m128i m[4];
-        for (int i = 0; i < 4; i++) m[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16 * i)), swap);
-        for (int i = 0; i < 16; i++) {
-            __m128i w = m[i & 3];
-            if (i >= 4) {
-                w = _mm_sha256msg1_epu32(w, m[(i + 1) & 3]);
-                w = _mm_add_epi32(w, _mm_alignr_epi8(m[(i + 3) & 3], m[(i + 2) & 3], 4));
-                w = _mm_sha256msg2_epu32(w, m[(i + 3) & 3]);
-                m[i & 3] = w;
-            }
-            w = _mm_add_epi32(w, _mm_load_si128((const __m128i *)(K256 + 4 * i)));
-            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, w);
-            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(w, 0x0e));
+        /* Четыре слова расписания — именованные переменные, а не массив с индексом по модулю: массив компилятор
+         * держит в памяти и на каждый шаг считает адреса (на aarch64 это втрое больше команд на блок). */
+        __m128i m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), swap);
+        __m128i m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16)), swap);
+        __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 32)), swap);
+        __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 48)), swap);
+#define SHA_RND(w, i) { \
+            const __m128i x_ = _mm_add_epi32(w, _mm_load_si128((const __m128i *)(K256 + 4 * (i)))); \
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, x_); \
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(x_, 0x0e)); }
+#define SHA_MSG(a, b, c, d, i) { \
+            a = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8(d, c, 4)), d); \
+            SHA_RND(a, i) }
+        SHA_RND(m0, 0) SHA_RND(m1, 1) SHA_RND(m2, 2) SHA_RND(m3, 3)
+        for (int i = 4; i < 16; i += 4) {
+            SHA_MSG(m0, m1, m2, m3, i) SHA_MSG(m1, m2, m3, m0, i + 1) SHA_MSG(m2, m3, m0, m1, i + 2) SHA_MSG(m3, m0, m1, m2, i + 3)
         }
+#undef SHA_RND
+#undef SHA_MSG
         abef = _mm_add_epi32(abef, a0);
         cdgh = _mm_add_epi32(cdgh, c0);
         p += 64;
@@ -123,19 +128,19 @@ static void sha256_hw(uint32_t s[8], const unsigned char *p, size_t blocks) {
     uint32x4_t a = vld1q_u32(s), e = vld1q_u32(s + 4);
     while (blocks--) {
         const uint32x4_t a0 = a, e0 = e;
-        uint32x4_t m[4];
-        for (int i = 0; i < 4; i++) m[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
-        for (int i = 0; i < 16; i++) {
-            uint32x4_t w = m[i & 3];
-            if (i >= 4) {
-                w = vsha256su1q_u32(vsha256su0q_u32(w, m[(i + 1) & 3]), m[(i + 2) & 3], m[(i + 3) & 3]);
-                m[i & 3] = w;
-            }
-            w = vaddq_u32(w, vld1q_u32(K256 + 4 * i));
-            uint32x4_t n = vsha256hq_u32(a, e, w);
-            e = vsha256h2q_u32(e, a, w);
-            a = n;
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p))), m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32))), m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+#define SHA_RND(w, i) { \
+            const uint32x4_t x_ = vaddq_u32(w, vld1q_u32(K256 + 4 * (i))), n_ = vsha256hq_u32(a, e, x_); \
+            e = vsha256h2q_u32(e, a, x_); \
+            a = n_; }
+#define SHA_MSG(q, b, c, d, i) { q = vsha256su1q_u32(vsha256su0q_u32(q, b), c, d); SHA_RND(q, i) }
+        SHA_RND(m0, 0) SHA_RND(m1, 1) SHA_RND(m2, 2) SHA_RND(m3, 3)
+        for (int i = 4; i < 16; i += 4) {
+            SHA_MSG(m0, m1, m2, m3, i) SHA_MSG(m1, m2, m3, m0, i + 1) SHA_MSG(m2, m3, m0, m1, i + 2) SHA_MSG(m3, m0, m1, m2, i + 3)
         }
+#undef SHA_RND
+#undef SHA_MSG
         a = vaddq_u32(a, a0);
         e = vaddq_u32(e, e0);
         p += 64;
