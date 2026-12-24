@@ -18,6 +18,7 @@
 #include "pxwire.h"
 #include "stack.h"
 #include "scrypto.h"
+#include "reality.h"
 
 #define VM_REQ_LEN (16 + 18 + 8 + 61 + 16)   /* заголовок запроса целиком (vm_build_request) */
 #define VM_CHUNK 0x3FEF                 /* нагрузки в куске: < 0x3FFF - 16 */
@@ -80,7 +81,7 @@ static int vm_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     s->v6 = k->v6; memcpy(s->dst, flow_dst_bytes(k), flow_alen(k)); s->dport = k->dport;
     /* auto: программный AES-GCM на MIPS и ARMv7 впятеро-вшестеро дороже ChaCha20-Poly1305 на байт (счёт тактов
      * 24Kc на 1400 байт: 222 тыс. против 39 тыс.), сервер принимает оба. Явный aes-128-gcm остаётся AES. */
-    s->sec = n->vmess_sec == VMESS_CHACHA20_POLY1305 || (n->vmess_sec == VMESS_AUTO && !sc_aead_aes_hw()) ? 4 : 3;
+    s->sec = n->vmess_sec == VMESS_CHACHA20_POLY1305 || (n->vmess_sec == VMESS_AUTO && !xc_cpu_has_aes()) ? 4 : 3;
     return 0;
 }
 

@@ -99,7 +99,7 @@ enum { F_OKAY, F_SEAL, F_SHAKE, F_KEY, F_MD5, F_KDF, F_AES };
 static int g_fault;
 size_t sc_aead_key_len(enum sc_aead_alg a) { return a == SC_AES128_GCM ? 16 : 32; }
 static int g_aes_hw = 1;                 /* VMess auto: с аппаратным AES — aes-128-gcm, без него — chacha20-poly1305 */
-int sc_aead_aes_hw(void) { return g_aes_hw; }
+int xc_cpu_has_aes(void) { return g_aes_hw; }
 int sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key) {
     if (g_fault == F_KEY) return SC_ECRYPTO;
     (void)key; k->alg = (int)a; return 0;
