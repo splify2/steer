@@ -591,6 +591,7 @@ __attribute__((format(printf, 2, 3), cold)) static void q_log(const struct pendi
         inet_ntop(AF_INET, &((const struct sockaddr_in *)&p->client)->sin_addr, who, sizeof(who));
     else if (p->client.ss_family == AF_INET6)
         inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&p->client)->sin6_addr, who, sizeof(who));
+    const char *from = !strncmp(who, "::ffff:", 7) && strchr(who, '.') ? who + 7 : who;   /* клиент IPv4 сокета v6 */
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
@@ -598,7 +599,7 @@ __attribute__((format(printf, 2, 3), cold)) static void q_log(const struct pendi
     if (p->cached) snprintf(ms, sizeof(ms), ", from cache");
     else if (p->log_ms) snprintf(ms, sizeof(ms), ", %s, %lld ms", p->cup ? "own upstream" : "router DNS", (long long)(dup_now_ms() - p->log_ms));
     const char *ch = p->hit >= 0 && p->rules_gen == g_rules_gen ? g_dch[p->hit].chan[0] ? g_dch[p->hit].chan : g_dch[p->hit].set : NULL;
-    log_debug("%s %s from %s: %s%s: %s%s%s", ty, name, who, ch ? "channel " : "", ch ? ch : "no channel", what, ms,
+    log_debug("%s %s from %s: %s%s: %s%s%s", ty, name, from, ch ? "channel " : "", ch ? ch : "no channel", what, ms,
               p->quiet ? " (map refresh)" : "");
 }
 

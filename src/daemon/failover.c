@@ -2229,7 +2229,6 @@ struct fo_run {
         int ti, best, rule, path_error;
         int net;                      /* приговор здоровья — от пробы в сеть (ICMP, TCP), а не от помощника или вида */
         char src[64];
-        int64_t t0;
         struct foprobe *p;
         struct foalive *al;           /* здоровье устройства системы: ICMP и HTTP */
         unsigned mark;                /* проба TCP: метка выхода с KC_TCP_REDIR (0 — через устройство) */
@@ -2325,7 +2324,6 @@ static void hp_alive_cb(void *arg, int ok) {
     struct fo_run *r = arg;
     r->hp.al = NULL;
     r->res = ok;
-    log_debug("probe %s: %s in %lld ms", r->hp.dev, ok ? "alive" : "no answer", (long long)(loop_now_ms() - r->hp.t0));
     if (ok) r->probe_ok = 1;
     probe_rule_clear(r);
     fo_step(r);
@@ -2361,7 +2359,6 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
     r->hp.best = -1;
     r->hp.net = 0;
     r->hp.path_error = 0;
-    r->hp.t0 = loop_now_ms();
     if (kind == HP_HEALTH && g_health_probe) { r->res = g_health_probe(sp, o, dev); return 0; }
     if (kind == HP_LATENCY) {
         int ms4 = -1, ms6 = -2;
