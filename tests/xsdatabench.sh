@@ -8,5 +8,5 @@ src=${XS_CHANNEL_SRC:-src/proto/xsteer}
     -I"$src" $(make -s print-inc) tests/xsdatabench.c "$src/xschannel.c" \
     "$src/xsqos.c" "$src/xsroute.c" "$src/xsepoch.c" "$src/xswire.c" \
     src/proto/xsteer/xsprovider.c src/proto/tls/reality.c src/proto/tls/tls13.c \
-    "$w/scrypto-cc.a" "$w/libwolfssl-cc.a" -lm -lpthread -o "$b/xsdatabench"
+    "$w/scrypto-cc.a" -lm -lpthread -o "$b/xsdatabench"
 exec "$b/xsdatabench"

@@ -30,7 +30,7 @@ check() {
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/core" "$W/plugins" "$W/none"
-cp "$LIBS/steerd" "$LIBS"/libsteer.so.* "$LIBS"/libsteer-wolfssl.so.* "$LIBS"/libsteer-ngtcp2.so.* "$W/core/"
+cp "$LIBS/steerd" "$LIBS"/libsteer.so.* "$W/core/"
 cp -R "$LIBS/plugins/." "$W/plugins/"
 # Манифесты и схемы ключей — те, что едут в .s2p (plugins/<id>/ дерева, build/pack-s2p.sh): ядро читает их
 # реестром (src/kinds/plugin.c), и виды протоколов на стенде — виды плагинов, а не встроенные записи.
@@ -42,9 +42,9 @@ for d in plugins/*/; do
     sed -i "s/\"@VERSION@\"/\"$VER\"/" "$W/plugins/$q/plugin.json"
 done
 CORE="$W/core/steerd"
-# Библиотеки криптографии ядра (libsteer-wolfssl, libsteer-ngtcp2) net1 ищет там, где их кладёт пакет, — в /usr/lib, пути
-# загрузчика по умолчанию (2.1.4, ось steer-crypto); на стенде этот путь — $W/core и для программ плагинов тоже (ниже, где
-# проверяется, что net1 находится по RUNPATH, — тоже он: в $W/core net1 нет).
+# libsteer ядро ищет там, где её кладёт пакет, — в /usr/lib, пути загрузчика по умолчанию; на стенде этот путь —
+# $W/core, и для программ плагинов тоже (ниже, где проверяется, что net1 находится по RUNPATH, — тоже он: в $W/core
+# net1 нет).
 LD_LIBRARY_PATH="$W/core"; export LD_LIBRARY_PATH
 P="$W/plugins"
 run_core() { _d="$1"; shift; env -u STEER_MODULE_DIR LD_LIBRARY_PATH="$W/core" STEER_PLUGINS_ROOT="$_d" STEER_PLUGINS_ETC="$W/petc" "$CORE" "$@"; }
@@ -163,7 +163,7 @@ if [ "${QEMU:-0}" = 1 ]; then
         echo "plugnet1: QEMU — нет сборки musl 2.1 ($ML) или $VMR (пропуск)"
     else
         mkdir -p "$W/q/core" "$W/q/plugins"
-        cp "$ML/steerd" "$ML"/libsteer.so.* "$ML"/libsteer-wolfssl.so.* "$W/q/core/"
+        cp "$ML/steerd" "$ML"/libsteer.so.* "$W/q/core/"
         cp -R "$ML/plugins/." "$W/q/plugins/"
         for q in $(ls "$W/q/plugins"); do
             cp -R "plugins/$q/." "$W/q/plugins/$q/"

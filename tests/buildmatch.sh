@@ -365,8 +365,8 @@ check "build.sh: других пакетов нет (раскладки 2.0 и �
 # (иначе у ядра и у библиотек снова было бы по имени, которое надо держать в одной версии).
 check "отдельных пакетов библиотек нет" "0" \
     "$(grep -c '^ *pack libsteer' build.sh)"
-check "библиотеки ядра (libsteer, wolfSSL, ngtcp2, с 2.8 и net1) кладутся в корень steer-core" "1 1" \
-    "$(grep -c 'cp "\$libs"/libsteer.so.\* "\$libs"/libsteer-wolfssl.so.\* "\$libs"/libsteer-ngtcp2.so.\* \\$' build.sh) $(grep -c '^ *"\$libs/libs2p-net.so.1" "\$root/usr/lib/"$' build.sh)"
+check "библиотеки ядра (libsteer и net1) кладутся в корень steer-core" "1 1" \
+    "$(grep -c 'cp "\$libs"/libsteer.so.\* \\$' build.sh) $(grep -c '^ *"\$libs/libs2p-net.so.1" "\$root/usr/lib/"$' build.sh)"
 # Миграция со старых пакетов: provides и replaces имени steer, конфликт с steer, libsteer и
 # libsteer-wolfssl — в обоих форматах (apk: `!имя` в depends, opkg: Conflicts).
 check "steer-core заменяет и вытесняет steer, libsteer, libsteer-wolfssl" "1 1" \
@@ -865,36 +865,33 @@ check "$W: длинный вывод препроцессора без ошиб�
 check "$W: профиль с gmtime_r сохранился" 1 \
     "$(grep -c 'STEER_WOLFSSL_POSIX_TIME_SAFE=1' "$wd/lib.a.cflags")"
 rm -rf "$wd"
-for f in build/build-ext.sh build/build-ext-sdk.sh tests/ext-test.sh; do
+for f in tests/ext-test.sh; do
     check "$f: wolfSSL собирает общим рецептом build/wolfssl/build.sh" "1" \
         "$([ "$(grep -v '^[[:space:]]*#' "$f" | grep -c 'build/wolfssl/build\.sh')" -ge 1 ] && echo 1 || echo 0)"
     check "$f: своей копии списка файлов wolfSSL нет" "" \
         "$(grep -v '^[[:space:]]*#' "$f" | grep -oE 'wolfcrypt/src/[a-z0-9_]+\.c' | tr '\n' ' ')"
 done
 
-# ---- список файлов wolfSSL и опции — одни на все сборки -------------------------
+# ---- wolfSSL — только у стендов ------------------------------------------------
 #
-# Android.bp будущего форка (build/wolfssl/Android.bp) не умеет читать build.sh, поэтому список
-# там свой — и сверяется здесь. Файл, забытый в одном из двух, собрался бы на роутере и не
-# собрался на телефоне (или наоборот) неопределённой ссылкой.
-wl_sh="$(sh build/wolfssl/build.sh list | sort -u | tr '\n' ' ')"
-wl_bp="$(grep -oE '"(src|wolfcrypt)/[a-z0-9_/.-]+\.c"' build/wolfssl/Android.bp | tr -d '"' | sort -u | tr '\n' ' ')"
-check "build/wolfssl/Android.bp: те же файлы wolfSSL, что build/wolfssl/build.sh" "$wl_sh" "$wl_bp"
-bp_wolf="$(awk '/^cc_library_static \{/ { blk = "" } { blk = blk $0 "\n" } /^\}/ { if (blk ~ /name: "libsteer_wolfssl",/) print blk; blk = "" }' Android.bp)"
-# build/wolfssl — дважды: local_include_dirs (опции для самих .c wolfSSL) и export_include_dirs
-# (они же для src/lib/scrypto.c в steerd).
-check "Android.bp: libsteer_wolfssl — из filegroup форка, с опциями build/wolfssl" "1 2 1" \
-    "$(printf '%s' "$bp_wolf" | grep -c ':libwolfssl_der_srcs') $(printf '%s' "$bp_wolf" | grep -c '"build/wolfssl"') $(printf '%s' "$bp_wolf" | grep -c 'DWOLFSSL_USER_SETTINGS')"
-check "Android.bp: движок компонуется с libsteer_wolfssl" "1" \
-    "$(grep -c 'static_libs: \["libsteer_wolfssl"\]' Android.bp)"
+# В поставке её нет: ни в роутерной раскладке, ни в статических сборках, ни на телефоне. Стенды берут её эталоном,
+# поэтому рецепт build/wolfssl остаётся, а звать его поставке нельзя.
+for f in build.sh build/build-libs.sh build/build-ext.sh build/build-ext-sdk.sh build/ext-build.sh build/libs-exports.sh \
+         build/sources.mk build/crypt.sh build/ngtcp2/build.sh build/ngtcp2/Android.bp Android.bp; do
+    check "$f: wolfSSL не собирает и не подключает" "0" \
+        "$(grep -vE '^[[:space:]]*(#|//)' "$f" | grep -v '_old="steer libsteer libsteer-wolfssl"\|steer-builder:wolfssl' | grep -ci 'wolfssl')"
+done
+check "Android.bp: движок компонуется с ngtcp2, криптография — в его исходниках" "1" \
+    "$(grep -c 'static_libs: \["libsteer_ngtcp2"\]' Android.bp)"
 
-# ---- wolfSSL видит один файл движка --------------------------------------------
+# ---- wolfSSL не видит ни один файл движка ---------------------------------------
 #
-# Примитивы, подписи и X.509 — свои (src/crypt за слоем src/lib/scrypto.h); от wolfSSL остался TLS для QUIC
-# (src/proto/quic/qcssl.c, см. шапку qcssl.h). Один #include <wolfssl/...> в tls13.c вернул бы и зависимость
-# стендов `make test` от библиотеки, и второе место, где живёт её API.
-check "заголовки wolfSSL включает только qcssl.c" "src/proto/quic/qcssl.c " \
+# Примитивы, подписи, X.509 и TLS — свои (src/crypt за слоем src/lib/scrypto.h, src/proto/tls/tlsc.c). Один
+# #include <wolfssl/...> вернул бы и зависимость поставки от библиотеки, и второе место, где живёт криптография.
+check "заголовков wolfSSL в src нет" "" \
     "$(grep -rlE '#include [<"]wolfssl/' src | sort | tr '\n' ' ')"
+check "в src нет вызовов wolfSSL и wolfCrypt" "" \
+    "$(grep -rhoE '\<(wc_[A-Za-z0-9_]+|wolfSSL_[A-Za-z0-9_]+)\(' src | sort -u | tr '\n' ' ')"
 check "в src не осталось вызовов mbedtls" "" \
     "$(grep -rhoE '\<mbedtls_[a-z0-9_]+\(' src | sort -u | tr '\n' ' ')"
 check "в src не осталось заголовков mbedtls" "" \
@@ -966,10 +963,10 @@ cat "$sd/libsteer" "$sd/net1" "$sd/steerd" "$sd"/plug_* | sort -u > "$sd/all21"
 check "раскладка 2.1 покрывает расширенный профиль (кроме файла профиля)" "src/profile/extended.c " \
     "$(comm -23 "$sd/extended" "$sd/all21" | tr '\n' ' ')"
 # Сверх статического профиля — точки входа программ (main_* плагинов, которых в нём нет, pkmain.c, мост),
-# обёртка QUIC (в статическом профиле её нет: потребителя нет, телефону — шаг 6), менеджер плагинов
+# обёртка QUIC и клиент TLS под ней (телефону — профиль extended_quic), менеджер плагинов
 # (steerd), протоколы hysteria2 и proxy (только плагинами) и файлы net1.
-EXTRA_21="src/modules/main_hysteria2.c src/modules/main_proxy.c src/pluginmgr/pmindex.c src/pluginmgr/pminst.c src/pluginmgr/pmkind.c src/pluginmgr/pmmain.c src/pluginmgr/pmstate.c src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/plugkit/pkmain.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2main.c src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2wire.c src/proto/proxy/pxdial.c src/proto/proxy/pxhttp.c src/proto/proxy/pxmain.c src/proto/proxy/pxsocks.c src/proto/proxy/pxss.c src/proto/proxy/pxsub.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxvmess.c src/proto/proxy/pxwire.c src/proto/proxy/pxmasque.c src/proto/proxy/pxmqx509.c src/proto/proxy/pxmqrun.c src/proto/quic/qcdoq.c src/proto/quic/qcssl.c src/proto/quic/quic.c"
-check "  и добавляет только точки входа программ, обёртку QUIC, менеджер плагинов, протоколы-плагины и файлы net1" \
+EXTRA_21="src/modules/main_hysteria2.c src/modules/main_proxy.c src/pluginmgr/pmindex.c src/pluginmgr/pminst.c src/pluginmgr/pmkind.c src/pluginmgr/pmmain.c src/pluginmgr/pmstate.c src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/plugkit/pkmain.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2main.c src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2wire.c src/proto/proxy/pxdial.c src/proto/proxy/pxhttp.c src/proto/proxy/pxmain.c src/proto/proxy/pxsocks.c src/proto/proxy/pxss.c src/proto/proxy/pxsub.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxvmess.c src/proto/proxy/pxwire.c src/proto/proxy/pxmasque.c src/proto/proxy/pxmqx509.c src/proto/proxy/pxmqrun.c src/proto/quic/qccrypto.c src/proto/quic/qcdoq.c src/proto/quic/qcssl.c src/proto/quic/quic.c src/proto/tls/tlsc.c src/proto/tls/tlsroots.c src/proto/tls/tlstcp.c"
+check "  и добавляет только точки входа программ, обёртку QUIC со своим клиентом TLS, менеджер плагинов, протоколы-плагины и файлы net1" \
     "$(printf '%s\n' $EXTRA_21 $(profile_var NET1_CHECK_SRC) $(profile_var NET1_OWN_SRC) | LC_ALL=C sort | tr '\n' ' ')" \
     "$(comm -13 "$sd/extended" "$sd/all21" | LC_ALL=C sort | tr '\n' ' ')"
 # Сборка: net1 и плагины линкуются без libsteer ($SO), плагины — с RUNPATH к net1.
@@ -1037,18 +1034,15 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
     else
         echo "buildmatch: не x86_64 или нет компилятора — отпечаток net1 не сверен (ПРОПУСК)"
     fi
-    # Ось steer-crypto (build/wolfssl/crypto.lst): общие библиотеки криптографии и QUIC ядра, с которыми связаны net1
-    # и tgws. Сменилась их сборка (версия, серия патчей, экспорт, раскладка), а ось та же — отказ: плагин прежней
-    # сборки поставился бы на ядро, с библиотеками которого не загрузится.
-    CRLST=build/wolfssl/crypto.lst
+    # Ось steer-crypto (build/crypto.lst): общие криптобиблиотеки ядра, с которыми связаны плагины. Появилась такая
+    # библиотека, а ось та же — отказ: плагин прежней сборки поставился бы на ядро, с которым не загрузится. С 4.0
+    # библиотек нет, и строка — прочерки; сверяется с тем, какие SONAME даёт build/build-libs.sh.
+    CRLST=build/crypto.lst
     crrow="$(grep -v '^#' "$CRLST" | awk 'NF' | tail -1)"
     crax="$(printf '%s' "$crrow" | awk '{print $1}')"
-    crnow="$crax $(sh build/wolfssl/fetch.sh version) $(sh build/ngtcp2/fetch.sh soname) \
-$(sed -n 's/^    \([A-Za-z0-9_]*\);$/\1/p' build/wolfssl/libsteer-wolfssl.map | LC_ALL=C sort | sha256sum | cut -c1-16) \
-$(sed -n 's/^    \([A-Za-z0-9_]*\);$/\1/p' build/ngtcp2/libsteer-ngtcp2.map | LC_ALL=C sort | sha256sum | cut -c1-16) \
-$(cat build/ngtcp2/patches/*.patch | sha256sum | cut -c1-16) $(cat build/wolfssl/user_settings.h | sha256sum | cut -c1-16)"
-    check "crypto.lst: библиотеки ядра = записанным для steer-crypto $crax (изменились — новая ось, строка, версия net1)" \
-        "$crrow" "$crnow"
+    check "crypto.lst: библиотеки ядра = записанным для steer-crypto $crax (появилась общая — новая ось и строка)" \
+        "$crrow|libsteer.so.\$VERSION libs2p-net.so.1 " \
+        "$crax - - - - - -|$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -oE 'soname,"?[^" ]+' | sed 's/soname,"*//' | LC_ALL=C sort -r | tr '\n' ' ')"
     check "crypto.lst: оси не повторяются и растут" "" \
         "$(grep -v '^#' "$CRLST" | awk 'NF { print $1 }' | python3 -c '
 import sys
@@ -1060,8 +1054,6 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
     for q in net1; do
         check "  plugins/$q: compat.steer-crypto = ^$crax" "^$crax" "$(jget "plugins/$q/plugin.json" 'd["compat"].get("steer-crypto")')"
     done
-    check "  build-libs.sh: SONAME библиотек ядра — по версии wolfSSL и серии ngtcp2" "1 1" \
-        "$(grep -c 'soname,"libsteer-wolfssl.so.$WVER"' build/build-libs.sh) $(grep -c 'soname,"libsteer-ngtcp2.so.$NGTAG"' build/build-libs.sh)"
     # Манифест протокола: requires.plugins.net1 по ABI; подкоманды, помощник и хуки манифеста — ровно
     # команды программы плагина (таблица CMDS у PK_PROGRAM в src/modules/main_<id>.c), а не список ядра.
     for q in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS); do
@@ -1087,7 +1079,7 @@ else
 fi
 # Экспорт libsteer — version-script (не «всё видимое»): список порождён из кода, сверяет его
 # build/libs-exports.sh check (в tests/libs-test.sh), а здесь сторожится форма и то, что сборка его
-# читает. То же для libsteer-wolfssl.
+# читает.
 # В статических стендах эти ссылки разрешаются без карты. С разделяемыми
 # библиотеками их требуют steerd и программы плагинов.
 check "net1 (узел ядра): ожидание данных TLS в steerd" "1" \
@@ -1102,8 +1094,6 @@ check "net1: список опубликованных имён совпадае
     "$(sed -n '/^LIBS2P_NET_1 {$/,/^};$/s/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | cmp -s - build/net1/exports.lst && echo 1)"
 check "libsteer.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/libsteer.map)"
-check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \
-    "$(grep -c '^  local:$' build/wolfssl/libsteer-wolfssl.map)"
 check "build-libs.sh линкует libsteer с version-script и SONAME по версии движка" "1 1" \
     "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c 'LIB_MAP=build/libsteer.map$') \
 $(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c -- '-soname,"libsteer.so.$VERSION"')"
@@ -1124,7 +1114,7 @@ check "build-libs.sh берёт списки файлов из манифест�
 dl=$(grep -cE 'curl -fsSL -o /tmp/' build/Dockerfile; true)
 sums=$(grep -c 'sha256sum -c -' build/Dockerfile; true)
 check "у каждого тарбола образа есть сверка суммы" "$dl" "$sums"
-check "образ берёт wolfSSL через build/wolfssl/fetch.sh" "2" \
+check "образ берёт wolfSSL (эталон стендов) через build/wolfssl/fetch.sh" "2" \
     "$(grep -v '^[[:space:]]*#' build/Dockerfile | grep -c 'wolfssl/fetch.sh\|steer-wolfssl-fetch.sh /opt/wolfssl'; true)"
 check "сумма wolfSSL задана в fetch.sh" "1" \
     "$(grep -c '^WOLFSSL_SHA256=[0-9a-f]\{64\}$' build/wolfssl/fetch.sh; true)"

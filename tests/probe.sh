@@ -56,7 +56,7 @@ trap 'exit 1' INT TERM HUP
 command -v openssl >/dev/null 2>&1 || { echo "probe: ПРОПУЩЕН — нет openssl, прибором быть нечем"; exit 0; }
 command -v ip >/dev/null 2>&1 || { echo "probe: ПРОПУЩЕН — нет iproute2"; exit 0; }
 [ -x "$BIN" ] || {
-    echo "probe: ПРОПУЩЕН — нет $BIN. Серверную сборку с wolfSSL собирает make ext-test"
+    echo "probe: ПРОПУЩЕН — нет $BIN. Серверную сборку собирает make ext-test"
     echo "        (tests/ext-test.sh: профиль server из build/sources.mk, слой src/lib/scrypto.c"
     echo "        и wolfSSL из build/wolfssl-host) — запустите его, он и позовёт этот стенд."
     exit 0

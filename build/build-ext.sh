@@ -2,7 +2,7 @@
 # Собирает расширенный бинарник под одну архитектуру — в одной из двух РОЛЕЙ.
 #
 # Роли появились вместе со звездой xsteer, и не ради удобства. Хабу нужна криптография, то
-# есть wolfSSL, то есть расширенная сборка; а на роутере хабу делать нечего — подкоманды,
+# есть расширенная сборка; а на роутере хабу делать нечего — подкоманды,
 # поднимающей слушателя на публичном порту, там быть не должно. Отсюда две роли:
 #
 #   router (по умолчанию) — движок, клиент VLESS/Reality и клиент xsteer. Едет в пакет.
@@ -40,9 +40,6 @@ REV="${6:-неизвестна}"
 # смысл в том, чтобы весить десятки килобайт.
 CLIENT_OUT="${7:-}"
 
-# Исходники wolfSSL — в образе (build/Dockerfile, версия и сумма — build/wolfssl/fetch.sh).
-WOLFSSL_DIR="${WOLFSSL_DIR:-/opt/wolfssl}"
-
 # Оптимизация: -O2, а не -Os, и только для этой половины сборки.
 #
 # Через AEAD проходит ВЕСЬ трафик туннеля, и потолок шифрования — это потолок скорости. -Os
@@ -51,33 +48,10 @@ WOLFSSL_DIR="${WOLFSSL_DIR:-/opt/wolfssl}"
 # ровно наоборот. Базовый пакет собирается с -Os по-прежнему, см. build.sh.
 OPT=-O2
 
-# wolfSSL — своим рецептом (build/wolfssl/build.sh: список файлов, опции, ассемблер x86_64), в
-# каталог сборки дерева, а не во /tmp контейнера. Причина — число запусков: build.sh зовёт этот
-# скрипт по разу на роль и архитектуру (extended, hub), каждый раз в новом контейнере, и
-# библиотека во /tmp собиралась бы каждый раз. Архив в смонтированном build/ переживает контейнер,
-# а build.sh пересобирает его, только если изменились опции, флаги или компилятор (отпечаток
-# рядом с архивом).
-#
-# АППАРАТНЫЙ AES НА x86_64 — ассемблер wolfSSL с выбором по CPUID (AES-NI, PCLMUL, AVX для
-# AES-GCM, ChaCha20, Poly1305 и SHA). Флаги набора команд получает только aes.c (-maes, ради
-# интринсиков разворота ключа), остальная библиотека и весь движок собираются под baseline, то
-# есть бинарник запускается там, где запускался. Подробности — в build/wolfssl/build.sh и
-# user_settings.h. Прежняя ловушка mbedtls с выравниванием контекста AES (интринсики в aesni.c при
-# ассемблерном пути в aes.c) здесь закрыта типом: хранилище контекстов слоя выровнено на 16
-# (SC_ALIGN в src/lib/scrypto.h).
-#
-# -ffunction-sections и -fdata-sections у библиотеки, --gc-sections у компоновки: в статическом
-# бинарнике остаётся только то, что зовут, — TLS-стек, QUIC и слой EVP wolfSSL (их опции включены
-# заранее, под ngtcp2) на флеш не попадают, пока их никто не зовёт.
+# Криптография — свои исходники (CRYPTO_SRC в build/sources.mk), отдельного архива нет. Ускорение под процессор
+# (AES-NI, PCLMUL, AVX2, SHA-NI; NEON и расширения ARM) — атрибутами функций с выбором при запуске (src/crypt/cr_cpu.c):
+# флаги набора команд сборке не нужны, и бинарник запускается на процессоре без них.
 WTAG=$(echo "$TARGET$MCPU" | tr -c 'a-zA-Z0-9' '_')
-WLIB="/src/build/wolfssl-obj/$WTAG/libwolfssl.a"
-# Через env: переменные — окружение рецепта, а не этого скрипта (tests/buildmatch.sh ищет здесь
-# присвоенные и никем не читаемые переменные).
-# shellcheck disable=SC2086
-env CC="zig cc -target $TARGET ${MCPU:+-mcpu=$MCPU}" AR="zig ar" \
-    CFLAGS="$OPT -ffunction-sections -fdata-sections" \
-    sh /src/build/wolfssl/build.sh "$WOLFSSL_DIR" "$WLIB" asm
-WCFLAGS=$(cat "$WLIB.cflags")
 
 # -s обязателен: zig cc при -Os убирает отладочную информацию сам, при -O2 — оставляет,
 # и бинарник разом вырастает с 540 КБ до 4,9 МБ. На overlay в 6,9 МБ это разница между
@@ -87,17 +61,18 @@ WCFLAGS=$(cat "$WLIB.cflags")
 export SOURCES_MK=/src/build/sources.mk
 . /src/build/sources.sh
 NGLIB=
+NGCFLAGS=
 case "$ROLE" in
   router)
     profile=extended_tls
     ng=${NGTCP2_DIR:-/opt/ngtcp2}
     if [ -f "$ng/lib/ngtcp2_brutal.c" ]; then
         profile=extended_quic
-        NGLIB="${WLIB%/*}/libngtcp2.a"
+        NGLIB="/src/build/ext-obj/$WTAG/libngtcp2.a"
         env CC="zig cc -target $TARGET ${MCPU:+-mcpu=$MCPU}" AR="zig ar" \
             CFLAGS="$OPT -ffunction-sections -fdata-sections" \
-            sh "/src/build/ngtcp2/build.sh" "$ng" "$WOLFSSL_DIR" "$NGLIB"
-        WCFLAGS="$WCFLAGS $(cat "$NGLIB.cflags")"
+            sh "/src/build/ngtcp2/build.sh" "$ng" "$NGLIB"
+        NGCFLAGS="$(cat "$NGLIB.cflags")"
     fi
     FILES="$(profile_src "$profile" /src/)" && ROLEDEF="$(profile_var PROFILE_DEFS_$profile)" ;;
   # Клиентской половины в серверном профиле нет нарочно: на VPS нет ни спеки, ни выходов, ни
@@ -114,17 +89,14 @@ STEER_INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I/src/%s ' "$d"; d
 # Определения стороннего кода в ядре (libyaml: -DHAVE_CONFIG_H) — см. THIRD_DEFS в sources.mk.
 THIRD_DEFS="$(profile_var THIRD_DEFS)"
 
-# Ключи wolfSSL ($WCFLAGS: -DWOLFSSL_USER_SETTINGS, -I на опции и исходники) нужны только
-# src/lib/scrypto.c — единственному файлу, который включает её заголовки. Остальным они ничего
-# не значат, поэтому идут общей строкой: отдельная команда на один файл была бы ещё одним местом,
-# где ключи слоя и библиотеки могут разойтись.
+# Ключи заголовков ngtcp2 ($NGCFLAGS) нужны только src/proto/quic; остальным они ничего не значат, поэтому идут
+# общей строкой.
 # shellcheck disable=SC2086
 zig cc -target "$TARGET" ${MCPU:+-mcpu=$MCPU} -static $OPT -s -Wl,--gc-sections \
-    $STEER_INC $THIRD_DEFS $WCFLAGS $ROLEDEF -DSTEER_VERSION="\"$VERSION\"" \
+    $STEER_INC $THIRD_DEFS $NGCFLAGS $ROLEDEF -DSTEER_VERSION="\"$VERSION\"" \
     -DSTEER_REV="\"$REV\"" \
     -o "$OUT" \
-    $FILES $NGLIB \
-    "$WLIB"
+    $FILES $NGLIB
 
 if [ -n "$CLIENT_OUT" ]; then
     CLIENT_FILES="$(for f in $(profile_var CLIENT_SRC); do printf '/src/%s ' "$f"; done)"

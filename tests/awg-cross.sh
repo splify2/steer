@@ -7,16 +7,14 @@ build=$(realpath "${BUILD:-build}")
 dir=$build/awg-cross
 ref=$(realpath "${AMNEZIAWG_GO:-../amneziawg-go}")
 mkdir -p "$dir"
-lib=${WOLFSSL_LIBRARY:-$build/wolfssl-host/awg.a}
-lib=$(realpath "$lib")
 export GOCACHE="${AWG_GOCACHE:-$dir/cache}"
 export CGO_CFLAGS="-O2 -I$root/src/kinds -I$root/src/lib -I$root/src/proto/awg"
-export CGO_LDFLAGS="$dir/libawg.a $lib -lm -pthread"
+export CGO_LDFLAGS="$dir/libawg.a -lm -pthread"
 cc=${CC:-cc}
 objects=
 for f in src/lib/awgconf.c src/lib/awgparams.c src/lib/scrypto.c src/crypt/cr_*.c ${AWG_SRCS:?запустите make awg-userspace-memory}; do
     objects="$objects $dir/$(basename "$f").o"
-    $cc -O2 -Wall -Wextra -Werror $STEER_INC $(cat "$lib.cflags") -c "$f" -o "$dir/$(basename "$f").o"
+    $cc -O2 -Wall -Wextra -Werror $STEER_INC -c "$f" -o "$dir/$(basename "$f").o"
 done
 ar rcs "$dir/current.a" $objects
 mv "$dir/current.a" "$dir/libawg.a"
@@ -25,7 +23,7 @@ $cc -O2 -Wall -Wextra -Werror $CGO_CFLAGS tests/awg-unit.c -Wl,--wrap=socket,--w
 cd "$dir"
 cp "$root/tests/awg-cross.go" main.go
 # Кеш cgo не замечает изменения статических библиотек в LDFLAGS.
-cksum libawg.a "$lib" "$root/src/proto/awg/awgwire.h" | sed 's|^|// |' >> main.go
+cksum libawg.a "$root/src/proto/awg/awgwire.h" | sed 's|^|// |' >> main.go
 cat > go.mod <<END
 module steer.test/awg
 go 1.25.0

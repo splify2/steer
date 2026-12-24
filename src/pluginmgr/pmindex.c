@@ -166,8 +166,8 @@ const char *pm_compat_why(const struct pm_target *t, const struct ynode *compat,
         const char *have = NULL, *who = "у ядра";
         if (!strcmp(axis, "steer-api")) have = t->api;
         else if (!strcmp(axis, "steer-abi")) have = t->abi;
-        /* Общие библиотеки криптографии и QUIC ядра (libsteer-wolfssl.so, libsteer-ngtcp2.so), с которыми связан
-         * плагин (net1, tgws): другая их сборка — плагин не загрузится, поэтому отказ называет ось и обе версии. */
+        /* Общие криптобиблиотеки ядра, с которыми связан плагин (build/crypto.lst; с 4.0 их нет): другой их набор —
+         * плагин не загрузится, поэтому отказ называет ось и обе версии. */
         else if (!strcmp(axis, "steer-crypto")) have = t->crypto;
         else if (!strcmp(axis, "steer-core")) have = t->core;
         else if (!strcmp(axis, "host-api")) { have = t->host; who = "у панели"; if (!have) continue; }

@@ -36,5 +36,5 @@ with tempfile.TemporaryDirectory(prefix="steer-tls-post-") as path:
     # Existing lab wolfSSL archive is non-PIC; the consumer exports the real
     # crypto backend, while the new TLS DSO resolves those symbols at load time.
     run(cc + base + san + includes + ["-fPIC", "-shared", "-DSTEER_TLS13_TEST", "src/proto/tls/tls13.c", "src/proto/tls/certverify.c", "src/proto/tls/reality.c", "-pthread", "-o", str(work / "libtlsnew.so")])
-    run(cc + base + san + ["-I" + path, "-Isrc/lib", "tests/tls13oldconsumer.c", crypto, str(lib), "-rdynamic", "-L" + path, "-ltlsnew", "-Wl,-rpath," + path, "-pthread", "-lm", "-o", str(work / "old")])
+    run(cc + base + san + ["-I" + path, "-Isrc/lib", "tests/tls13oldconsumer.c", "-Wl,--whole-archive", crypto, "-Wl,--no-whole-archive", str(lib), "-rdynamic", "-L" + path, "-ltlsnew", "-Wl,-rpath," + path, "-pthread", "-lm", "-o", str(work / "old")])
     run([str(work / "old")], env=env)

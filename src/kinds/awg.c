@@ -62,7 +62,7 @@
 #include "sockmark.h"
 #include "wipe.h"
 
-/* В минимальном профиле и на стендах модели нет wolfSSL. */
+/* В минимальном профиле и на стендах модели нет слоя примитивов (scrypto.h). */
 extern int awg_worker(const char *, uint32_t, int, struct awg_conf *, const struct awg_secrets *) __attribute__((weak));
 #include "awgparams.h"
 
@@ -606,7 +606,7 @@ void awg_status_json(FILE *out, const struct output *o) {
 /* ---- вид выхода ---------------------------------------------------------------------------
  *
  * Обе реализации — выход с устройством, меткой, таблицей и masquerade.
- * В базовой сборке без wolfSSL доступны разбор файла и путь через netlink.
+ * В базовой сборке без слоя примитивов доступны разбор файла и путь через netlink.
  * Помощник и вход VpnService входят в полные сборки. */
 static int awg_parse(struct output *o, const struct out_keys *k, struct err *e) {
     if (!strcmp(k->userspace,"required")) o->awg.mode=AWG_USER;

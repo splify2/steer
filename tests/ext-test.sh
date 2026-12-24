@@ -1,6 +1,6 @@
 #!/bin/sh
-# Прогон стендов расширенной части, которым нужна НАСТОЯЩАЯ криптобиблиотека (wolfSSL за слоем
-# src/lib/scrypto.h), а не подменённые функции, как в `make test`:
+# Прогон стендов расширенной части, которым нужны НАСТОЯЩАЯ криптография (src/crypt за слоем
+# src/lib/scrypto.h) и независимый от неё эталон (wolfSSL, OpenSSL), а не подменённые функции, как в `make test`:
 #
 #   tests/scryptomatch.c — слой примитивов против известных векторов (RFC, NIST) и цепочка X.509
 #                        с подписями, выпущенными OpenSSL (tests/scrypto-pki.h);
@@ -30,13 +30,9 @@
 # и I-067. Эта цель закрывает разрыв: проверяемость расширенной части хоть где-то, кроме
 # релизной сборки (R-058).
 #
-# БИБЛИОТЕКА — ТА ЖЕ, ЧТО В ДВИЖКЕ. wolfSSL собирается здесь из исходников той же версии
-# (build/wolfssl/fetch.sh: версия и sha256 записаны там) и с теми же опциями
-# (build/wolfssl/user_settings.h), что у роутерной сборки, — тем же рецептом build/wolfssl/build.sh.
-# Прежде стенды шли на той mbedtls, что стояла у человека (2.28 системная против 3.6 в релизе), и
-# «зелёное здесь» не значило «зелёное в релизе» (R-058). Теперь версия одна по построению.
-# Единственная добавка — WOLFSSL_CERT_GEN (и WOLFSSL_CERT_EXT): выпуск сертификатов нужен стендам
-# security=tls (tests/certgen.c), а движку — нет; раскладку того, что зовёт движок, ключи не меняют.
+# ЭТАЛОН. В движке wolfSSL нет (с 2.9, src/crypt): стендам она — второе мнение (cpmatch), выпуск сертификатов
+# security=tls (tests/certgen.c, WOLFSSL_CERT_GEN) и сервер TLS для QUIC (tests/qcssl_server.c). Собирается здесь из
+# исходников выпуска, записанного в build/wolfssl/fetch.sh, рецептом build/wolfssl/build.sh.
 #
 # Исходники: STEER_WOLFSSL — каталог готовых исходников; иначе они скачиваются в $BUILD/wolfssl-host
 # со сверкой суммы. Не нашлись и не скачались — ГРОМКИЙ пропуск (echo + выход 0), а не падение и
@@ -101,8 +97,10 @@ WCFLAGS=$(cat "$WLIB.cflags")
 CC="$CC" AR="$WAR" sh build/crypt.sh "$BUILD/wolfssl-host/scrypto-$CCTAG.a" -O2 -g -Wall -Wextra
 # shellcheck disable=SC2086
 $CC -O2 -g -w $STEER_INC $WCFLAGS -c tests/certgen.c -o "$BUILD/wolfssl-host/certgen-$CCTAG.o"
-CRYPTO="$BUILD/wolfssl-host/scrypto-$CCTAG.a $WLIB"
-CERTGEN="$BUILD/wolfssl-host/certgen-$CCTAG.o"
+# Движку wolfSSL не даётся: CRYPTO — только свой архив, и ссылка на библиотеку из src уронила бы компоновку.
+# С wolfSSL собираются выпуск сертификатов стендов (CERTGEN) и сервер QUIC (tests/qcssl_server.c).
+CRYPTO="$BUILD/wolfssl-host/scrypto-$CCTAG.a"
+CERTGEN="$BUILD/wolfssl-host/certgen-$CCTAG.o $WLIB"
 
 # ---- векторы слоя и заморозка Hello ------------------------------------------------------------
 echo "ext-test: собираю и прогоняю scryptomatch..."
@@ -424,12 +422,12 @@ if [ -z "$NSRC" ]; then
 fi
 if [ -n "$NSRC" ]; then
 	NGLIB="$BUILD/ngtcp2-host/libngtcp2-$CCTAG.a"
-	echo "ext-test: ngtcp2 $(sh build/ngtcp2/fetch.sh version) с патчем Brutal, криптобэкенд wolfSSL..."
-	CC="$CC" AR="$WAR" CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$NSRC" "$WSRC" "$NGLIB"
+	echo "ext-test: ngtcp2 $(sh build/ngtcp2/fetch.sh version) с патчем Brutal, криптобэкенд свой..."
+	CC="$CC" AR="$WAR" CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$NSRC" "$NGLIB"
 	NGC=$(cat "$NGLIB.cflags")
-	# Обёртка и сервер стенда: quic.c — с ключом QC_WITH_SERVER (в libsteer его нет), qcssl.c — то же и
-	# с ключами wolfSSL; стенды собираются одной строкой, без промежуточных объектов.
-	QCSRC="src/proto/quic/quic.c src/proto/quic/qcssl.c"
+	# Обёртка движка (клиент — свой TLS) и сервер стенда на wolfSSL (tests/qcssl_server.c, ключ QC_WITH_SERVER,
+	# в поставке его нет): две независимые реализации TLS по разные стороны провода.
+	QCSRC="$(profile_var QUIC_ENGINE_SRC) $(profile_var TLSC_SRC) tests/qcssl_server.c $CRYPTO"
 	# shellcheck disable=SC2086
 	QCF="-O2 -g -w -DQC_WITH_SERVER $STEER_INC $NGC $WCFLAGS -Itests"
 
@@ -455,7 +453,7 @@ if [ -n "$NSRC" ]; then
 
 	# Настоящие Initial и CONNECTION_CLOSE, но пакеты остаются в памяти.
 	${MAKE:-make} --no-print-directory qc-close-test BUILD="$BUILD" CC="$CC" \
-		NGTCP2_LIBRARY="$NGLIB" WOLFSSL_LIBRARY="$WLIB"
+		NGTCP2_LIBRARY="$NGLIB"
 
 	# qcserver и qcbench — пара замера; сам замер (сетевые пространства имён и netem, нужен root) —
 	# tests/qcbench.sh, здесь его короткая проверка «Brutal держит заданное, CUBIC проседает».
@@ -469,9 +467,9 @@ if [ -n "$NSRC" ]; then
 	BUILD="$BUILD" python3 tests/qcbench-process-test.py sh tests/qcbench.sh check
 fi
 
-# Разделяемая раскладка роутера (шаг 4 выпуска 1.10): те же исходники wolfSSL, тот же рецепт, что у
-# пакетов, — libsteer, libsteer-wolfssl, steerd и модули собираются и проверяются как целое.
+# Разделяемая раскладка роутера (шаг 4 выпуска 1.10) тем же рецептом, что у пакетов: libsteer, net1, steerd и
+# плагины собираются и проверяются как целое. wolfSSL в ней нет.
 echo "ext-test: раскладка libsteer и модулей (tests/libs-test.sh)..."
-STEER_WOLFSSL="$WSRC" BUILD="$BUILD" CC="$CC" sh tests/libs-test.sh
+BUILD="$BUILD" CC="$CC" sh tests/libs-test.sh
 
-echo "ext-test: все стенды прошли на wolfSSL $WVER"
+echo "ext-test: все стенды прошли (эталон — wolfSSL $WVER)"

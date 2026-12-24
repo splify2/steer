@@ -10,7 +10,7 @@
 # ВЫХОД и ИСХОДНИКИ — пути на этой машине внутри каталога MOUNT (умолчание — родитель дерева steer:
 # так steer подмодулем в репозитории модуля виден вместе с его исходниками).
 set -eu
-# --static — программа плагина: без libsteer, со своей копией TLS и wolfSSL (build/sources.mk, EXT_TLS_SRC).
+# --static — программа плагина: без libsteer, со своей копией TLS и криптографии (build/sources.mk, EXT_TLS_SRC).
 STATIC=""
 [ "${1:-}" = "--static" ] && { STATIC=1; shift; }
 [ $# -ge 3 ] || { echo "usage: $0 [--static] АРХ ВЫХОД ИМЯ:ИСХОДНИКИ [ИМЯ:ИСХОДНИКИ…]" >&2; exit 2; }

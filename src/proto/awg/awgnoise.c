@@ -1,5 +1,5 @@
 /* WireGuard Noise IKpsk2. Нет собственного обмена ключами или шифра.
- * BLAKE2s (RFC 7693) в сборке wolfSSL Steer нет. Здесь нужны две
+ * BLAKE2s (RFC 7693) в слое примитивов нет. Здесь нужны две
  * длины результата и ключевой режим MAC, обрезать BLAKE2s-256 нельзя. */
 #include <time.h>
 #include "awgwire.h"

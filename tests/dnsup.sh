@@ -26,8 +26,7 @@
 #  9. `steer dns-log`: апстримы, их состояние, счётчики, кэш.
 #  Замер задержек (DNSUP_BENCH=1): холодное соединение и тёплое, UDP/DoT/DoH.
 #
-# Нужны root, unshare, nsenter, ip, nft, openssl, python3 и исходники wolfSSL (STEER_WOLFSSL или
-# $BUILD/wolfssl-host/src, как у tests/ext-test.sh): TLS в резолвере — из библиотеки движка. Чего-то
+# Нужны root, unshare, nsenter, ip, nft, openssl и python3: TLS в резолвере — из библиотеки движка. Чего-то
 # нет — стенд пропускается вслух, с кодом 0.
 set -u
 BUILD=${BUILD:-build}
@@ -36,26 +35,17 @@ for t in ip nft unshare nsenter openssl python3; do command -v $t >/dev/null 2>&
 if [ "${DNSUP_INNER:-}" != 1 ]; then
     [ "$(id -u)" = 0 ] || skip "нужен root"
     unshare -nm true 2>/dev/null || skip "unshare -nm недоступен"
-    WSRC="${STEER_WOLFSSL:-$BUILD/wolfssl-host/src}"
-    [ -f "$WSRC/wolfssl/wolfcrypt/settings.h" ] || skip "исходников wolfSSL нет ($WSRC)"
     # ---- сборка: движок с TLS для проверки (то же, что кладёт в пакет libsteer, но одним файлом) ----
     CC=${CC:-cc}
     . build/sources.sh
     INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) $(profile_var THIRD_DEFS)"
-    CCTAG=$(printf '%s' "$CC" | tr -c 'a-zA-Z0-9' '_')
-    WLIB="$BUILD/wolfssl-host/libwolfssl-$CCTAG.a"
-    mkdir -p "$BUILD/wolfssl-host" "$BUILD/dnsup"
-    if [ ! -f "$WLIB" ]; then
-        CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT" \
-            sh build/wolfssl/build.sh "$WSRC" "$WLIB" asm >/dev/null || skip "wolfSSL не собрался"
-    fi
-    WCF=$(cat "$WLIB.cflags")
+    mkdir -p "$BUILD/dnsup"
     # shellcheck disable=SC2086
     CC="$CC" sh build/crypt.sh "$BUILD/dnsup/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
     # shellcheck disable=SC2086
     $CC -O2 -g -w $INC -DSTEER_VERSION='"dnsup"' -o "$BUILD/dnsup/steer" $(profile_var CORE_SRC) \
         src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
-        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsup/scrypto.a" "$WLIB" -lpthread -lm ||
+        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsup/scrypto.a" -lpthread -lm ||
         skip "движок с TLS не собрался"
     DNSUP_INNER=1 DNSUP_BIN="$(cd "$BUILD/dnsup" && pwd)/steer" DNSUP_SRV="$(cd tests && pwd)/dnsup-server.py" \
         exec unshare -nm sh "$0" "$@"

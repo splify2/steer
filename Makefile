@@ -245,23 +245,16 @@ snapshot-record: all $(BUILD)/steer-android $(BUILD)/pkhooks
 # Гонять перед пушем. Скрипт живёт в дереве работы над Android-портом; нет его на машине — цель
 # пропускается, а не падает.
 #
-# wolfSSL для телефона. В дереве прошивки она будет своим репозиторием (external/der-wolfssl, форк
-# в der-exp — шаг 6 выпуска 1.10) с Android.bp из build/wolfssl/Android.bp.
-# Пока форка нет, цель собирает ровно его: исходники того же выпуска, что у роутера (скачивание со
-# сверкой суммы — build/wolfssl/fetch.sh, NDK_WOLFSSL переопределяет каталог готовых исходников),
-# и тот Android.bp рядом с ними. Так проверяется то, что потом соберёт Soong, а не заменитель.
+# ngtcp2 — исходники того же выпуска и с теми же патчами, что у роутера (build/ngtcp2/fetch.sh), с Android.bp из
+# build/ngtcp2/Android.bp: собирается то, что потом соберёт Soong, а не заменитель.
 NDK_BPBUILD ?= /root/der-exp/android_vendor_der/tools/ndk-check/bpbuild.py
-NDK_WOLFSSL ?= $(BUILD)/ndk/wolfssl-src
 NDK_NGTCP2 ?= $(BUILD)/ndk/ngtcp2
 ndk-check:
 	@if [ ! -f "$(NDK_BPBUILD)" ]; then echo "ndk-check: нет $(NDK_BPBUILD) — пропуск"; exit 0; fi; \
-	if [ ! -f "$(NDK_WOLFSSL)/wolfssl/wolfcrypt/settings.h" ] && ! sh build/wolfssl/fetch.sh "$(NDK_WOLFSSL)"; then \
-		echo "ndk-check: нет исходников wolfSSL (не скачались, см. выше) — пропуск"; exit 0; fi; \
 	if [ ! -f "$(NDK_NGTCP2)/lib/ngtcp2_brutal.c" ]; then sh build/ngtcp2/fetch.sh "$(NDK_NGTCP2)" || exit 1; fi; \
 	cp build/ngtcp2/Android.bp "$(NDK_NGTCP2)/Android.bp" || exit 1; \
-	cp build/wolfssl/Android.bp "$(NDK_WOLFSSL)/Android.bp"; \
 	for a in aarch64 x86_64; do \
-		python3 "$(NDK_BPBUILD)" --static --arch $$a --out $(BUILD)/ndk/$$a . "$(NDK_WOLFSSL)" "$(NDK_NGTCP2)" \
+		python3 "$(NDK_BPBUILD)" --static --arch $$a --out $(BUILD)/ndk/$$a . "$(NDK_NGTCP2)" \
 			-- steerd steer > $(BUILD)/ndk-$$a.log 2>&1 || \
 			{ echo "ndk-check: $$a не собирается:"; grep -m5 'error:' $(BUILD)/ndk-$$a.log; exit 1; }; \
 		echo "ndk-check: $$a — steerd и steer собираются"; \
@@ -285,7 +278,7 @@ $(BUILD)/hwidsum: tests/hwidsum.c src/tools/hwid.c src/tools/hwid.h src/lib/json
 	$(CC) $(CFLAGS) -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc -o $@ tests/hwidsum.c src/tools/hwid.c src/lib/jsonw.c $(PLATFORM_SRC)
 
 # Синтаксическая проверка расширенного движка (R-014/I-024). Полная сборка расширенной части идёт
-# только в build.sh через docker с wolfSSL, поэтому локальный make test оставался зелёным,
+# только в build.sh через docker, поэтому локальный make test оставался зелёным,
 # даже когда ext не компилировался вовсе — так в main пролез 654e4e6. -fsyntax-only ловит
 # ровно тот класс ошибок (несуществующее имя, снесённое объявление). Заглушки заголовков
 # библиотеки больше не нужны: протоколы видят только src/lib/scrypto.h, где её типов нет.
@@ -301,8 +294,8 @@ ext-syntax:
 # hubmatch (арифметика записи в хабе, I-070) и остальные — список в tests/ext-test.sh. В `make
 # test` они не входят — там библиотеки нет по построению (R-014, см. ext-syntax), а роутерная
 # сборка ext идёт только docker'ом (build.sh), поэтому первые до запуска 42 не прогонялись ни
-# разу и дали I-066/I-067 первым же прогоном. Цель закрывает разрыв (R-058): wolfSSL собирается
-# из исходников той же версии и с теми же опциями, что у роутера (build/wolfssl), исходники —
+# разу и дали I-066/I-067 первым же прогоном. Криптография в поставке своя (src/crypt), а wolfSSL — эталон
+# и сервер стендов (build/wolfssl): она собирается из исходников, исходники —
 # STEER_WOLFSSL или скачивание со сверкой суммы; не нашлись — ГРОМКИЙ пропуск, а не падение.
 # Вся логика — в tests/ext-test.sh, как у прочих *.sh-стендов.
 # Зависимости — не для сборки стендов самого ext-test (их он собирает сам), а для последнего шага,
@@ -312,14 +305,13 @@ ext-syntax:
 ext-test: all $(BUILD)/pkhooks
 	@BUILD=$(BUILD) CC="$(CC)" sh tests/ext-test.sh
 
-# Разделяемая раскладка роутера (шаг 4 выпуска 1.10: libsteer.so, libsteer-wolfssl.so, steerd и
-# модули) на хосте — тем же build/build-libs.sh, что кладёт файлы в пакеты, и с теми же исходниками
-# wolfSSL, что ext-test. В `make test` не входит по той же причине, что ext-test (нужна
+# Разделяемая раскладка роутера (шаг 4 выпуска 1.10: libsteer.so, net1, steerd и плагины)
+# на хосте — тем же build/build-libs.sh, что кладёт файлы в пакеты. В `make test` не входит по той же причине, что ext-test (нужна
 # библиотека); ext-test зовёт этот стенд последним шагом. Вся логика — в tests/libs-test.sh.
 libs-test: all $(BUILD)/steer-android $(BUILD)/abihost $(BUILD)/pkhooks
 	@BUILD=$(BUILD) CC="$(CC)" sh tests/libs-test.sh
 
-# Переписать списки экспорта libsteer.so и libsteer-wolfssl.so по коду (build/libs-exports.sh).
+# Переписать списки экспорта libsteer.so и net1 по коду (build/libs-exports.sh).
 # Нужен, когда модуль или steerd начал брать из libsteer новый символ: сборка раскладки скажет
 # неопределённой ссылкой, `sh build/libs-exports.sh check` (его зовёт libs-test) — словами.
 libs-exports:
@@ -1152,17 +1144,16 @@ pool-race-netns-test:
 .PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-drain-test qcbench-netns-test hy2-interop-netns-test qc-close-test
 test: qcbench-audit-test
 # С теми же локальными архивами, что у hy2-audit-test. Базовый make test не скачивает библиотеки.
-ifneq ($(and $(NGTCP2_LIBRARY),$(WOLFSSL_LIBRARY)),)
+ifneq ($(NGTCP2_LIBRARY),)
 test: qc-close-test
 endif
-qc-close-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
-	@test -n "$(NGTCP2_LIBRARY)" && test -n "$(WOLFSSL_LIBRARY)" || \
-	    { echo "qc-close-test: задайте NGTCP2_LIBRARY и WOLFSSL_LIBRARY"; exit 1; }
+qc-close-test: $(NGTCP2_LIBRARY)
+	@test -n "$(NGTCP2_LIBRARY)" || { echo "qc-close-test: задайте NGTCP2_LIBRARY"; exit 1; }
 	@mkdir -p "$(BUILD)/ngtcp2-host"
 	$(CC) $(CFLAGS) -UNDEBUG -Itests -DSTEER_QUIC_CLOSE_TEST \
-	    $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o "$(BUILD)/ngtcp2-host/qcclosematch" \
-	    tests/qcclosematch.c src/proto/quic/quic.c src/proto/quic/qcssl.c \
-	    "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
+	    $$(cat "$(NGTCP2_LIBRARY).cflags") -o "$(BUILD)/ngtcp2-host/qcclosematch" \
+	    tests/qcclosematch.c $(QUIC_ENGINE_SRC) $(TLSC_SRC) $(CRYPTO_SRC) \
+	    "$(NGTCP2_LIBRARY)" -pthread -lm
 	"$(BUILD)/ngtcp2-host/qcclosematch"
 hy2-audit-test:
 	CC="$(CC)" SANITIZE=1 sh tests/hy2-audit-build.sh "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" "$(BUILD)/hy2-audit"
@@ -1177,7 +1168,7 @@ qcbench-drain-test: $(BUILD)/qcserver $(BUILD)/qcbench
 qcbench-netns-test: $(BUILD)/qcserver $(BUILD)/qcbench
 	PM_STRICT=1 BUILD="$(BUILD)" python3 -B tests/qcbench-process-test.py sh tests/qcbench.sh check
 # Standalone test peers, not compiled into libsteer or net1.
-$(BUILD)/qcserver $(BUILD)/qcbench: $(BUILD)/%: tests/%.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/quic.h $(WOLFSSL_LIBRARY) $(NGTCP2_LIBRARY)
+$(BUILD)/qcserver $(BUILD)/qcbench: $(BUILD)/%: tests/%.c tests/qcssl_server.c $(QUIC_ENGINE_SRC) $(TLSC_SRC) $(CRYPTO_SRC) src/proto/quic/quic.h $(WOLFSSL_LIBRARY) $(NGTCP2_LIBRARY)
 	$(CC) $(CFLAGS) -Itests -DQC_WITH_SERVER $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o $@ $(filter %.c,$^) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
 hy2-interop-netns-test:
 	STEER_TUN_TCP_HALFCLOSE=1 HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh bulk
@@ -1264,13 +1255,13 @@ $(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2
 
 # Обе реализации сервера на loopback, без TUN и загрузки зависимостей.
 .PHONY: hy2-interop-local-test
-hy2-interop-local-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
-	@test -x "$(HY2_SERVER)" && test -x "$(SING_BOX)" && test -r "$(NGTCP2_LIBRARY).cflags" && test -r "$(WOLFSSL_LIBRARY).cflags"
+hy2-interop-local-test: $(NGTCP2_LIBRARY)
+	@test -x "$(HY2_SERVER)" && test -x "$(SING_BOX)" && test -r "$(NGTCP2_LIBRARY).cflags"
 	@mkdir -p "$(BUILD)/hy2-audit"
-	$(CC) $(CFLAGS) $$(cat "$(NGTCP2_LIBRARY).cflags" "$(WOLFSSL_LIBRARY).cflags") \
+	$(CC) $(CFLAGS) $$(cat "$(NGTCP2_LIBRARY).cflags") \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections -o "$(BUILD)/hy2-audit/hy2local" \
-	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) src/proto/quic/quic.c src/proto/quic/qcssl.c \
-	    $(CRYPTO_SRC) $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
+	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) $(QUIC_ENGINE_SRC) $(TLSC_SRC) \
+	    $(CRYPTO_SRC) $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" -lpthread -lm
 	python3 -B tests/hy2local.py "$(BUILD)/hy2-audit/hy2local" "$(HY2_SERVER)" "$(SING_BOX)"
 
 .PHONY: dns-pending-test
@@ -1350,19 +1341,13 @@ xsteer2-interop: xsteer2-memory
 	@BUILD="$(BUILD)" sh tests/xsplateau.sh
 
 # Эталон amneziawg-go в соседнем дереве или AMNEZIAWG_GO. Сокеты нужны
-# только второй цели. Можно передать готовый WOLFSSL_LIBRARY с .cflags.
-.PHONY: awg-userspace-memory awg-userspace-interop awg-wolf
-awg-wolf:
-	@if [ -z "$(WOLFSSL_LIBRARY)" ]; then \
-	    src="$${STEER_WOLFSSL:-$(BUILD)/wolfssl-host/src}"; \
-	    test -f "$$src/wolfssl/wolfcrypt/settings.h" || sh build/wolfssl/fetch.sh "$$src"; \
-	    sh build/wolfssl/build.sh "$$src" "$(BUILD)/wolfssl-host/awg.a" noasm; \
-	fi
+# только второй цели.
+.PHONY: awg-userspace-memory awg-userspace-interop
 .PHONY: amnezia-import-test
 amnezia-import-test: all
 	@python3 tests/amnezia-import.py $(BUILD)/steer
 test: amnezia-import-test
-awg-userspace-memory: awg-wolf amnezia-import-test
+awg-userspace-memory: amnezia-import-test
 	@BUILD="$(BUILD)" AWG_SRCS="$(AWG_WIRE_SRC)" STEER_INC="$(addprefix -I,$(INC_DIRS))" sh tests/awg-cross.sh
 awg-userspace-interop: awg-userspace-memory
 	@$(BUILD)/awg-cross/cross udp

@@ -17,6 +17,6 @@ lib=$b/wolfssl-host/libwolfssl-cc.a
 CFLAGS="-O2 -g" STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT -DSTEER_WOLFSSL_SERVER" \
     sh build/wolfssl/build.sh "$w" "$lib" asm
 CC="$CC" sh build/crypt.sh "$b/wolfssl-host/scrypto-cc.a" -O2
-CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$ng" "$w" "$b/ngtcp2-host/libngtcp2-cc.a"
-LIBS="-lpthread -ldl -lm" WOLFSSL_DIR="$w" NGTCP2_DIR="$ng" \
+CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$ng" "$b/ngtcp2-host/libngtcp2-cc.a"
+LIBS="-lpthread -ldl -lm" NGTCP2_DIR="$ng" \
     sh build/build-libs.sh "$b/libs-host" "$(cat VERSION)" libs-test

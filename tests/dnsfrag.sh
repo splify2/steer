@@ -8,8 +8,7 @@
 #     sh tests/dnsfrag.sh
 #
 # Не входит в `make test`: нужны root и unshare (своя сеть на петле, на хосте ничего не трогается),
-# openssl, python3 и исходники wolfSSL (STEER_WOLFSSL или $BUILD/wolfssl-host/src): TLS в резолвере —
-# из библиотеки движка. Чего-то нет — пропуск вслух, код 0.
+# openssl и python3: TLS в резолвере — из библиотеки движка. Чего-то нет — пропуск вслух, код 0.
 #
 # Что проверяется.
 #  1. fragment: true — вопрос с ответом, а до первого байта сервера клиент отправил ДВЕ записи TLS
@@ -23,26 +22,17 @@ for t in ip unshare openssl python3; do command -v $t >/dev/null 2>&1 || skip "�
 if [ "${DNSFRAG_INNER:-}" != 1 ]; then
     [ "$(id -u)" = 0 ] || skip "нужен root"
     unshare -nm true 2>/dev/null || skip "unshare -nm недоступен"
-    WSRC="${STEER_WOLFSSL:-$BUILD/wolfssl-host/src}"
-    [ -f "$WSRC/wolfssl/wolfcrypt/settings.h" ] || skip "исходников wolfSSL нет ($WSRC)"
     # ---- сборка: движок с TLS для проверки (то же, что кладёт в пакет libsteer, но одним файлом) ----
     CC=${CC:-cc}
     . build/sources.sh
     INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) $(profile_var THIRD_DEFS)"
-    CCTAG=$(printf '%s' "$CC" | tr -c 'a-zA-Z0-9' '_')
-    WLIB="$BUILD/wolfssl-host/libwolfssl-$CCTAG.a"
-    mkdir -p "$BUILD/wolfssl-host" "$BUILD/dnsfrag"
-    if [ ! -f "$WLIB" ]; then
-        CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT" \
-            sh build/wolfssl/build.sh "$WSRC" "$WLIB" asm >/dev/null || skip "wolfSSL не собрался"
-    fi
-    WCF=$(cat "$WLIB.cflags")
+    mkdir -p "$BUILD/dnsfrag"
     # shellcheck disable=SC2086
     CC="$CC" sh build/crypt.sh "$BUILD/dnsfrag/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
     # shellcheck disable=SC2086
     $CC -O2 -g -w $INC -DSTEER_VERSION='"dnsfrag"' -o "$BUILD/dnsfrag/steer" $(profile_var CORE_SRC) \
         src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
-        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsfrag/scrypto.a" "$WLIB" -lpthread -lm ||
+        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsfrag/scrypto.a" -lpthread -lm ||
         skip "движок с TLS не собрался"
     DNSFRAG_INNER=1 DNSFRAG_BIN="$(cd "$BUILD/dnsfrag" && pwd)/steer" DNSFRAG_DIR="$(cd tests && pwd)" \
         exec unshare -nm sh "$0" "$@"

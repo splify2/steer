@@ -23,6 +23,7 @@ b=${BUILD:-build}
 w=$b/wolfssl-host
 ng=$b/ngtcp2-host/libngtcp2-cc.a
 lib=$w/libwolfssl-cc.a
+. build/sources.sh
 # shellcheck disable=SC2046
 "$cc" -O2 -Wall -Wextra -DQC_WITH_SERVER -DXS_INTEROP -Wno-unused-function -ffunction-sections -fdata-sections -Wl,--gc-sections \
     $(make -s print-inc) $(cat "$ng.cflags" "$lib.cflags") -Itests -o "$b/$target" \
@@ -33,7 +34,7 @@ lib=$w/libwolfssl-cc.a
     src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/xsteer/xsepoch.c \
     src/proto/xsteer/xswire.c src/proto/tls/chello.c src/proto/tls/reality.c \
     src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c \
-    src/proto/quic/quic.c src/proto/quic/qcssl.c "$w/scrypto-cc.a" "$ng" "$lib" -lpthread -ldl
+    $(profile_var QUIC_ENGINE_SRC) $(profile_var TLSC_SRC) tests/qcssl_server.c "$w/scrypto-cc.a" "$ng" "$lib" -lpthread -ldl
 if [ "${2:-}" = perf ]; then
     export XS_PERF="$(realpath "$b/$target")"
     exec python3 tests/xsmemory.py

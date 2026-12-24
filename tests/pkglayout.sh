@@ -96,13 +96,13 @@ for want in /usr/sbin/steerd /usr/sbin/steer /usr/sbin/steer-tools \
 done
 check "steer-core содержит libsteer.so.<версия>" "1" \
     "$(printf '%s\n' "$core_files" | grep -c '^/usr/lib/libsteer\.so\.[0-9.]*$')"
-check "steer-core содержит libsteer-wolfssl.so.<версия wolfSSL>" "1" \
-    "$(printf '%s\n' "$core_files" | grep -c '^/usr/lib/libsteer-wolfssl\.so\.[0-9.]*$')"
-check "steer-core содержит libsteer-ngtcp2.so.<версия ngtcp2>-<серия патчей> (2.1.4)" "1" \
-    "$(printf '%s\n' "$core_files" | grep -c '^/usr/lib/libsteer-ngtcp2\.so\.[0-9.]*-[0-9]*$')"
+check "steer-core содержит libs2p-net.so.1 (net1 — с криптографией и QUIC внутри)" "1" \
+    "$(printf '%s\n' "$core_files" | grep -c '^/usr/lib/libs2p-net\.so\.1$')"
+check "в steer-core нет wolfSSL: ни библиотеки, ни копии внутри файлов" "|" \
+    "$(printf '%s\n' "$core_files" | grep -E 'libsteer-(wolfssl|ngtcp2)' | tr '\n' ' ')|$(grep -rliE 'wolfssl|wolfcrypt' "$T/apk/steer-core/usr/lib" "$T/apk/steer-core/usr/sbin" | tr '\n' ' ')"
 check "steer-tools — ссылка на steerd" "steerd" "$(readlink "$T/apk/steer-core/usr/sbin/steer-tools")"
 check "у steer-core нет других файлов" "0" \
-    "$(printf '%s\n' "$core_files" | grep -vcE '^/(usr/sbin/(steerd|steer|steer-tools|steer-nfqws)|usr/lib/libsteer(-wolfssl|-ngtcp2)?\.so\.[0-9.-]+|etc/init\.d/steer|etc/hotplug\.d/iface/95-steer|lib/upgrade/keep\.d/steer|usr/share/steer/steer-abi|usr/share/nftables\.d/chain-pre/input/30-steer\.nft|usr/share/steer/seed/.*|usr/share/steer/keys/.*|etc/steer/plugins/.*|lib/upgrade/keep\.d/steer-plugins|etc/init\.d/steer-plugins)$')"
+    "$(printf '%s\n' "$core_files" | grep -vcE '^/(usr/sbin/(steerd|steer|steer-tools|steer-nfqws)|usr/lib/libsteer\.so\.[0-9.]+|usr/lib/libs2p-net\.so\.1|etc/init\.d/steer|etc/hotplug\.d/iface/95-steer|lib/upgrade/keep\.d/steer|usr/share/steer/steer-abi|usr/share/nftables\.d/chain-pre/input/30-steer\.nft|usr/share/steer/seed/.*|usr/share/steer/keys/.*|etc/steer/plugins/.*|lib/upgrade/keep\.d/steer-plugins|etc/init\.d/steer-plugins)$')"
 if [ "$LAYOUT" = 2.1 ]; then
     # Семя (plugin-sdk/docs/migration-2.1.md, раздел 5): подписанный индекс и архивы протоколов и net1.
     check "steer-core 2.1: семя — index.json и подпись" "1 1" \
@@ -124,7 +124,7 @@ allf=""
 for p in $PKGS; do allf="$allf$(files_of "$T/apk/$p")
 "; done
 check "файлы разных пакетов не пересекаются" "" "$(printf '%s' "$allf" | sort | uniq -d | tr '\n' ' ')"
-check "библиотеки (libsteer, wolfSSL, ngtcp2) есть только в steer-core" "3" "$(printf '%s' "$allf" | grep -c 'libsteer')"
+check "библиотеки (libsteer, net1) есть только в steer-core" "2" "$(printf '%s' "$allf" | grep -c '/usr/lib/libs')"
 for p in $PKGS; do
     check "$p: состав .apk и .ipk одинаков" "$(files_of "$T/apk/$p")" "$(files_of "$T/ipk/$p")"
 done
@@ -318,7 +318,7 @@ cp -a "$T/apk/steer-core/." "$T/oldroot/steer/"
 rm -rf "$T/oldroot/steer/usr/lib"
 mkdir -p "$T/oldroot/libsteer/usr/lib" "$T/oldroot/wolf/usr/lib"
 cp -a "$T"/apk/steer-core/usr/lib/libsteer.so.* "$T/oldroot/libsteer/usr/lib/"
-cp -a "$T"/apk/steer-core/usr/lib/libsteer-wolfssl.so.* "$T/oldroot/wolf/usr/lib/"
+echo "старая библиотека" > "$T/oldroot/wolf/usr/lib/libsteer-wolfssl.so.5.9.4"      # своей у нынешнего пакета нет
 cp -a "$T/apk/steer-vless/." "$T/oldroot/vless/"
 cp -a "$T/apk/steer-extended/." "$T/oldroot/ext/"
 # Скрипты старых пакетов пишут в журнал: порядок их вызова относительно новых — часть проверки.
@@ -376,6 +376,7 @@ scenario() {  # ИМЯ ВЕРСИЯ_СТАРЫХ МИР_СТАРЫЙ ОЖИДА�
     check "[$_n, старые $_ov] команда завершилась успешно" "0" "$?"
     _inst="$(apk --root "$_r" info 2>/dev/null | sort | tr '\n' ' ')"
     check "[$_n, старые $_ov] установлено" "$_want" "$_inst"
+    check "[$_n, старые $_ov] прежняя libsteer-wolfssl.so снята" "0" "$(ls "$_r/usr/lib" 2>/dev/null | grep -c wolfssl)"
     check "[$_n, старые $_ov] steerd, обе библиотеки и клиент у одного владельца — steer-core" \
         "steer-core steer-core steer-core steer-core" \
         "$(for f in usr/sbin/steerd usr/lib/libsteer.so.$V usr/lib/$WSO usr/sbin/steer; do
@@ -393,7 +394,7 @@ scenario() {  # ИМЯ ВЕРСИЯ_СТАРЫХ МИР_СТАРЫЙ ОЖИДА�
     fi
     check "[$_n, старые $_ov] служба не выключалась новым пакетом" "0" "$(printf '%s\n' "$_ord" | grep -c '^RC disable$')"
 }
-WSO="$(ls "$T/apk/steer-core/usr/lib" | grep wolfssl)"
+WSO=libs2p-net.so.1
 SYS="conntrack ip-full kmod-nft-queue nftables"
 # Старые: заведомо меньшая версия и та же версия с меньшей ревизией (сборка того же выпуска раньше).
 OVS="0.9-r1 $V-r0"

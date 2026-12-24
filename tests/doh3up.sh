@@ -6,7 +6,7 @@
 # работа настоящего публичного сервера. Устройство проверяемого — src/dnsd/dup.c (раздел «DoQ», DoH3
 # идёт тем же соединением QUIC), кадры и QPACK — src/dnsd/doh3.h. Стенд не входит в `make test`:
 # нужны root, unshare, openssl, python3 с aioquic (DOH3_PYLIB=/путь к его модулям, если не установлен),
-# исходники wolfSSL и ngtcp2 ($BUILD/{wolfssl,ngtcp2}-host/src или STEER_WOLFSSL, STEER_NGTCP2).
+# исходники ngtcp2 ($BUILD/ngtcp2-host/src или STEER_NGTCP2).
 # Свой сетевой мир на петле: на хосте ничего не настраивается. dnsproxy — по желанию: DOH3UP_DNSPROXY=/путь
 # или образ steer-doqup-dnsproxy:v0.85.0 (его кладёт tests/doqup.sh); нет — эти проверки пропускаются.
 #
@@ -45,34 +45,26 @@ if [ "${DOH3UP_INNER:-}" != 1 ]; then
     # ---- сборка: движок с TLS и QUIC (как у tests/doqup.sh) ------------------------------------------
     BIN="${DOH3UP_BIN:-}"
     if [ -z "$BIN" ]; then
-        WSRC="${STEER_WOLFSSL:-$BUILD/wolfssl-host/src}"
-        [ -f "$WSRC/wolfssl/wolfcrypt/settings.h" ] || skip "исходников wolfSSL нет ($WSRC)"
         NSRC="${STEER_NGTCP2:-$BUILD/ngtcp2-host/src}"
         [ -f "$NSRC/lib/includes/ngtcp2/ngtcp2.h" ] || skip "исходников ngtcp2 нет ($NSRC)"
         CC=${CC:-cc}
         . build/sources.sh
         INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) $(profile_var THIRD_DEFS)"
         CCTAG=$(printf '%s' "$CC" | tr -c 'a-zA-Z0-9' '_')
-        WLIB="$BUILD/wolfssl-host/libwolfssl-$CCTAG.a"
         NGLIB="$BUILD/ngtcp2-host/libngtcp2-$CCTAG.a"
-        mkdir -p "$BUILD/wolfssl-host" "$BUILD/ngtcp2-host"
-        if [ ! -f "$WLIB" ]; then
-            CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT" \
-                sh build/wolfssl/build.sh "$WSRC" "$WLIB" asm >/dev/null || skip "wolfSSL не собрался"
-        fi
+        mkdir -p "$BUILD/ngtcp2-host"
         if [ ! -f "$NGLIB" ]; then
-            CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$NSRC" "$WSRC" "$NGLIB" >/dev/null ||
+            CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$NSRC" "$NGLIB" >/dev/null ||
                 skip "ngtcp2 не собрался"
         fi
-        WCF=$(cat "$WLIB.cflags")
         NGC=$(cat "$NGLIB.cflags")
         # shellcheck disable=SC2086
         CC="$CC" sh build/crypt.sh "$BUILD/doh3up/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
         # shellcheck disable=SC2086
-        $CC -O2 -g -w $INC $NGC $WCF -DSTEER_VERSION='"doh3up"' -o "$BUILD/doh3up/steer" $(profile_var CORE_SRC) \
+        $CC -O2 -g -w $INC $NGC -DSTEER_VERSION='"doh3up"' -o "$BUILD/doh3up/steer" $(profile_var CORE_SRC) \
             src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
-            src/proto/tls/h2.c src/proto/tls/roots.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/qcdoq.c \
-            "$BUILD/doh3up/scrypto.a" "$NGLIB" "$WLIB" -lpthread -lm || skip "движок с QUIC не собрался"
+            src/proto/tls/h2.c src/proto/tls/roots.c src/proto/quic/qcdoq.c $(profile_var QUIC_ENGINE_SRC) $(profile_var TLSC_SRC) \
+            "$BUILD/doh3up/scrypto.a" "$NGLIB" -lpthread -lm || skip "движок с QUIC не собрался"
         BIN="$BUILD/doh3up/steer"
     fi
     DOH3UP_INNER=1 DOH3UP_BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")" DOH3UP_PROXY="$PROXY" \

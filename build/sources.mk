@@ -247,6 +247,13 @@ PKMAIN_SRC := src/plugkit/pkmain.c
 PLUGINS_EMBED := vless xsteer
 PK_STATIC_SRC := $(PLUGKIT_SRC) src/modules/main_vless.c src/modules/main_xsteer.c src/proto/xsteer/xsremote.c src/proto/xsteer/xsrnoise.c src/proto/xsteer/xshook.c
 
+# Клиент TLS 1.3 без ввода-вывода (tlsc.h) и поток TLS поверх TCP на нём (tlsstream.h, для xsteer). Второй клиент
+# рядом с tls13.c не от хорошей жизни: tls13.c — это REALITY и отпечаток браузера поверх TCP, а ngtcp2 нужны
+# ключи по уровням, билеты и 0-RTT. Кто берёт tlsc без QUIC — профиль extended_tls.
+TLSC_SRC := src/proto/tls/tlsc.c src/proto/tls/tlsroots.c src/proto/tls/tlstcp.c
+# Обёртка над ngtcp2: quic.c — соединение, qcssl.c — рукопожатие (tlsc) и кадры CRYPTO, qccrypto.c — шифры.
+QUIC_ENGINE_SRC := src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/qccrypto.c
+
 PROFILE_base     := $(CORE_SRC)
 # Полный статический профиль (телефон): протоколы vless и xsteer вкомпилированы программами плагинов
 # (PK_STATIC_SRC выше, PK_PROGRAM в src/plugkit/plugkit.h): виды их — из манифестов, как у роутера, а программа
@@ -256,54 +263,26 @@ PROFILE_server   := $(CORE_SRC) $(XS_COMMON_SRC) $(EXT_SERVER_SRC) src/profile/s
 # Телефон: тот же состав, что расширенный роутерный (Android.bp, цель steer), и манифесты вкомпилированных
 # плагинов: каталога плагинов на телефоне в 2.1 нет.
 PKEMBED_SRC := src/plugkit/pkembed.c
-PROFILE_extended_tls := $(PROFILE_extended) src/proto/quic/qcssl.c
-PROFILE_extended_quic := $(PROFILE_extended_tls) src/proto/quic/quic.c
+PROFILE_extended_tls := $(PROFILE_extended) $(TLSC_SRC)
+PROFILE_extended_quic := $(PROFILE_extended_tls) $(QUIC_ENGINE_SRC)
 PROFILE_android  := $(PROFILE_extended_quic) $(PKEMBED_SRC)
 
 # ---- РАЗДЕЛЯЕМАЯ СБОРКА РОУТЕРА (шаг 4 выпуска 1.10, docs/architecture.md, «Сборки») ----------
 #
-# Пакет роутера — не один статический бинарник, а steerd, четыре модуля и две разделяемые
-# библиотеки. Списки ниже — то, что линкуется в каждый из этих файлов; статические профили выше
-# остаются для телефона (шаг 6), стендов и микропакетов и собирают то же самое одним файлом.
+# Пакет роутера — не один статический бинарник, а steerd, плагины и разделяемые библиотеки (раскладка — ниже,
+# «РАСКЛАДКА 2.1»); статические профили выше остаются для телефона, стендов и микропакетов и собирают то же
+# самое одним файлом. modcmd.c входит в steerd и отдаёт команды модулей программам плагинов: один разбор команд,
+# тот же вывод и код выхода, `steer vless-nodes` для splify2 не меняется.
 #
-#   libsteer.so         LIBSTEER_SRC: модель, платформа, виды, разбор команд, линия событий, слой
-#                       криптографии, TLS и REALITY, транспорты, стек TUN — всё, что нужно и
-#                       steerd, и модулям. Собирается -fPIC -fvisibility=hidden с version-script
-#                       build/libsteer.map (наружу — только нужное), SONAME libsteer.so.<версия>;
-#                       ABI между версиями не обещается, модуль той же версии, что движок.
-#   libsteer-wolfssl.so наша сборка wolfSSL (build/wolfssl): список файлов — build/wolfssl/
-#                       build.sh, не здесь.
-#   steerd              PROFILE_steerd = DAEMON_SRC + urltls.c (замер групп по HTTPS — ему нужен
-#                       TLS из libsteer; вслед за ним в 1.11 dnsd для DoH/DoT). Поэтому ядро
-#                       зависит от обеих библиотек.
-#   steer-vless         клиент VLESS: дайлер, слежка за узлом, проверка узла, Vision, разбор
-#                       подписки, скачивание подписки, проба TLS. Свой main — modmain.c.
-#   steer-xsteer        клиент звезды xsteer: рукопожатие, конфигурация, маршрутизация, поток,
-#                       служебные команды (ключ, проверка, ссылка).
-#
-# modcmd.c входит и в steerd (заглушки команд модулей), и в каждый модуль (настоящие ветки): один
-# разбор команд, тот же вывод и код выхода, `steer vless-nodes` для splify2 не меняется.
-# Состав двух бинарных половин сверяет tests/buildmatch.sh: в модуле нет failover.c и модели —
-# они в libsteer/steerd; маршрут выхода ставит демон по up (шаг 3).
-#
-# QUIC (шаг 7 выпуска 1.10, docs/architecture.md, «Туннели»): обёртка над ngtcp2 — в libsteer, чтобы
-# её взяли и DoQ в dnsd (1.11), и модуль hysteria2 без второй копии библиотеки. Сама ngtcp2 (с патчем
-# Brutal) собирается отдельным рецептом (build/ngtcp2/build.sh) в статический архив и линкуется в
-# libsteer.so; wolfSSL для неё — та же libsteer-wolfssl.so. Обёртка — два файла:
-#   quic.c   сокет, потоки, датаграммы, таймер; видит только заголовки ngtcp2;
-#   qcssl.c  единственный, кроме слоя примитивов (CRYPTO_SRC), файл с заголовками wolfSSL.
-# Ключи сборки им нужны разные (build/build-libs.sh): ngtcp2 — обоим, wolfSSL — только qcssl.c,
-# поэтому списки два. Потребителей у слоя пока нет: в steerd и модули он не идёт. Единственный
-# «потребитель» — стенд QUIC_STAND_SRC (клиент замера; tests/libs-test.sh линкует его с
-# библиотекой и гоняет против сервера): его неопределённые символы попадают в список экспорта
-# (build/libs-exports.sh), поэтому программный интерфейс qc_* торчит из libsteer.so, а код ngtcp2
-# и QUIC-часть wolfSSL остаются в обеих библиотеках и собираются, слинковываются и проверяются на
-# каждой архитектуре. Без стенда сборщик выбросил бы их как недостижимые. Когда придёт настоящий
-# потребитель (DoQ, hysteria2), стенд из списка экспорта уйдёт, а символы останутся его же.
+# QUIC (docs/architecture.md, «Туннели»): обёртка над ngtcp2 — QUIC_ENGINE_SRC выше. Сама ngtcp2 (с патчем
+# Brutal) собирается отдельным рецептом (build/ngtcp2/build.sh) в статический архив и целиком остаётся внутри
+# net1: криптобэкенд для неё — наш qccrypto.c, а он там же. Заголовки ngtcp2 видят только эти файлы (ключи —
+# из .cflags архива, build/build-libs.sh), поэтому они в отдельном списке.
+# Стенд QUIC_STAND_SRC (клиент замера; tests/libs-test.sh линкует его с библиотекой и гоняет против сервера)
+# держит программный интерфейс qc_* в списке экспорта (build/libs-exports.sh).
 # qcdoq.c — сторона QUIC шва резолвера (src/dnsd/dupq.h): DoQ в dnsd берёт обёртку через него, а не
 # заголовком, чтобы статические сборки без QUIC не тянули quic.c по замыканию #include.
-QUIC_SRC := src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/qcdoq.c
-QUIC_SSL_SRC := src/proto/quic/qcssl.c
+QUIC_SRC := $(QUIC_ENGINE_SRC) src/proto/quic/qcdoq.c
 QUIC_STAND_SRC := tests/qcbench.c
 # hysteria2 (плагин hysteria2, docs/hysteria2.md): провод и подписка — hy2wire.c, hy2sub.c; соединение
 # QUIC в цикле рабочего и потоки клиента поверх него — hy2conn.c; дайлер стека — hy2dial.c; команды и
@@ -341,21 +320,18 @@ PROFILE_steerd     := $(STEERD_DYN_SRC)
 # ---- РАСКЛАДКА 2.1: ЯДРО, БИБЛИОТЕКА-ПЛАГИН net1 И ПРОТОКОЛЫ-ПЛАГИНЫ ------------------------------
 #
 # Решения владельца (plugin-sdk/docs/steer-abi.md, «Сервисы протоколам»; open.md, О-1): протоколы —
-# плагины, обновляются отдельно от ядра; общий для них сетевой стек — один плагин-библиотека `net1`
-# с одной libs2p-net.so.1, а не копия в каждом. Ядро держит свою копию TLS/QUIC и wolfSSL: резолвер
-# (DoH, DoH3, DoQ), замер групп (urltls.c) и менеджер плагинов (httpc.c, подпись, untar)
-# работают и без единого плагина, а обновление net1 в фоне не должно
-# ронять DNS роутера.
+# плагины, обновляются отдельно от ядра; общий для них сетевой стек — одна библиотека `net1`
+# (libs2p-net.so.1), а не копия в каждом. С 2.8 она — библиотека ядра: из неё же берут TLS, QUIC и криптографию
+# резолвер (DoH, DoH3, DoQ), замер групп (urltls.c) и менеджер плагинов (httpc.c, подпись, untar).
 #
-#   libsteer.so.<версия>  PROFILE_libsteer: модель, виды, разбор команд, линия событий, TLS 1.3,
-#                         REALITY, HTTP/2, ECH, корни, HTTP-клиент, слой примитивов, QUIC (+DoQ).
-#                         Стека TUN, транспортов и разбора ссылок узлов в ядре больше нет;
-#   libs2p-net.so.1       PROFILE_net1: стек TUN, пул узлов, гео, транспорты, разбор ссылок, та же
-#                         TLS/REALITY/HTTP/2/QUIC (второй экземпляр тех же исходников) и wolfSSL с
-#                         ngtcp2 внутри, скрытые. Наружу — только имена s2p_* (build/net1/
+#   libsteer.so.<версия>  PROFILE_libsteer: модель, виды, разбор команд, подпись и распаковка плагинов, шов DoQ;
+#                         всё общее с протоколами — в net1;
+#   libs2p-net.so.1       PROFILE_net1: стек TUN, пул узлов, гео, транспорты, разбор ссылок,
+#                         TLS, REALITY, HTTP/2, QUIC, криптография (src/crypt) и ngtcp2 внутри, скрытые.
+#                         Наружу — только имена s2p_* (build/net1/
 #                         libs2p-net.map, LIBS2P_NET_1): имена исходников переименовывает заголовок,
 #                         порождённый из карты (build/build-libs.sh), так что ни один символ net1
-#                         не совпадает с libsteer и libsteer-wolfssl в процессе steerd;
+#                         не совпадает с libsteer в процессе steerd;
 #   plugins/<id>/bin/<id> протоколы: код протокола + сторона плагина в API ядра (PLUGKIT_SRC:
 #                         {conf}, точка входа, файл состояния) статически + DT_NEEDED libs2p-net.so.1
 #                         с RUNPATH $ORIGIN/../../net1/lib. Модели спеки ядра и libsteer в них нет.
@@ -370,18 +346,18 @@ TRANSPORT_ONLY_SRC := src/proto/transport/transport.c src/proto/transport/trdial
                       src/proto/transport/trsec.c src/proto/transport/trgrpc.c \
                       src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trupgrade.c \
                       src/proto/transport/trws.c src/proto/transport/trpath.c src/proto/transport/trvenc.c
-# TLS и всё, на чём он стоит, — ДВАЖДЫ: в ядре (для себя) и в net1 (для протоколов). Исходник один.
+# TLS поверх TCP и всё, на чём он стоит.
 TLS_CORE_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
                 src/proto/tls/reality.c src/proto/tls/ech.c src/proto/tls/roots.c \
                 src/proto/tls/httpc.c $(CRYPTO_SRC)
 # HTTP/2 — только транспорты протоколов (gRPC, xhttp, xmux): ядру он не нужен, поэтому только в net1.
 NET1_H2_SRC := src/proto/tls/h2.c
-NET1_QUIC_SRC := src/proto/quic/quic.c src/proto/quic/qcssl.c
+NET1_QUIC_SRC := $(QUIC_ENGINE_SRC)
 # Свой файл net1: версия ABI и отпечаток раскладки (src/net1/s2pnet.h).
 NET1_OWN_SRC := src/net1/s2pnet.c
 # HTTPS и JSON для плагинов (wbhttps.c, wbjson.c): экспорт net1 1.x (s2p_wb_*), ядру не нужны.
 NET1_WB_SRC := src/proto/tls/wbhttps.c src/proto/tls/wbjson.c
-PROFILE_net1 := $(AWG_WIRE_SRC) src/lib/awgconf.c src/lib/awgparams.c $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(NET1_H2_SRC) $(NET1_QUIC_SRC) \
+PROFILE_net1 := $(AWG_WIRE_SRC) src/lib/awgconf.c src/lib/awgparams.c $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(TLSC_SRC) $(NET1_H2_SRC) $(NET1_QUIC_SRC) \
                 $(NET1_BASE_SRC) $(NET1_OWN_SRC) $(NET1_WB_SRC)
 # Ядро 2.8: только своё. Общее с net1 — платформа, ошибки, JSON, линия событий, AmneziaWG, TLS, слой
 # примитивов и QUIC — ядро берёт из net1 (libs2p-net.so.1 — библиотека пакета steer-core, DT_NEEDED у libsteer
@@ -396,7 +372,7 @@ PROFILE_plug_hysteria2 := $(HY2_MODULE_SRC) $(LIBYAML_SRC) $(PLUGKIT_SRC) $(PKMA
 PROFILE_plug_proxy     := $(PROXY_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) $(NET1_CHECK_SRC)
 PROFILE_plug_xsteer    := $(XSTEER_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/proto/obfs/obfs.c src/lib/ctlcall.c $(NET1_CHECK_SRC)
 # Плагины протоколов на net1 (build/build-libs.sh, build.sh, tests/buildmatch.sh). Статических плагинов
-# (PLUGINS_STATIC, PLUGINS_TLS — со своим TLS и wolfSSL) и программ splify2-extended-plugins
+# (PLUGINS_STATIC, PLUGINS_TLS — со своим TLS) и программ splify2-extended-plugins
 # (PLUGINS_EXTENDED) с 2.8 нет: obfs, tgws, warpbox и recheck убраны, MASQUE — вид tunnel:masque плагина proxy.
 PLUGINS_NET1 := vless hysteria2 proxy xsteer
 PLUGINS_STATIC :=
@@ -408,9 +384,9 @@ PLUGINS_EXTENDED :=
 # данных), QUIC, стек TUN и пул, транспорты, данные протоколов (дайлеры и провод), обфускатор, резолвер (каждый
 # запрос DNS: src/dnsd, индекс доменов, наборы nft). Холодный — компилятор спеки, модель, YAML и JSON, команды,
 # виды, менеджер плагинов, подписки и разбор ссылок, сторож, doctor и diag: там размер важнее тактов.
-# Рукопожатие (certverify.c, ech.c, roots.c) — холодное: оно раз на соединение, а время в нём — подписи (CRYPTO_HOT_SRC).
+# Рукопожатие (tlsc.c, certverify.c, ech.c, roots.c) — холодное: оно раз на соединение, а время в нём — подписи (CRYPTO_HOT_SRC).
 HOT_SRC := $(AWG_WIRE_SRC) $(CRYPTO_HOT_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) \
-           src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/reality.c src/proto/tls/h2.c \
+           src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/tlstcp.c src/proto/tls/reality.c src/proto/tls/h2.c \
            src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/vless/vldial.c \
            src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2wire.c \
            src/proto/proxy/pxwire.c src/proto/proxy/pxdial.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxss.c \
@@ -423,7 +399,7 @@ HOT_SRC := $(AWG_WIRE_SRC) $(CRYPTO_HOT_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPO
 # steer-box-connector (sing-box для podkop и forkop) живёт в своём репозитории
 # (github.com/splify2/steer-box-connector) и собирается build/ext-build.sh. С 2.1 он — плагин ядра
 # `box-connector` (plugin-sdk/docs/migration-2.1.md, раздел 6): программа статическая, со своей
-# копией TLS 1.3, REALITY, HTTP/2, корней, разбора .srs и wolfSSL, — плагину нельзя быть связанным с
+# копией TLS 1.3, REALITY, HTTP/2, корней, разбора .srs и криптографии, — плагину нельзя быть связанным с
 # libsteer.so.<версия>: тег «=версия ядра» снят (решение В10). EXT_TLS_SRC — то из дерева steer, что
 # вкомпилировано в такую программу (ext-build.sh --static); отдельного экспорта libsteer для него нет.
 EXT_TLS_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c \

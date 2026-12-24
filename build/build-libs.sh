@@ -1,22 +1,21 @@
 #!/bin/sh
 # Разделяемая раскладка роутера под ОДНУ архитектуру (шаг 4 выпуска 1.10, docs/architecture.md,
-# «Сборки»): libsteer-wolfssl.so, libsteer.so, steerd, плагин-библиотека net1 и программы плагинов.
+# «Сборки»): libsteer.so, steerd, библиотека net1 и программы плагинов.
 #
 #     sh build/build-libs.sh ВЫХОДНОЙ_КАТАЛОГ ВЕРСИЯ [РЕВИЗИЯ]
 #
 # Компилятор и цель — из окружения: CC (по умолчанию cc; zig — «zig cc -target … -mcpu=…»), AR
 # (у zig — «zig ar»), INTERP (путь загрузчика musl этой архитектуры, см. ниже; пусто — как у
 # компилятора: хостовая сборка стендов), LIBS (добавочные системные библиотеки: на glibc хоста
-# нужен -lpthread -ldl -lm, на musl — ничего), WOLFSSL_DIR (исходники wolfSSL; в образе сборщика —
-# /opt/wolfssl), JOBS (параллельность). Зовут этот скрипт build.sh (внутри образа сборщика, по разу
+# нужен -lpthread -ldl -lm, на musl — ничего), NGTCP2_DIR (исходники ngtcp2 с патчем; в образе сборщика —
+# /opt/ngtcp2), JOBS (параллельность). Зовут этот скрипт build.sh (внутри образа сборщика, по разу
 # на архитектуру) и tests/libs-test.sh (на хосте, gcc).
 #
 # ЧТО В КАКОМ ФАЙЛЕ — build/sources.mk (PROFILE_libsteer, PROFILE_steerd, PROFILE_net1, PROFILE_plug_*);
 # здесь
 # только рецепт. Файлы на выходе называются по SONAME, а не по «libсteer.so»: у libsteer версия
 # движка (ABI между версиями не обещается, и бинарник, слинкованный с чужой версией, должен не
-# запуститься с понятной ошибкой загрузчика, а не молча взять несовместимую), у libsteer-wolfssl —
-# версия wolfSSL (пакет обновляется отдельно).
+# запуститься с понятной ошибкой загрузчика, а не молча взять несовместимую), у net1 — мажор её ABI.
 #
 # ИНТЕРПРЕТАТОР. У статического бинарника загрузчика нет, у динамического он вшит по абсолютному
 # пути, и умолчание zig для musl — путь без поправок на мягкую плавающую точку и разные ABI ARM,
@@ -28,12 +27,9 @@
 # РАСКЛАДКА 2.1 (единственная; build/sources.mk, «РАСКЛАДКА 2.1»): libsteer без стека протоколов,
 # steerd, net1 (с 2.8 — библиотека ядра) и программы плагинов (модулей ядра больше нет):
 #
-#     ВЫХОД/libsteer.so.<версия> libsteer-wolfssl.so.<версия> steerd
+#     ВЫХОД/libsteer.so.<версия> steerd
 #     ВЫХОД/libs2p-net.so.1                (и ссылка ВЫХОД/plugins/net1/lib/libs2p-net.so.1)
-#     ВЫХОД/plugins/<id>/bin/<id>          vless hysteria2 proxy xsteer warpbox obfs tgws
-#
-# tgws — плагин репозитория splify2-extended-plugins (PLUGINS_EXTENDED): программу собирает это дерево,
-# архив .s2p — тот репозиторий.
+#     ВЫХОД/plugins/<id>/bin/<id>          vless hysteria2 proxy xsteer
 #
 # net1 в раскладке лежит по-прежнему в plugins/net1/lib (стенды и тесты), на роутере — в /usr/lib рядом с
 # libsteer (пакет steer-core, build.sh). RUNPATH плагинов $ORIGIN/../../net1/lib остался ради ядер 2.1–2.7 (s2p
@@ -48,15 +44,12 @@ CC="${CC:-cc}"
 AR="${AR:-ar}"
 INTERP="${INTERP:-}"
 LIBS="${LIBS:-}"
-WOLFSSL_DIR="${WOLFSSL_DIR:-/opt/wolfssl}"
 J="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 export CC
 
 . build/sources.sh
 STEER_INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done)"
 THIRD_DEFS="$(profile_var THIRD_DEFS)"
-WVER="$(sh build/wolfssl/fetch.sh version)"
-NGTAG="$(sh build/ngtcp2/fetch.sh soname)"
 
 # РАЗМЕР И СКОРОСТЬ (2.1.4). Горячий путь — шифры, TLS и QUIC, стек туннеля, транспорты, данные протоколов,
 # резолвер (HOT_SRC в build/sources.mk) — собирается -O2; всё остальное (компилятор спеки, разбор YAML и JSON,
@@ -68,7 +61,7 @@ OPT="${STEER_OPT:-split}"
 STRIPF="-s"
 [ -z "${STEER_NOSTRIP:-}" ] || STRIPF=""
 # MIPS: clang кладёт в каждый объект .pdr (описатели процедур для отладчика) — секцию без SHF_ALLOC, которую -s
-# не снимает: 0,64 МБ во всех файлах 2.1.3 на mipsel (net1 158 КБ, tgws 131 КБ, wolfSSL 112 КБ, libsteer 75 КБ…),
+# не снимает: 0,64 МБ во всех файлах 2.1.3 на mipsel (net1 158 КБ, tgws 131 КБ, libsteer 75 КБ…),
 # и роутеру она не нужна.
 # Отбрасывает её скрипт компоновщика (INSERT — дополнение к стандартной раскладке, а не замена).
 case "$CC" in *mips*) LDX="-Wl,-T,build/nopdr.ld" ;; *) LDX="" ;; esac
@@ -106,36 +99,17 @@ N1H="$OBJ/s2p-names.h"
         awk '{print "#define " $1 " s2p_" $1}'
 } > "$N1H"
 
-# ---- wolfSSL: статический архив С -fPIC и общая библиотека ---------------------------------------
-# Архив собирает тот же рецепт, что для статических бинарников (build/wolfssl/build.sh), но -fPIC
-# и в свой каталог: объекты без PIC в общую библиотеку не влезают. -ffunction-sections и
-# --gc-sections оставляют в .so только достижимое от экспортируемых символов: TLS-стек и QUIC
-# wolfSSL, включённые опциями заранее, весят там ровно столько, сколько их зовут (с шага 7 — обёртка
-# QUIC и ngtcp2, ниже).
-WTAG="$(echo "$CC" | tr -c 'a-zA-Z0-9' '_')"
-WLIB="$OUT/wolfssl-pic/$WTAG/libwolfssl.a"
-env CC="$CC" AR="$AR" CFLAGS="-O2 -fPIC -ffunction-sections -fdata-sections $NOUNW" \
-    sh build/wolfssl/build.sh "$WOLFSSL_DIR" "$WLIB" asm
-WCFLAGS="$(cat "$WLIB.cflags")"
-
-# Экспортируется из библиотеки ровно то, что зовут qcssl.c и криптобэкенд ngtcp2:
-# список лежит в дереве (build/wolfssl/libsteer-wolfssl.map), а `sh build/libs-exports.sh check`
-# сверяет его с неопределёнными символами их объектов. Забытый символ ловит и сама сборка:
-# libsteer.so не слинкуется (-z defs). Список — файлом, а не вычисляется здесь, потому что nm в
-# образе сборщика нет (там только zig), а состав символов от архитектуры не зависит.
-WMAP="build/wolfssl/libsteer-wolfssl.map"
-
-# ---- ngtcp2: статический архив с -fPIC (шаг 7) и общая библиотека (2.1.4) ------------------------
+# ---- ngtcp2: статический архив с -fPIC (шаг 7) ---------------------------------------------------
 # Исходники — с нашим патчем Brutal (build/ngtcp2/fetch.sh; в образе сборщика — /opt/ngtcp2), рецепт —
-# build/ngtcp2/build.sh: те же флаги, что у архива wolfSSL. С 2.1.4 архив — не в libsteer.so и не в net1 по
-# копии, а одна общая библиотека ядра libsteer-ngtcp2.so.<версия>-<серия патчей> (ниже): потребителей два —
-# резолвер ядра (DoQ, DoH3) и net1 (hysteria2, MASQUE), и вторая копия стоила 0,3 МБ на mipsel.
-# Криптобэкенд ngtcp2 зовёт wolfSSL_*, они берутся из libsteer-wolfssl.so (список экспорта —
-# build/libs-exports.sh).
+# build/ngtcp2/build.sh. Архив целиком остаётся внутри net1, скрытый её картой: с 2.8 QUIC зовёт только обёртка
+# src/proto/quic, а она лежит там же. Криптобэкенд — наш (src/proto/quic/qccrypto.c), поэтому в самом архиве
+# ngtcp2_crypto_* не определены: их даёт net1 при компоновке. -ffunction-sections и --gc-sections оставляют в .so
+# только достижимое.
+WTAG="$(echo "$CC" | tr -c 'a-zA-Z0-9' '_')"
 NGTCP2_DIR="${NGTCP2_DIR:-/opt/ngtcp2}"
 NGLIB="$OUT/ngtcp2-pic/$WTAG/libngtcp2.a"
 env CC="$CC" AR="$AR" CFLAGS="-Os -fPIC -ffunction-sections -fdata-sections $NOUNW" \
-    sh build/ngtcp2/build.sh "$NGTCP2_DIR" "$WOLFSSL_DIR" "$NGLIB"
+    sh build/ngtcp2/build.sh "$NGTCP2_DIR" "$NGLIB"
 NGCFLAGS="$(cat "$NGLIB.cflags")"
 
 # ---- libsteer.so ---------------------------------------------------------------------------------
@@ -182,8 +156,8 @@ compile() {
 # Второй изъян compiler_rt zig: в том же единственном объекте лежат слабые memcpy, memmove и memset — побайтовые
 # циклы. Где compiler_rt подтягивается (на mipsel — в каждый файл: деление 64-битных чисел, мягкая плавающая
 # точка), его слабое определение побеждает memcpy из libc.so (определение в самой компоновке сильнее чужой .so), и
-# весь горячий путь — буферы стека, записи TLS, датаграммы QUIC — копировал по байту (2.1.3: libsteer, wolfSSL,
-# net1 и плагины на mipsel). Здесь те же функции из исходников musl, которые zig несёт с собой (на aarch64, arm и
+# весь горячий путь — буферы стека, записи TLS, датаграммы QUIC — копировал по байту (2.1.3: libsteer, net1
+# и плагины на mipsel). Здесь те же функции из исходников musl, которые zig несёт с собой (на aarch64, arm и
 # x86_64 — ассемблер musl, на mips — его C пословно), собираются в каждый файл: сильные определения побеждают
 # compiler_rt, а в .so они локальны (version-script). Код — тот же, что в libc.so роутера.
 MEMOPS=""
@@ -209,7 +183,6 @@ if [ -n "${ZIG:-}" ]; then
 fi
 
 QUIC_ALL="$(profile_var QUIC_SRC)"
-QUIC_SSL="$(profile_var QUIC_SSL_SRC)"
 LIB_PROFILE=PROFILE_libsteer; LIB_MAP=build/libsteer.map
 LIB_SRC=""
 for f in $(profile_var "$LIB_PROFILE"); do
@@ -217,13 +190,12 @@ for f in $(profile_var "$LIB_PROFILE"); do
 done
 # shellcheck disable=SC2086
 compile "$LIBF" "$OBJ/lib" $LIB_SRC
-# Слой примитивов и обёртка QUIC — в net1 (выше); у ядра из QUIC только шов DoQ резолвера (qcdoq.c).
-# Заголовки ngtcp2 — файлам QUIC, wolfSSL — только тому, что ему положено (QUIC_SSL_SRC).
+# Слой примитивов и обёртка QUIC — в net1 (ниже); у ядра из QUIC только шов DoQ резолвера (qcdoq.c).
+# Заголовки ngtcp2 — только файлам QUIC.
 for f in $QUIC_ALL; do
     case " $(profile_var "$LIB_PROFILE") " in *" $f "*) ;; *) continue ;; esac
-    case " $QUIC_SSL " in *" $f "*) _wc="$WCFLAGS" ;; *) _wc="" ;; esac
     # shellcheck disable=SC2086
-    $CC $(optf "$f") $LIBF $NGCFLAGS $_wc -c "$f" -o "$OBJ/lib/$(echo "$f" | tr / _).o"
+    $CC $(optf "$f") $LIBF $NGCFLAGS -c "$f" -o "$OBJ/lib/$(echo "$f" | tr / _).o"
 done
 
 # -z defs (библиотека не оставляет неопределённых символов) по умолчанию включён: он превращает
@@ -243,25 +215,6 @@ else
     RPL="-Wl,-rpath-link,$OUT"
 fi
 
-WSO="$OUT/libsteer-wolfssl.so.$WVER"
-# --whole-archive: символы экспортируются, но никто внутри библиотеки их не «требует», и обычная
-# компоновка архива не вытянула бы ни одного члена; --gc-sections потом выбрасывает все секции,
-# недостижимые от экспортов.
-# shellcheck disable=SC2086
-$CC -shared -o "$WSO" $MEMOPS -Wl,--whole-archive "$WLIB" -Wl,--no-whole-archive \
-    -Wl,-soname,"libsteer-wolfssl.so.$WVER" -Wl,--version-script="$WMAP" -Wl,--gc-sections \
-    $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
-
-# libsteer-ngtcp2.so — ngtcp2 с криптобэкендом одним файлом на ядро и net1 (выше). Экспорт —
-# build/ngtcp2/libsteer-ngtcp2.map: то, что зовут обёртка src/proto/quic (quic.c, qcssl.c), сверяет
-# `sh build/libs-exports.sh check`. SONAME несёт версию ngtcp2 и серию наших патчей: структуры ngtcp2
-# (настройки, Brutal) — часть границы с quic.c, и net1 другой серии с этой библиотекой не загрузится.
-NGSO="$OUT/libsteer-ngtcp2.so.$NGTAG"
-# shellcheck disable=SC2086
-$CC -shared -o "$NGSO" $MEMOPS -Wl,--whole-archive "$NGLIB" -Wl,--no-whole-archive "$WSO" \
-    -Wl,-soname,"libsteer-ngtcp2.so.$NGTAG" -Wl,--version-script=build/ngtcp2/libsteer-ngtcp2.map \
-    -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
-
 # ---- net1: libs2p-net.so.1 (2.8 — библиотека ядра) ---------------------------------------------
 # Раньше libsteer: ядро (libsteer, steerd) берёт у net1 общее — платформу, ошибки, JSON, линию событий,
 # AmneziaWG, TLS, слой примитивов и QUIC (PROFILE_libsteer в build/sources.mk этих файлов не несёт). Файл лежит
@@ -270,10 +223,8 @@ $CC -shared -o "$NGSO" $MEMOPS -Wl,--whole-archive "$NGLIB" -Wl,--no-whole-archi
 N1DIR="$OUT"
 mkdir -p "$OUT/plugins/net1/lib" "$OBJ/net1"
 # Флаги — как у libsteer (тот же стек, тот же горячий путь), без STEER_LIBSTEER: реестра видов в
-# net1 нет. Видимость задаёт карта (local: *). wolfSSL и ngtcp2 с 2.1.4 — не копией внутри, а общие
-# библиотеки ядра (libsteer-wolfssl.so, libsteer-ngtcp2.so, DT_NEEDED): net1 их имён не экспортирует и
-# не переименовывает — в процессе steerd это те же самые библиотеки, что у libsteer. Какая сборка ядра
-# годится, net1 объявляет осью compat.steer-crypto (plugins/net1/plugin.json, build/wolfssl/crypto.lst).
+# net1 нет. Видимость задаёт карта (local: *): криптография и ngtcp2 внутри и наружу не торчат. Чужих
+# библиотек, кроме libc, у net1 нет — это и значит ось compat.steer-crypto 4.0 (build/crypto.lst).
 # -Wno-address: src/lib/sockmark.h спрашивает слабую `plat` (стенды без платформы), а под
 # переименованием это уже сильная s2p_plat — проверка верна, но gcc предупреждает о ней.
 # TLS — модель по умолчанию (global-dynamic), а НЕ initial-exec, как у libsteer: net1 грузят не
@@ -293,23 +244,20 @@ done
 # shellcheck disable=SC2086
 compile "$N1F" "$OBJ/net1" $N1_PLAIN
 for f in $(profile_var NET1_QUIC_SRC); do
-    case " $QUIC_SSL " in *" $f "*) _wc="$WCFLAGS" ;; *) _wc="" ;; esac
     # shellcheck disable=SC2086
-    $CC $(optf "$f") $N1F $NGCFLAGS $_wc -c "$f" -o "$OBJ/net1/$(echo "$f" | tr / _).o"
+    $CC $(optf "$f") $N1F $NGCFLAGS -c "$f" -o "$OBJ/net1/$(echo "$f" | tr / _).o"
 done
 N1SO="$N1DIR/libs2p-net.so.1"
-# wolfSSL и ngtcp2 — общими библиотеками ядра (DT_NEEDED, ищутся в /usr/lib). -z defs: ссылки наружу —
-# только libc и они.
+# -z defs: ссылки наружу — только libc.
 # shellcheck disable=SC2086
-$CC -shared -o "$N1SO" "$OBJ"/net1/*.o $MEMOPS "$NGSO" "$WSO" \
+$CC -shared -o "$N1SO" "$OBJ"/net1/*.o "$NGLIB" $MEMOPS \
     -Wl,-soname,libs2p-net.so.1 -Wl,--version-script="$N1MAP" \
     -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
 ln -sf ../../../libs2p-net.so.1 "$OUT/plugins/net1/lib/libs2p-net.so.1"
 
 SO="$OUT/libsteer.so.$VERSION"
 # shellcheck disable=SC2086
-# Только net1: криптографию libsteer берёт через неё. libsteer-wolfssl/ngtcp2 в строке компоновки драйвер
-# zig записал бы в DT_NEEDED и с --as-needed (.so, переданную путём, он считает нужной всегда).
+# Только net1: криптографию, TLS и QUIC libsteer берёт через неё.
 $CC -shared -o "$SO" "$OBJ"/lib/*.o $MEMOPS "$N1SO" $RPL \
     -Wl,-soname,"libsteer.so.$VERSION" -Wl,--version-script="$LIB_MAP" \
     -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
@@ -385,8 +333,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
     # берёт libs2p-net.so.1 из /usr/lib.
     _ldi=""
     [ -z "$INTERP" ] || _ldi="-Wl,--dynamic-linker=$INTERP"
-    # Вид: 1 — на net1; 0 — статически без TLS; tls — свой TLS статически, wolfSSL — общая библиотека ядра
-    # libsteer-wolfssl.so (как у net1, ось compat.steer-crypto; до 2.1.4 — своя копия, 0,7 МБ на mipsel).
+    # Вид: 1 — на net1; 0 — статически без TLS; tls — статически со своим TLS.
     plug() {
         _n="$1"; _net="$2"
         _od="$OBJ/plug-$_n"; _pd="$OUT/plugins/$_n/bin"
@@ -416,7 +363,7 @@ fi
 _eldi=""
 [ -z "$INTERP" ] || _eldi="-Wl,--dynamic-linker=$INTERP"
 # STEER_EXT_STATIC=1 (ext-build.sh --static) — программа плагина без libsteer: свои исходники, EXT_TLS_SRC
-# дерева steer и wolfSSL статически (как tgws, PLUGINS_TLS), от системы — только libc. Так собирается плагин
+# дерева steer статически (как PLUGINS_TLS), от системы — только libc. Так собирается плагин
 # box-connector: связь с libsteer.so.<версия> привязала бы его к одной версии ядра.
 if [ -n "${STEER_EXT_STATIC:-}" ] && [ -n "${STEER_EXT_APPS:-}" ]; then
     _xod="$OBJ/ext-tls"
@@ -443,4 +390,4 @@ for _ea in ${STEER_EXT_APPS:-}; do
 done
 
 # Клиент сокета `steer` — по-прежнему статический (build.sh собирает его сам).
-echo "libs: готово в $OUT (раскладка 2.1: libsteer.so.$VERSION, libsteer-wolfssl.so.$WVER, libsteer-ngtcp2.so.$NGTAG, steerd, net1, плагины $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS)${STEER_EXT_APPS:+, внешние: $STEER_EXT_APPS})"
+echo "libs: готово в $OUT (раскладка 2.1: libsteer.so.$VERSION, steerd, net1, плагины $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS)${STEER_EXT_APPS:+, внешние: $STEER_EXT_APPS})"

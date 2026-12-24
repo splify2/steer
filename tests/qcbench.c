@@ -11,7 +11,7 @@
  * Печатает итог «client queued=N sent=... replied=...» и диагностику дренажа.
  *
  *     cc -O2 -w $(make -s print-inc) -Itests -o build/qcbench tests/qcbench.c \
- *        src/proto/quic/quic.c src/proto/quic/qcssl.c <ngtcp2.a> <wolfssl.a> -lpthread
+ *        $QUIC_ENGINE_SRC $TLSC_SRC $CRYPTO_SRC <ngtcp2.a> -lpthread   (списки — build/sources.mk)
  */
 #define _GNU_SOURCE
 #include <stdio.h>

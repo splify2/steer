@@ -41,7 +41,7 @@
 #  Замер (DOQUP_BENCH=1): холодное и тёплое соединение, UDP/DoT/DoH/DoQ к одному dnsproxy.
 #
 # Нужны root, unshare, nsenter, ip, nft, openssl, python3, docker (или DOQUP_DNSPROXY), исходники
-# wolfSSL и ngtcp2 (STEER_WOLFSSL, STEER_NGTCP2 или $BUILD/{wolfssl,ngtcp2}-host/src). Чего-то нет —
+# ngtcp2 (STEER_NGTCP2 или $BUILD/ngtcp2-host/src). Чего-то нет —
 # пропуск вслух, с кодом 0.
 set -u
 BUILD=${BUILD:-build}
@@ -50,8 +50,6 @@ for t in ip nft unshare nsenter openssl python3; do command -v $t >/dev/null 2>&
 if [ "${DOQUP_INNER:-}" != 1 ]; then
     [ "$(id -u)" = 0 ] || skip "нужен root"
     unshare -nm true 2>/dev/null || skip "unshare -nm недоступен"
-    WSRC="${STEER_WOLFSSL:-$BUILD/wolfssl-host/src}"
-    [ -f "$WSRC/wolfssl/wolfcrypt/settings.h" ] || skip "исходников wolfSSL нет ($WSRC)"
     NSRC="${STEER_NGTCP2:-$BUILD/ngtcp2-host/src}"
     [ -f "$NSRC/lib/includes/ngtcp2/ngtcp2.h" ] || skip "исходников ngtcp2 нет ($NSRC)"
     mkdir -p "$BUILD/doqup"
@@ -76,26 +74,20 @@ if [ "${DOQUP_INNER:-}" != 1 ]; then
     . build/sources.sh
     INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) $(profile_var THIRD_DEFS)"
     CCTAG=$(printf '%s' "$CC" | tr -c 'a-zA-Z0-9' '_')
-    WLIB="$BUILD/wolfssl-host/libwolfssl-$CCTAG.a"
     NGLIB="$BUILD/ngtcp2-host/libngtcp2-$CCTAG.a"
-    mkdir -p "$BUILD/wolfssl-host" "$BUILD/ngtcp2-host"
-    if [ ! -f "$WLIB" ]; then
-        CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" STEER_WOLFSSL_DEFS="-DWOLFSSL_CERT_GEN -DWOLFSSL_CERT_EXT" \
-            sh build/wolfssl/build.sh "$WSRC" "$WLIB" asm >/dev/null || skip "wolfSSL не собрался"
-    fi
+    mkdir -p "$BUILD/ngtcp2-host"
     if [ ! -f "$NGLIB" ]; then
-        CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$NSRC" "$WSRC" "$NGLIB" >/dev/null ||
+        CC="$CC" AR="${AR:-ar}" CFLAGS="-O2 -g" sh build/ngtcp2/build.sh "$NSRC" "$NGLIB" >/dev/null ||
             skip "ngtcp2 не собрался"
     fi
-    WCF=$(cat "$WLIB.cflags")
     NGC=$(cat "$NGLIB.cflags")
     # shellcheck disable=SC2086
     CC="$CC" sh build/crypt.sh "$BUILD/doqup/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
     # shellcheck disable=SC2086
-    $CC -O2 -g -w $INC $NGC $WCF -DSTEER_VERSION='"doqup"' -o "$BUILD/doqup/steer" $(profile_var CORE_SRC) \
+    $CC -O2 -g -w $INC $NGC -DSTEER_VERSION='"doqup"' -o "$BUILD/doqup/steer" $(profile_var CORE_SRC) \
         src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
-        src/proto/tls/h2.c src/proto/tls/roots.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/qcdoq.c \
-        "$BUILD/doqup/scrypto.a" "$NGLIB" "$WLIB" -lpthread -lm || skip "движок с QUIC не собрался"
+        src/proto/tls/h2.c src/proto/tls/roots.c src/proto/quic/qcdoq.c $(profile_var QUIC_ENGINE_SRC) $(profile_var TLSC_SRC) \
+        "$BUILD/doqup/scrypto.a" "$NGLIB" -lpthread -lm || skip "движок с QUIC не собрался"
     DOQUP_INNER=1 DOQUP_BIN="$(cd "$BUILD/doqup" && pwd)/steer" DOQUP_SRV="$(cd tests && pwd)/dnsup-server.py" \
         DOQUP_PROXY="$(cd "$(dirname "$PROXY")" && pwd)/$(basename "$PROXY")" \
         exec unshare -nm sh "$0" "$@"

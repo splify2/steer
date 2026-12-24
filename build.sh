@@ -52,7 +52,8 @@ warns=0
 # сборка в нём падает на ненайденном заголовке, тогда как базовая проходит. Незаметная поломка:
 # `./build.sh` печатает архитектуры, пакеты появляются, и только extended молча отсутствует.
 # Тег — по библиотеке: steer-builder:wolfssl (build/Dockerfile); прежний steer-builder:mbedtls
-# с mbedtls 3.6.2 этой сборке не годится — в нём нет исходников wolfSSL.
+# с mbedtls 3.6.2 этой сборке не годится. wolfSSL в образе — эталон стендов (build/ext-test-image.sh), в поставку
+# из неё не попадает ничего.
 IMAGE="${STEER_BUILDER_IMAGE:-steer-builder:wolfssl}"
 
 # Снять каталог выхода libs. Его создаёт docker (от root), и на машине без root (GitHub Actions)
@@ -91,7 +92,7 @@ fi
 # VLESS/Reality. Базовому VLESS не нужен, а весит он вместе с TLS-стеком больше самого
 # движка — и на 4C с 6.9 МБ overlay это решает, влезет ли пакет.
 #
-# Собираются из ОДНИХ исходников: extended это те же файлы плюс src/tunnel, src/proto и wolfSSL.
+# Собираются из ОДНИХ исходников: extended это те же файлы плюс src/tunnel, src/proto и src/crypt.
 # Разные бинарники из разного набора файлов означали бы два места, где чинить одну ошибку.
 # Списки файлов всех сборок — в build/sources.mk и только там; build/build-ext.sh читает тот же
 # манифест сам (он запускается отдельным процессом и отсюда ничего не наследует).
@@ -219,10 +220,9 @@ fi
 #                        а зависимость проверяет менеджер пакетов при установке.
 #   kmod-tun           — модулям, которые сами создают TUN (steer-vless, steer-xsteer, steer-hysteria2, steer-proxy).
 #
-# Библиотек среди зависимостей нет: libsteer.so и libsteer-wolfssl.so лежат ВНУТРИ пакета
-# steer-core (у них один владелец и один срок жизни с движком), а модули, связанные с ними по
-# DT_NEEDED, получают их зависимостью от steer-core. Системный libwolfssl OpenWrt тут не
-# подходит нарочно: его SONAME несёт хеш опций и меняется с каждым обновлением, а QUIC в нём нет.
+# Библиотек среди зависимостей нет: libsteer.so и libs2p-net.so.1 лежат ВНУТРИ пакета steer-core (у них один
+# владелец и один срок жизни с движком), а плагины получают их зависимостью от steer-core. Криптография и TLS —
+# свои (src/crypt, src/proto/tls), системная криптобиблиотека не нужна.
 pkg_deps() {  # ФАЙЛ_БИНАРНИКА ВИД (core|mod|tun) -> "nftables ip-full ..." через пробел
     case "$2" in
         core) _pd="nftables ip-full conntrack kmod-nft-queue" ;;
@@ -234,8 +234,7 @@ pkg_deps() {  # ФАЙЛ_БИНАРНИКА ВИД (core|mod|tun) -> "nftables i
 
 # ---- зависимости между НАШИМИ пакетами: точная версия --------------------------------
 #
-# Формат событий между движком и модулями, ABI libsteer и раскладка libsteer-wolfssl между
-# выпусками не обещаются, поэтому модуль той же версии, что движок, — не
+# Формат событий между движком и модулями и ABI libsteer между выпусками не обещаются, поэтому модуль той же версии, что движок, — не
 # пожелание, а условие: `steer-vless` зависит от `steer-core (= версия)`. Менеджер пакетов не даст
 # обновить один, оставив другой (apk — `имя=версия`, opkg — `имя (= версия)`). Чужие пакеты
 # (nftables, kmod-…) остаются без версии. Демон дополнительно проверяет версию при запуске модуля
@@ -345,8 +344,8 @@ for spec in $ISAS; do
         continue
     fi
 
-    # Разделяемая раскладка роутера (шаг 4 выпуска 1.10): libsteer-wolfssl.so, libsteer.so, steerd, net1 и
-    # программы плагинов (с 2.1 — и мост tgws, плагин репозитория splify2-extended-plugins). Логика — build/build-libs.sh (одна
+    # Разделяемая раскладка роутера (шаг 4 выпуска 1.10): libsteer.so, steerd, net1 и
+    # программы плагинов. Логика — build/build-libs.sh (одна
     # для этого цикла и для tests/libs-test.sh), списки файлов — build/sources.mk. Статического
     # расширенного бинарника роутера больше нет: его место — steerd + модули на общих библиотеках
     # (статическая сборка расширенной части остаётся у телефона, шаг 6, и у стендов).
@@ -369,8 +368,7 @@ for spec in $ISAS; do
             'sh /src/build/build-libs.sh "$1" "$2" "$3"; rc=$?; rm -rf "$1/obj"; chown -R "$4" "$1"; exit $rc' _ \
             "/src/$libs" "$VERSION" "$REV" "$(id -u):$(id -g)" \
             >"build/$arch-libs.log" 2>"build/$arch-libs.err"; then
-        echo "libsteer $(stat -c %s "$libs"/libsteer.so.*) + net1 $(stat -c %s "$libs/libs2p-net.so.1") + wolfssl $(stat -c %s "$libs"/libsteer-wolfssl.so.*)" \
-             "+ ngtcp2 $(stat -c %s "$libs"/libsteer-ngtcp2.so.*)" \
+        echo "libsteer $(stat -c %s "$libs"/libsteer.so.*) + net1 $(stat -c %s "$libs/libs2p-net.so.1")" \
              "+ steerd $(stat -c %s "$libs/steerd") bytes"
         printf '  %-26s плагины' ""
         for _p in $PLUGS; do printf ' %s %s' "$_p" "$(stat -L -c %s "$libs/plugins/$_p/bin/$_p")"; done
@@ -393,19 +391,16 @@ for spec in $ISAS; do
     #
     #   steer-core         ядро и общая крипта: steerd на общих библиотеках, клиент steer,
     #                      libsteer.so.<версия> (модель, виды), libs2p-net.so.1 (net1: платформа, TLS,
-    #                      QUIC, слой криптографии — общий у ядра и плагинов протоколов, с 2.8 в ядре),
-    #                      libsteer-wolfssl.so.<версия wolfSSL> (наша wolfSSL, QUIC включён заранее,
-    #                      см. build/wolfssl), init-скрипт, обработчик обхода, hotplug, keep.d, семя
+    #                      QUIC, криптография — общие у ядра и плагинов протоколов, с 2.8 в ядре), init-скрипт, обработчик обхода, hotplug, keep.d, семя
     #                      плагинов протоколов. dnsd — подкоманда steerd, своего файла у него нет.
     #
     # Протоколы — плагины (.s2p), пакетов steer-<модуль> нет с 2.1. Их имена steer-core держит в provides
     # (см. ниже), иначе /etc/apk/world роутера, где они когда-то стояли, не сошёлся бы.
     #
-    # Библиотеки лежат в steer-core, отдельных пакетов libsteer и libsteer-wolfssl нет. Довод:
+    # Библиотеки лежат в steer-core, отдельных пакетов библиотек нет. Довод:
     # ядру крипта нужна и без модулей — steerd сам ходит по HTTPS (замер групп, urltls) и
     # по DoH/DoT (dnsd), — а значит, «ядра без TLS» не бывает, и пакеты библиотек были бы лишь
-    # двумя лишними именами, которые надо держать в одной версии с ядром. Цена — 0,6 МБ
-    # библиотек на флеше и в памяти, выигрыш — один набор файлов, ни одной веточки «есть ли TLS»
+    # двумя лишними именами, которые надо держать в одной версии с ядром. Выигрыш — один набор файлов, ни одной веточки «есть ли TLS»
     # и один владелец у каждого файла.
     #
     # МИГРАЦИЯ со старой раскладки (пакеты steer, libsteer, libsteer-wolfssl). steer-core
@@ -419,9 +414,9 @@ for spec in $ISAS; do
     rm -rf "$root"
     mkdir -p "$root/usr/sbin" "$root/usr/lib" "$root/etc/init.d" "$root/etc/steer/lists" \
              "$root/lib/upgrade/keep.d" "$root/etc/hotplug.d/iface"
-    # Обе библиотеки — часть ядра (см. комментарий к раскладке выше): steerd и каждый модуль
+    # Обе библиотеки — часть ядра (см. комментарий к раскладке выше): steerd и каждый плагин
     # находят их по SONAME в /usr/lib.
-    cp "$libs"/libsteer.so.* "$libs"/libsteer-wolfssl.so.* "$libs"/libsteer-ngtcp2.so.* \
+    cp "$libs"/libsteer.so.* \
        "$libs/libs2p-net.so.1" "$root/usr/lib/"
     # Три имени (docs/architecture.md, раздел 4а): steerd — движок целиком, steer — клиент сокета,
     # steer-tools — ссылка на steerd, под этим именем движок отвечает только на инструменты.
@@ -740,8 +735,8 @@ for arch in x86_64 aarch64_generic; do
     warn_report "build/$arch-hub.err"
 done
 
-# Владелец всего, что писал docker (от root): бинарники и архивы wolfSSL в build/, пакеты apk в
-# out/, каталоги, которые контейнер создал сам (build/libs, build/wolfssl-obj). Не от root (GitHub
+# Владелец всего, что писал docker (от root): бинарники и архивы в build/, пакеты apk в
+# out/, каталоги, которые контейнер создал сам (build/libs, build/ext-obj). Не от root (GitHub
 # Actions, сборка руками под своим пользователем) следующая сборка в том же дереве не могла бы их
 # снять или переписать снаружи контейнера, — отдаём пользователю хоста одним проходом в конце.
 if [ "$(id -u)" != 0 ]; then

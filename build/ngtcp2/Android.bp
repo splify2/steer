@@ -62,7 +62,6 @@ filegroup {
         "lib/ngtcp2_version.c",
         "lib/ngtcp2_wf.c",
         "crypto/shared.c",
-        "crypto/wolfssl/wolfssl.c",
     ],
 }
 cc_library_headers {

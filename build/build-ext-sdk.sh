@@ -30,23 +30,20 @@
 # измерен (MIPS), а остальное по-прежнему zig. Решение о том, что выкладывать, остаётся за
 # человеком — здесь только воспроизводимый рецепт.
 #
-# ЧИСЛА ВЫШЕ СНЯТЫ НА mbedtls 3.6.2, которую в выпуске 1.10 сменила wolfSSL (шаг 1;
-# docs/architecture.md, «Криптография»). Рецепт переведён на неё — тот же список файлов и те же
-# опции (build/wolfssl/build.sh и user_settings.h), что у zig, — но НА SDK ЕЩЁ НЕ ПРОГОНЯЛСЯ: на
-# машине, где шёл переезд, SDK OpenWrt нет. Выигрыш gcc над LLVM на MIPS надо перемерить заново —
-# он был свойством кода ChaCha20 в mbedtls, а у wolfSSL этот код другой.
+# ЧИСЛА ВЫШЕ СНЯТЫ НА mbedtls 3.6.2, которой в движке давно нет: криптография теперь своя (src/crypt), и НА SDK
+# рецепт с ней ещё не прогонялся. Выигрыш gcc над LLVM на MIPS надо перемерить заново — он был свойством кода
+# ChaCha20 в mbedtls.
 #
-#     sh build/build-ext-sdk.sh <каталог SDK> <исходники wolfSSL> <router|server> <выход> [версия] [ревизия]
+#     sh build/build-ext-sdk.sh <каталог SDK> <router|server> <выход> [версия] [ревизия]
 #
-# Исходники wolfSSL — той же версии, что в образе: sh build/wolfssl/fetch.sh <каталог> (сверит сумму).
+# QUIC в роли router — при NGTCP2_DIR=<исходники> (sh build/ngtcp2/fetch.sh <каталог>, сверит сумму).
 set -eu
 
 SDK="${1:?нужен каталог распакованного OpenWrt SDK}"
-WSRC="${2:?нужен каталог исходников wolfSSL (sh build/wolfssl/fetch.sh <каталог>)}"
-ROLE="${3:?нужна роль: router или server}"
-OUT="${4:?нужен путь выходного файла}"
-VERSION="${5:-0.0.0}"
-REV="${6:-неизвестна}"
+ROLE="${2:?нужна роль: router или server}"
+OUT="${3:?нужен путь выходного файла}"
+VERSION="${4:-0.0.0}"
+REV="${5:-неизвестна}"
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 TC=$(echo "$SDK"/staging_dir/toolchain-*)
@@ -61,32 +58,24 @@ CC=$(ls "$TC"/bin/*-openwrt-linux-gcc | head -1)
 # (include/target.mk: CPU_CFLAGS_24kc).
 OPT="-O2 -mips32r2 -mtune=24kc -flto"
 
-# wolfSSL — тем же рецептом, что у zig (build/wolfssl/build.sh: список файлов, опции, отказ
-# компиляции файла называется словами «не удалась» — их читает барьер релиза), только компилятор
-# SDK. Архив — в каталоге сборки дерева, с отпечатком: пересобирается, когда меняются опции.
-WLIB="$SRC/build/wolfssl-obj/sdk-$(basename "$TC")/libwolfssl.a"
-CC="$CC" AR="$(ls "$TC"/bin/*-openwrt-linux-gcc-ar | head -1)" \
-    CFLAGS="$OPT -ffunction-sections -fdata-sections" \
-    sh "$SRC/build/wolfssl/build.sh" "$WSRC" "$WLIB" asm
-WCFLAGS=$(cat "$WLIB.cflags")
-
 # Списки файлов — из build/sources.mk, одни на все сборки. До этого здесь жила своя копия,
 # и она отстала от релизной на шесть файлов (hwid, ctl, awg, certverify, tgws, tlsprobe):
 # рецепт не линковался вовсе, а заметить это было нечем.
 export SOURCES_MK="$SRC/build/sources.mk"
 . "$SRC/build/sources.sh"
 NGLIB=
+NGCFLAGS=
 case "$ROLE" in
   router)
     profile=extended_tls
     ng=${NGTCP2_DIR:-/opt/ngtcp2}
     if [ -f "$ng/lib/ngtcp2_brutal.c" ]; then
         profile=extended_quic
-        NGLIB="${WLIB%/*}/libngtcp2.a"
+        NGLIB="$SRC/build/ext-obj/sdk-$(basename "$TC")/libngtcp2.a"
         CC="$CC" AR="$(ls "$TC"/bin/*-openwrt-linux-gcc-ar | head -1)" \
             CFLAGS="$OPT -ffunction-sections -fdata-sections" \
-            sh "$SRC/build/ngtcp2/build.sh" "$ng" "$WSRC" "$NGLIB"
-        WCFLAGS="$WCFLAGS $(cat "$NGLIB.cflags")"
+            sh "$SRC/build/ngtcp2/build.sh" "$ng" "$NGLIB"
+        NGCFLAGS="$(cat "$NGLIB.cflags")"
     fi
     FILES="$(profile_src "$profile" "$SRC/")" && ROLEDEF="$(profile_var PROFILE_DEFS_$profile)" ;;
   server) FILES="$(profile_src server "$SRC/")" && ROLEDEF="$(profile_var PROFILE_DEFS_server)" ;;
@@ -109,9 +98,9 @@ THIRD_DEFS="$(profile_var THIRD_DEFS)"
 # проект носит один файл на несколько выпусков. Числа и оговорки — в docs/xsteer.md.
 # shellcheck disable=SC2086
 "$CC" $OPT -w -static -s -Wl,--gc-sections \
-    $STEER_INC $THIRD_DEFS $WCFLAGS $ROLEDEF \
+    $STEER_INC $THIRD_DEFS $NGCFLAGS $ROLEDEF \
     -DSTEER_VERSION="\"$VERSION\"" -DSTEER_REV="\"$REV\"" \
     -o "$OUT" \
-    $FILES $NGLIB "$WLIB" -lpthread
+    $FILES $NGLIB -lpthread
 
 printf '%s: %s байт\n' "$OUT" "$(stat -c %s "$OUT")"

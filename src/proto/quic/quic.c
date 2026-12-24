@@ -1,7 +1,7 @@
 /* QUIC-соединение движка поверх ngtcp2 — устройство и границы описаны в quic.h.
  *
  * ЧТО ЗДЕСЬ ЖИВЁТ: сокет и адреса, колбэки ngtcp2, очередь отправки потоков и датаграмм, таймер.
- * Чего нет: TLS (qcssl.c, единственное место с типами wolfSSL) и любого протокола поверх QUIC.
+ * Чего нет: TLS (qcssl.c), шифров (qccrypto.c) и любого протокола поверх QUIC.
  *
  * ОТПРАВКА. ngtcp2 не хранит данные потока: он берёт указатель и длину, пишет пакет и просит
  * держать байты, пока их не подтвердят (acked_stream_data_offset). Поэтому у потока свой буфер
@@ -39,9 +39,6 @@
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
-
-/* Старые сборки libsteer-ngtcp2 с тем же SONAME не экспортируют этот аксессор. */
-#pragma weak ngtcp2_conn_get_ccerr2
 
 #include "quic.h"
 #include "qcssl.h"
@@ -203,7 +200,7 @@ struct qc {
     int       early_tried, early_ok;
 };
 
-/* Кэш билетов сессий для 0-RTT: одна запись на сервер. der — сессия wolfSSL (i2d), tp — параметры
+/* Кэш билетов сессий для 0-RTT: одна запись на сервер. der — запись билета (tlsc.h), tp — параметры
  * транспорта сервера, которые ngtcp2 нужны, чтобы открывать потоки до рукопожатия (ngtcp2 без них не
  * знает лимитов). Без билета, разрешающего early data, запись бесполезна и не хранится. Под замком:
  * DoQ-соединения одного процесса открываются из потока резолвера, но контекст общий по определению. */
@@ -302,7 +299,7 @@ static void sess_drop(struct qc_tls *t, const char *key) {
     pthread_mutex_unlock(&t->mu);
 }
 
-/* Пришёл новый билет соединения (колбэк wolfSSL, qcssl.c). Хранится вместе с параметрами транспорта,
+/* Пришёл новый билет соединения (qcssl.c). Хранится вместе с параметрами транспорта,
  * которые ngtcp2 нужны для 0-RTT: снять их можно только с живого соединения, а билет приходит уже
  * после рукопожатия — то есть в этот самый момент. */
 void qc_session_new(void *user, const uint8_t *der, size_t n) {
@@ -952,8 +949,8 @@ static void closed(struct qc *q, int reason, const char *why) {
 }
 
 static void peer_closed(struct qc *q) {
-    if (q->stateless_reset || !ngtcp2_conn_get_ccerr2) {
-        closed(q, QC_CLOSE_PEER, q->stateless_reset ? "stateless reset" : "peer closed");
+    if (q->stateless_reset) {
+        closed(q, QC_CLOSE_PEER, "stateless reset");
         return;
     }
 
@@ -1031,11 +1028,12 @@ static void fail_close(struct qc *q, int err) {
     int reason = QC_CLOSE_ERROR;
     const char *why = q->why ? q->why : ngtcp2_strerror(err);
     /* Отказ TLS — с номером тревоги (RFC 8446, 6): «ERR_CRYPTO» без него не говорит, что случилось —
-     * сертификат (42–48), ALPN (120), версия (70) или что-то ещё. */
-    char wbuf[96];
+     * сертификат (42–48), ALPN (120), версия (70) или что-то ещё; если отказали мы сами, клиент TLS знает и чем. */
+    char wbuf[192];
     if (!q->why && err == NGTCP2_ERR_CRYPTO && q->conn) {
-        snprintf(wbuf, sizeof(wbuf), "%s, TLS alert %u", ngtcp2_strerror(err),
-                 (unsigned)ngtcp2_conn_get_tls_alert(q->conn));
+        const char *tw = qcssl_why(q->ssl);
+        snprintf(wbuf, sizeof(wbuf), "%s, TLS alert %u%s%s", ngtcp2_strerror(err),
+                 (unsigned)ngtcp2_conn_get_tls_alert(q->conn), tw ? ": " : "", tw ? tw : "");
         why = wbuf;
     }
     if (q->why) reason = QC_CLOSE_HANDSHAKE;

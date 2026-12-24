@@ -81,7 +81,7 @@ def setup():
     work.mkdir(mode=0o700); os.chdir(work)
     paths = [source / 'steerd', source / 'plugins/net1/lib/libs2p-net.so.1',
              source / 'plugins/hysteria2/bin/hysteria2']
-    for lib in ('libsteer', 'libsteer-ngtcp2', 'libsteer-wolfssl'):
+    for lib in ('libsteer',):
         matches = sorted(source.glob(lib + '.so.*'))
         require(matches, f'{lib} missing from package (no system-library fallback)')
         paths.extend(matches)

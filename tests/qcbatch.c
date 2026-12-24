@@ -4,7 +4,7 @@
  * вызовов) и tests/run-hy2.sh.
  *
  *     cc -O2 -w -DQC_WITH_SERVER $(make -s print-inc) -Itests -o build/qcbatch tests/qcbatch.c \
- *        src/proto/quic/quic.c src/proto/quic/qcssl.c <ngtcp2.a> <wolfssl.a> -lpthread */
+ *        tests/qcssl_server.c $QUIC_ENGINE_SRC $TLSC_SRC $CRYPTO_SRC <ngtcp2.a> <wolfssl.a> -lpthread   (списки — build/sources.mk) */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>

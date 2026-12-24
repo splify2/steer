@@ -29,7 +29,7 @@ THOST="${THOST:-cachefly.cachefly.net}"
 
 [ -x "$SB" ] || { echo "нет sing-box: $SB (SINGBOX=путь)"; exit 2; }
 [ -x "$BIN" ] || { echo "нет бинарника: $BIN (раскладку build/libs-host собирает make libs-test)"; exit 2; }
-# steerd динамический: libsteer.so и libsteer-wolfssl.so лежат рядом с ним, а не в системных путях.
+# steerd динамический: libsteer.so и libs2p-net.so.1 лежат рядом с ним, а не в системных путях.
 LD_LIBRARY_PATH="$(cd "$(dirname "$BIN")" && pwd)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
 
 NS=steer-reality

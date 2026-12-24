@@ -7,6 +7,8 @@
 #   crdiff32   то же, но 32-битными путями (CR_FORCE32): их в поставке большинство — mips, armv7;
 #   x509diff   цепочки сертификатов против OpenSSL: таблица случаев, случайные цепочки, порча байт;
 #   x509fuzz   разбор испорченных сертификатов и PEM под ASan и UBSan;
+#   tlscmatch  клиент TLS 1.3 (src/proto/tls/tlsc.c, tlstcp.c) против сервера OpenSSL 3.5: рукопожатия, отказы, билеты,
+#              0-RTT, порча байт, поток поверх TCP — под ASan и UBSan;
 #   crkat      контрольные суммы векторов на архитектурах поставки под qemu-user (нужен zig);
 #   ctcheck    ветвления и адреса по секрету — valgrind (нужен он сам).
 # Чего на машине нет, то пропускается вслух. Wycheproof (tests/crypt/wyche.sh) качает векторы и потому отдельно.
@@ -39,6 +41,19 @@ else
     echo "crypt: санитайзеров нет — x509fuzz идёт без них"
     $CC -O2 $W -Isrc/crypt -Itests -o "$D/x509fuzz" tests/crypt/x509fuzz.c src/crypt/cr_*.c
     "$D/x509fuzz" 200000
+fi
+# Серверу QUIC у OpenSSL нужны колбэки 3.5 (SSL_set_quic_tls_cbs) и подмена getrandom и часов при компоновке.
+T="tests/crypt/tlscmatch.c src/proto/tls/tlsc.c src/proto/tls/tlstcp.c src/proto/tls/tlsroots.c src/crypt/cr_*.c"
+TL="-Wl,--wrap=getrandom,--wrap=clock_gettime -lssl -lcrypto -lpthread"
+printf '#include <openssl/ssl.h>\nint main(void){return SSL_set_quic_tls_cbs(0,0,0);}\n' > "$D/probe.c"
+# shellcheck disable=SC2086
+if ! $CC -o "$D/probe" "$D/probe.c" -Wl,--wrap=getrandom -lssl -lcrypto >/dev/null 2>&1; then
+    echo "crypt: OpenSSL 3.5 с QUIC (или -Wl,--wrap) нет — tlscmatch ПРОПУЩЕН"
+elif $CC $SAN $W -Isrc/crypt -Isrc/proto/tls -o "$D/tlscmatch" $T $TL 2>/dev/null; then
+    "$D/tlscmatch" "$N"
+else
+    $CC -O2 $W -Isrc/crypt -Isrc/proto/tls -o "$D/tlscmatch" $T $TL
+    "$D/tlscmatch" "$N"
 fi
 BUILD="$B" sh tests/crypt/crkat.sh
 BUILD="$B" sh tests/crypt/ctcheck.sh

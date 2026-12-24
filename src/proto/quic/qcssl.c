@@ -1,342 +1,194 @@
-/* TLS 1.3 для QUIC поверх wolfSSL — см. qcssl.h (зачем отдельный файл и почему void *). */
+/* TLS 1.3 для QUIC — договор в qcssl.h. Здесь только стыковка: tlsc отдаёт сообщения и секреты, ngtcp2 возит их
+ * в кадрах CRYPTO и ставит ключи уровней. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <stdio.h>
-#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
-#include <arpa/inet.h>
-
-#include <wolfssl/ssl.h>
-#include <wolfssl/quic.h>
-#include <wolfssl/wolfcrypt/sha256.h>
-#ifndef STEER_XS_TCP_ONLY
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_wolfssl.h>
-
-#include "qcssl.h"
-#endif
-#include "tlsstream.h"
+#include "shared.h"
 #include "certverify.h"
-
-/* Потолок размера файла корней — то же рассуждение, что у certverify.c (roots_load): путь может
- * оказаться /dev/zero, и «прочесть всё» не должно значить «съесть память роутера». ca-bundle весит
- * около 200 КБ. */
-#define QCSSL_ROOTS_MAX (1024 * 1024)
-
-static unsigned char *read_file(const char *path, size_t *n) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    /* У обычного файла известен размер. Лишний байт обнаружит рост
-     * между fstat и чтением. Для потока действует прежний потолок. */
-    struct stat st;
-    size_t size = QCSSL_ROOTS_MAX;
-    int known = !fstat(fileno(f), &st) && S_ISREG(st.st_mode) && st.st_size > 0;
-    if (known) {
-        if (st.st_size > QCSSL_ROOTS_MAX) { fclose(f); return NULL; }
-        size = (size_t)st.st_size;
-    }
-    unsigned char *buf = malloc(size + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, size + 1, f);
-    int failed = ferror(f);
-    if (fclose(f) || failed || !got || got > size || (known && got != size)) {
-        free(buf);
-        return NULL;
-    }
-    *n = got;
-    return buf;
-}
-
-#ifndef STEER_XS_TCP_ONLY
-void *qcssl_ctx_client(int insecure, const uint8_t *ca_pem, size_t ca_pem_n, const char *ca_file) {
-    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_client_method());
-    if (!ctx) return NULL;
-    /* Версии, билеты сессии и кодовая точка параметров транспорта выставляет ngtcp2. */
-    if (ngtcp2_crypto_wolfssl_configure_client_context(ctx) != 0) goto fail;
-    if (insecure) {
-        wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, NULL);
-        return ctx;
-    }
-    unsigned char *own = NULL;
-    if (!ca_pem) {
-        size_t n = 0;
-        own = read_file(ca_file && ca_file[0] ? ca_file : CERTV_DEFAULT_ROOTS, &n);
-        if (!own) goto fail;              /* нет хранилища корней: проверить нечем — отказ, а не «без проверки» */
-        ca_pem = own;
-        ca_pem_n = n;
-    }
-    int rc = wolfSSL_CTX_load_verify_buffer(ctx, ca_pem, (long)ca_pem_n, WOLFSSL_FILETYPE_PEM);
-    free(own);
-    if (rc != WOLFSSL_SUCCESS) goto fail;
-    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_PEER, NULL);
-    return ctx;
-fail:
-    wolfSSL_CTX_free(ctx);
-    return NULL;
-}
-
+#include "qccrypto.h"
+#include "qcssl.h"
+#include "tlsc.h"
+#include "tlsroots.h"
 #ifdef QC_WITH_SERVER
-void *qcssl_ctx_server(const uint8_t *cert_der, size_t cert_n, const uint8_t *key_der, size_t key_n) {
-    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
-    if (!ctx) return NULL;
-    if (ngtcp2_crypto_wolfssl_configure_server_context(ctx) != 0 ||
-        wolfSSL_CTX_use_certificate_buffer(ctx, cert_der, (long)cert_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS ||
-        wolfSSL_CTX_use_PrivateKey_buffer(ctx, key_der, (long)key_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS) {
-        wolfSSL_CTX_free(ctx);
-        return NULL;
-    }
-    return ctx;
-}
+#include "qcssl_server.h"
 #endif
 
-/* Новый билет: DER-запись сессии — обёртке (qc_session_new). Возврат 0: сессию колбэк себе не забирает,
- * wolfSSL освободит её сам. Соединение находится по прикладным данным — там conn_ref (qcssl_new). */
-static int on_new_session(WOLFSSL *ssl, WOLFSSL_SESSION *sess) {
-    ngtcp2_crypto_conn_ref *ref = wolfSSL_get_app_data(ssl);
-    if (!ref || !ref->user_data) return 0;
-    int n = wolfSSL_i2d_SSL_SESSION(sess, NULL);
-    if (n <= 0 || n > 8192) return 0;                  /* билет DoQ — сотни байт; больше — не наш случай */
-    unsigned char *buf = malloc((size_t)n), *p = buf;
-    if (!buf) return 0;
-    if (wolfSSL_i2d_SSL_SESSION(sess, &p) == n) qc_session_new(ref->user_data, buf, (size_t)n);
-    free(buf);
-    return 0;
-}
-
-void qcssl_ctx_sessions(void *ctx) {
-    wolfSSL_CTX_UseSessionTicket(ctx);
-    wolfSSL_CTX_sess_set_new_cb(ctx, on_new_session);
-}
-
-int qcssl_set_session(void *ssl, const uint8_t *der, size_t n) {
-    const unsigned char *p = der;
-    WOLFSSL_SESSION *s = wolfSSL_d2i_SSL_SESSION(NULL, &p, (long)n);
-    if (!s) return -1;
-    int ok = wolfSSL_set_session(ssl, s) == WOLFSSL_SUCCESS;
-    int early = ok && wolfSSL_SESSION_get_max_early_data(s) != 0;
-    wolfSSL_SESSION_free(s);
-    if (!ok) return -1;
-    if (early) wolfSSL_set_quic_early_data_enabled(ssl, 1);
-    return early ? 1 : 0;
-}
-
-int qcssl_early_accepted(void *ssl) {
-    return wolfSSL_get_early_data_status(ssl) == WOLFSSL_EARLY_DATA_ACCEPTED;
-}
-
-void qcssl_ctx_free(void *ctx) {
-    if (ctx) wolfSSL_CTX_free(ctx);
-}
-
+struct qcssl_ctx {
+#ifdef QC_WITH_SERVER
+    const struct qcssl_server *server;          /* первым полем: по нему узнаётся контекст стенда */
 #endif
-void *qcssl_new(void *ctx, void *conn_ref, const char *sni, const char *alpn, int server, int verify_name) {
-    WOLFSSL *ssl = wolfSSL_new(ctx);
-    if (!ssl) return NULL;
-    wolfSSL_set_app_data(ssl, conn_ref);
-    if (server) wolfSSL_set_accept_state(ssl); else wolfSSL_set_connect_state(ssl);
-    if (alpn && alpn[0]) {
-        /* Несовпадение ALPN — отказ рукопожатия (как у настоящих серверов), а не «ну ладно». */
-        if (wolfSSL_UseALPN(ssl, (char *)alpn, (unsigned)strlen(alpn), WOLFSSL_ALPN_FAILED_ON_MISMATCH) != WOLFSSL_SUCCESS)
-            goto fail;
-    }
-    if (!server && sni && sni[0]) {
-        /* Адрес вместо имени (sni=31.76.69.65 у узлов Xray с сертификатом на IP): SNI не уходит
-         * вовсе — RFC 6066 запрещает в нём адрес, так же поступают Go и Xray, — а сертификат
-         * сверяется с SAN IP. Прежде адрес шёл в SNI и в проверку ДОМЕННОГО имени, wolfSSL
-         * отказывал, и соединение не открывалось ещё до первого пакета («QUIC не открылся (-4)»). */
-        unsigned char ip[16];
-        if (inet_pton(AF_INET, sni, ip) == 1 || inet_pton(AF_INET6, sni, ip) == 1) {
-            if (verify_name && wolfSSL_check_ip_address(ssl, sni) != WOLFSSL_SUCCESS)
-                goto fail;
-        } else {
-            if (wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, sni, (unsigned short)strlen(sni)) != WOLFSSL_SUCCESS)
-                goto fail;
-            if (verify_name && wolfSSL_check_domain_name(ssl, sni) != WOLFSSL_SUCCESS)
-                goto fail;
-        }
-    }
-    return ssl;
-fail:
-    wolfSSL_free(ssl);
-    return NULL;
-}
-
-#ifndef STEER_XS_TCP_ONLY
-int qcssl_peer_sha256(void *ssl, uint8_t out[32]) {
-    WOLFSSL_X509 *x = wolfSSL_get_peer_certificate(ssl);
-    if (!x) return -1;
-    int len = 0;
-    const unsigned char *der = wolfSSL_X509_get_der(x, &len);
-    int rc = -1;
-    if (der && len > 0 && wc_Sha256Hash(der, (word32)len, out) == 0) rc = 0;
-    wolfSSL_X509_free(x);
-    return rc;
-}
-
-int qcssl_peer_der(void *ssl, uint8_t *out, size_t cap) {
-    WOLFSSL_X509 *x = wolfSSL_get_peer_certificate(ssl);
-    if (!x) return -1;
-    int len = 0;
-    const unsigned char *der = wolfSSL_X509_get_der(x, &len);
-    int rc = -1;
-    if (der && len > 0 && (size_t)len <= cap) { memcpy(out, der, (size_t)len); rc = len; }
-    wolfSSL_X509_free(x);
-    return rc;
-}
-
-int qcssl_ctx_client_cert(void *ctx, const uint8_t *cert, size_t cert_n, const uint8_t *key, size_t key_n) {
-    if (wolfSSL_CTX_use_certificate_buffer(ctx, cert, (long)cert_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS ||
-        wolfSSL_CTX_use_PrivateKey_buffer(ctx, key, (long)key_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
-        return -1;
-    return 0;
-}
-
-void qcssl_free(void *ssl) {
-    if (ssl) wolfSSL_free(ssl);
-}
-
-#endif
-
-/* Сетевой TLS для потока xsteer. Тот же разбор SAN и доверие ровно
- * одному корню, что у QUIC. Все обращения к сессии из одного потока. */
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <pthread.h>
-#include <sys/socket.h>
-#include <time.h>
-#include <unistd.h>
-
-struct tcp_tls {
-    WOLFSSL *ssl;
-    int net, app;
+    struct cr_roots *roots;                     /* NULL — insecure */
+    unsigned char *cert;
+    size_t cert_n;
+    unsigned char key[32], tickets;
 };
+struct qcssl {
+#ifdef QC_WITH_SERVER
+    const struct qcssl_server *server;
+#endif
+    struct tlsc *t;
+    ngtcp2_crypto_conn_ref *ref;
+};
+#ifdef QC_WITH_SERVER
+#define SERVER(p) ((p) ? *(const struct qcssl_server *const *)(p) : NULL)
+#endif
 
-static int tls_recv(WOLFSSL *ssl, char *buf, int n, void *io) {
-    (void)ssl;
-    int rc;
-    do rc = recv(*(int *)io, buf, n, MSG_DONTWAIT); while (rc < 0 && errno == EINTR);
-    if (!rc) return WOLFSSL_CBIO_ERR_CONN_CLOSE;
-    if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return WOLFSSL_CBIO_ERR_WANT_READ;
-    return rc < 0 ? WOLFSSL_CBIO_ERR_GENERAL : rc;
-}
-static int tls_send(WOLFSSL *ssl, char *buf, int n, void *io) {
-    (void)ssl;
-    int rc;
-    do rc = send(*(int *)io, buf, n, MSG_DONTWAIT|MSG_NOSIGNAL); while (rc < 0 && errno == EINTR);
-    if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return WOLFSSL_CBIO_ERR_WANT_WRITE;
-    return rc < 0 ? WOLFSSL_CBIO_ERR_GENERAL : rc;
-}
-static short tls_wait(WOLFSSL *ssl, int rc) {
-    int e = wolfSSL_get_error(ssl, rc);
-    return e == WOLFSSL_ERROR_WANT_READ ? POLLIN : e == WOLFSSL_ERROR_WANT_WRITE ? POLLOUT : 0;
-}
-static void tls_done(struct tcp_tls *t) {
-    if (t->ssl) wolfSSL_free(t->ssl);
-    close(t->net);
-    if (t->app >= 0) close(t->app);
-    free(t);
-}
-static void *tls_copy(void *arg) {
-    struct tcp_tls *t = arg;
-    unsigned char up[16384], down[16384];
-    int un=0, dn=0, off=0;
-    short read_wait=POLLIN, write_wait=POLLOUT;
-    for (;;) {
-        struct pollfd f[2] = {
-            { .fd=t->net, .events=(dn ? 0 : read_wait) | (un ? write_wait : 0) },
-            { .fd=t->app, .events=(un ? 0 : POLLIN) | (dn ? POLLOUT : 0) }
-        };
-        int pending = !dn && wolfSSL_pending(t->ssl);
-        if (poll(f,2,pending ? 0 : -1)<0) {
-            if (errno==EINTR) continue;
-            break;
-        }
-        if ((f[0].revents|f[1].revents)&(POLLERR|POLLNVAL)) break;
-        if (!un && (f[1].revents & (POLLIN|POLLHUP))) {
-            do un=recv(t->app,up,sizeof up,0); while (un<0 && errno==EINTR);
-            if (un<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) un=0;
-            else if (un<=0) break;
-            else f[0].revents|=POLLOUT; /* первая попытка на неблокирующем fd */
-        }
-        if (un && (f[0].revents & write_wait)) {
-            int rc=wolfSSL_write(t->ssl,up,un);
-            if (rc>0) {
-                un-=rc;
-                if (un) memmove(up,up+rc,un);
-                write_wait=POLLOUT;
-            } else if (!(write_wait=tls_wait(t->ssl,rc))) break;
-        }
-        if (!dn && (pending || (f[0].revents & (read_wait|POLLHUP)))) {
-            int rc=wolfSSL_read(t->ssl,down,sizeof down);
-            if (rc>0) { dn=rc; off=0; read_wait=POLLIN; f[1].revents|=POLLOUT; }
-            else if (!(read_wait=tls_wait(t->ssl,rc))) break;
-        }
-        if (dn && (f[1].revents & POLLOUT)) {
-            int rc;
-            do rc=send(t->app,down+off,dn,MSG_NOSIGNAL); while (rc<0 && errno==EINTR);
-            if (rc<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) rc=0;
-            else if (rc<=0) break;
-            dn-=rc;
-            off+=rc;
-        }
-        if (f[1].revents&POLLHUP) break;
-    }
-    tls_done(t);
+void *qcssl_ctx_client(int insecure, const uint8_t *ca_pem, size_t ca_pem_n, const char *ca_file) {
+    struct qcssl_ctx *c = calloc(1, sizeof *c);
+    if (!c || insecure) return c;
+    c->roots = ca_pem ? cr_roots_pem(ca_pem, ca_pem_n) : tls_roots_file(ca_file);
+    if (c->roots) return c;                     /* нет корней: проверить нечем — отказ, а не «без проверки» */
+    free(c);
     return NULL;
 }
-static long long tls_msec(void) {
-    struct timespec tv;
-    clock_gettime(CLOCK_MONOTONIC,&tv);
-    return (long long)tv.tv_sec*1000 + tv.tv_nsec/1000000;
+void qcssl_ctx_free(void *ctx) {
+    struct qcssl_ctx *c = ctx;
+    if (!c) return;
+#ifdef QC_WITH_SERVER
+    if (c->server) { c->server->ctx_free(ctx); return; }
+#endif
+    cr_roots_free(c->roots);
+    free(c->cert);
+    cr_wipe(c, sizeof *c);
+    free(c);
 }
-int qcssl_tcp(int fd, const char *name, const char *alpn, const char *pem, const char *file) {
-    struct tcp_tls *t=calloc(1,sizeof *t);
-    if (!t) { close(fd); return -1; }
-    t->net=fd;
-    t->app=-1;
-    WOLFSSL_CTX *ctx=wolfSSL_CTX_new(wolfTLSv1_3_client_method());
-    if (!ctx || !name || !*name || !alpn || !*alpn) goto fail;
-    wolfSSL_CTX_SetIORecv(ctx,tls_recv);
-    wolfSSL_CTX_SetIOSend(ctx,tls_send);
-    wolfSSL_CTX_set_verify(ctx,WOLFSSL_VERIFY_PEER,NULL);
-    size_t size = pem ? strlen(pem) : 0;
-    unsigned char *roots = pem ? NULL : read_file(file && *file ? file : CERTV_DEFAULT_ROOTS, &size);
-    int trusted = (pem || roots) && wolfSSL_CTX_load_verify_buffer(ctx,
-        pem ? (const unsigned char *)pem : roots, (long)size, WOLFSSL_FILETYPE_PEM)==WOLFSSL_SUCCESS;
-    free(roots);
-    if (!trusted) goto fail;
-    t->ssl=qcssl_new(ctx,NULL,name,alpn,0,1);
-    if (!t->ssl) goto fail;
-    wolfSSL_SetIOReadCtx(t->ssl,&t->net);
-    wolfSSL_SetIOWriteCtx(t->ssl,&t->net);
-    long long end=tls_msec()+5000;
-    int rc;
-    while ((rc=wolfSSL_connect(t->ssl))!=WOLFSSL_SUCCESS) {
-        struct pollfd f={.fd=fd,.events=tls_wait(t->ssl,rc)};
-        long long remain=end-tls_msec();
-        if (!f.events || remain<=0) goto fail;
-        int ready=poll(&f,1,(int)remain);
-        if (ready<0 && errno==EINTR) continue;
-        if (ready<=0) goto fail;
+void qcssl_ctx_sessions(void *ctx) { ((struct qcssl_ctx *)ctx)->tickets = 1; }
+
+/* Закрытый ключ из ECPrivateKey (RFC 5915): SEQUENCE { INTEGER 1, OCTET STRING, … }. */
+static int sec1_key(const uint8_t *d, size_t n, unsigned char out[32]) {
+    if (n < 7 + 32 || d[0] != 0x30 || d[1] & 0x80 || d[1] != n - 2 || memcmp(d + 2, "\2\1\1\4\x20", 5)) return -1;
+    unsigned char pub[65];
+    memcpy(out, d + 7, 32);
+    return cr_ec_public(CR_P256, out, pub);     /* скаляр в [1, n) */
+}
+int qcssl_ctx_client_cert(void *ctx, const uint8_t *cert, size_t cert_n, const uint8_t *key, size_t key_n) {
+    struct qcssl_ctx *c = ctx;
+    struct cr_key k;
+    if (cr_x509_key(&k, cert, cert_n) || k.type != CR_KEY_EC || k.curve != CR_P256 || sec1_key(key, key_n, c->key)) return -1;
+    unsigned char *p = malloc(cert_n);
+    if (!p) return -1;
+    memcpy(p, cert, cert_n);
+    free(c->cert);
+    c->cert = p;
+    c->cert_n = cert_n;
+    return 0;
+}
+
+/* ---- tlsc → ngtcp2 -------------------------------------------------------------------------------- */
+
+static ngtcp2_encryption_level level_of(enum tlsc_level l) {
+    return l == TLSC_INITIAL ? NGTCP2_ENCRYPTION_LEVEL_INITIAL : l == TLSC_EARLY ? NGTCP2_ENCRYPTION_LEVEL_0RTT :
+           l == TLSC_HANDSHAKE ? NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE : NGTCP2_ENCRYPTION_LEVEL_1RTT;
+}
+static int on_secret(void *user, enum tlsc_level level, int tx, const unsigned char *secret, size_t n) {
+    struct qcssl *s = user;
+    ngtcp2_conn *conn = s->ref->get_conn(s->ref);
+    return (tx ? ngtcp2_crypto_derive_and_install_tx_key : ngtcp2_crypto_derive_and_install_rx_key)(
+        conn, NULL, NULL, NULL, level_of(level), secret, n);
+}
+static int on_send(void *user, enum tlsc_level level, const unsigned char *msg, size_t n) {
+    struct qcssl *s = user;
+    ngtcp2_conn *conn = s->ref->get_conn(s->ref);
+    const int rv = ngtcp2_conn_submit_crypto_data(conn, level_of(level), msg, n);
+    if (rv) ngtcp2_conn_set_tls_error(conn, rv);
+    return rv;
+}
+static void on_ticket(void *user, const unsigned char *rec, size_t n) {
+    struct qcssl *s = user;
+    if (s->ref->user_data) qc_session_new(s->ref->user_data, rec, n);
+}
+static const struct tlsc_ops OPS = { on_secret, on_send, on_ticket };
+
+/* ---- соединение ---------------------------------------------------------------------------------- */
+
+void *qcssl_new(void *ctx, void *conn_ref, const char *sni, const char *alpn, int server, int verify_name) {
+    const struct qcssl_ctx *c = ctx;
+#ifdef QC_WITH_SERVER
+    if (c->server) return c->server->open(ctx, conn_ref, alpn);
+#endif
+    if (server || (c->roots && !verify_name)) return NULL;
+    struct qcssl *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    const struct tlsc_conf cf = { .roots = c->roots, .host = sni, .alpn = alpn, .cert = c->cert, .cert_n = c->cert_n,
+                                  .key = c->key, .quic = 1, .tickets = c->tickets };
+    s->ref = conn_ref;
+    if (!(s->t = tlsc_new(&cf, &OPS, s))) { free(s); return NULL; }
+    return s;
+}
+void qcssl_free(void *ssl) {
+    struct qcssl *s = ssl;
+    if (!s) return;
+#ifdef QC_WITH_SERVER
+    if (s->server) { s->server->free(ssl); return; }
+#endif
+    tlsc_free(s->t);
+    free(s);
+}
+int qcssl_peer_sha256(void *ssl, uint8_t out[32]) { return tlsc_peer_sha256(((struct qcssl *)ssl)->t, out); }
+int qcssl_peer_der(void *ssl, uint8_t *out, size_t cap) {
+    size_t n;
+    const unsigned char *der = tlsc_peer_cert(((struct qcssl *)ssl)->t, &n);
+    if (!der || n > cap) return -1;
+    memcpy(out, der, n);
+    return (int)n;
+}
+const char *qcssl_why(void *ssl) {
+#ifdef QC_WITH_SERVER
+    if (SERVER(ssl)) return NULL;
+#endif
+    return ssl ? tlsc_why(((struct qcssl *)ssl)->t) : NULL;
+}
+int qcssl_set_session(void *ssl, const uint8_t *rec, size_t n) { return tlsc_resume(((struct qcssl *)ssl)->t, rec, n); }
+int qcssl_early_accepted(void *ssl) { return tlsc_early_accepted(((struct qcssl *)ssl)->t); }
+
+/* ---- ngtcp2 → tlsc -------------------------------------------------------------------------------- */
+
+int ngtcp2_crypto_read_write_crypto_data(ngtcp2_conn *conn, ngtcp2_encryption_level level, const uint8_t *d, size_t n) {
+    struct qcssl *s = ngtcp2_conn_get_tls_native_handle2(conn);
+#ifdef QC_WITH_SERVER
+    if (s->server) return s->server->crypto_data(s, conn, level, d, n);
+#endif
+    const int done = tlsc_done(s->t);
+    const enum tlsc_level l = level == NGTCP2_ENCRYPTION_LEVEL_INITIAL ? TLSC_INITIAL :
+                              level == NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE ? TLSC_HANDSHAKE : TLSC_APP;
+    if (tlsc_started(s->t) ? tlsc_input(s->t, l, d, n) : tlsc_start(s->t)) {
+        ngtcp2_conn_set_tls_alert(conn, tlsc_alert(s->t));
+        return -1;
     }
-    char *proto=NULL;
-    unsigned short len=0;
-    if (wolfSSL_ALPN_GetProtocol(t->ssl,&proto,&len)!=WOLFSSL_SUCCESS ||
-        len!=strlen(alpn) || memcmp(proto,alpn,len)) goto fail;
-    int pair[2];
-    if (socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair)) goto fail;
-    t->app=pair[1];
-    pthread_t thread;
-    if (pthread_create(&thread,NULL,tls_copy,t)) { close(pair[0]); goto fail; }
-    pthread_detach(thread);
-    wolfSSL_CTX_free(ctx);
-    return pair[0];
-fail:
-    if (ctx) wolfSSL_CTX_free(ctx);
-    tls_done(t);
-    return -1;
+    if (!done && tlsc_done(s->t)) ngtcp2_conn_tls_handshake_completed(conn);
+    return 0;
+}
+
+static unsigned suite_of(struct qcssl *s) {
+#ifdef QC_WITH_SERVER
+    if (s->server) return s->server->suite(s);
+#endif
+    return tlsc_suite(s->t);
+}
+ngtcp2_crypto_ctx *ngtcp2_crypto_ctx_tls(ngtcp2_crypto_ctx *ctx, void *tls) { return qccrypto_suite(ctx, suite_of(tls)); }
+ngtcp2_crypto_ctx *ngtcp2_crypto_ctx_tls_early(ngtcp2_crypto_ctx *ctx, void *tls) { return qccrypto_suite(ctx, suite_of(tls)); }
+
+int ngtcp2_crypto_set_remote_transport_params(ngtcp2_conn *conn, void *tls) {
+    struct qcssl *s = tls;
+    const uint8_t *p;
+    size_t n;
+#ifdef QC_WITH_SERVER
+    if (s->server) p = s->server->peer_transport(s, &n);
+    else
+#endif
+    p = tlsc_peer_transport(s->t, &n);
+    const int rv = ngtcp2_conn_decode_and_set_remote_transport_params(conn, p, n);
+    if (rv) ngtcp2_conn_set_tls_error(conn, rv);
+    return rv ? -1 : 0;
+}
+int ngtcp2_crypto_set_local_transport_params(void *tls, const uint8_t *p, size_t n) {
+    struct qcssl *s = tls;
+#ifdef QC_WITH_SERVER
+    if (s->server) return s->server->set_transport(s, p, n);
+#endif
+    return tlsc_set_transport(s->t, p, n);
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Сквозной стенд hysteria2: клиент steer-hysteria2 против НАСТОЯЩЕГО сервера apernet/hysteria
 # (образ tobyxdd/hysteria:v2, бинарник берётся из него) — то есть независимой реализации
-# протокола на quic-go. Этот же прогон — сверка нашей обёртки QUIC (ngtcp2 + wolfSSL + Brutal)
+# протокола на quic-go. Этот же прогон — сверка нашей обёртки QUIC (ngtcp2 + свой TLS и шифры + Brutal)
 # с quic-go: рукопожатие, ALPN h3, датаграммы RFC 9221, потоки, окна, Brutal, Salamander.
 #
 # Что проверяется:

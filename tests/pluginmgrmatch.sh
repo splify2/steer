@@ -1,6 +1,6 @@
 #!/bin/sh
 # Менеджер плагинов (`steer plugin …`, src/pluginmgr; plugin-sdk: s2p.md, index.md) на настоящих архивах,
-# индексах и ключах, собранных инструментом s2p из plugin-sdk, и настоящей подписи Ed25519 (wolfSSL).
+# индексах и ключах, собранных инструментом s2p из plugin-sdk, и настоящей подписи Ed25519.
 #
 # Репозиторий раздаёт локальный python http.server; каталоги менеджера — во временном месте
 # (STEER_PLUGIN_DIR, _ETC, _KEYS, _SEED, _RUN, _TMP, _KEEPD), архитектура — STEER_PLUGIN_ARCH, место на
@@ -14,8 +14,7 @@
 # plugin-* сокета, событие plugin подписчику и plugin-reload.
 #
 #   sh tests/pluginmgrmatch.sh [steerd с менеджером]
-# Без аргумента — собирает его сам (профиль extended + PLUGMGR_SRC + wolfSSL из $BUILD/wolfssl-host, как
-# tests/ext-test.sh). Нет wolfSSL, s2p или python3 — громкий пропуск.
+# Без аргумента — собирает его сам (профиль extended + PLUGMGR_SRC). Нет s2p или python3 — громкий пропуск.
 set -u
 BUILD=${BUILD:-build}
 CC=${CC:-cc}
@@ -34,19 +33,16 @@ S2P="$(cd "$(dirname "$S2P")" && pwd)/$(basename "$S2P")"
 BIN="${1:-${PMSTEERD:-}}"
 if [ -z "$BIN" ]; then
     CCTAG=$(printf '%s' "$CC" | tr -c 'a-zA-Z0-9' '_')
-    WLIB="$BUILD/wolfssl-host/libwolfssl-$CCTAG.a"
-    [ -f "$WLIB" ] || { echo "pluginmgrmatch: нет $WLIB (make ext-test собирает его) — ПРОПУСК"; exit 0; }
     . build/sources.sh
     INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) $(profile_var THIRD_DEFS)"
-    WCF=$(cat "$WLIB.cflags")
     # shellcheck disable=SC2086
-    CC="$CC" sh build/crypt.sh "$BUILD/wolfssl-host/scrypto-pm-$CCTAG.a" -O2 -g -w || exit 1
+    CC="$CC" sh build/crypt.sh "$BUILD/scrypto-pm-$CCTAG.a" -O2 -g -w || exit 1
     SRC="$(for f in $(profile_src extended) $(profile_var PLUGMGR_SRC); do
         case " $(profile_var CRYPTO_SRC) " in *" $f "*) ;; *) printf '%s ' "$f" ;; esac; done)"
     echo "pluginmgrmatch: собираю steerd с менеджером плагинов..."
     # shellcheck disable=SC2086
-    $CC -O1 -g -w $INC -DSTEER_VERSION='"2.1.0"' -o "$BUILD/steerd-pm" $SRC "$BUILD/wolfssl-host/scrypto-pm-$CCTAG.a" \
-        "$WLIB" -lpthread || exit 1
+    $CC -O1 -g -w $INC -DSTEER_VERSION='"2.1.0"' -o "$BUILD/steerd-pm" $SRC "$BUILD/scrypto-pm-$CCTAG.a" \
+        -lpthread || exit 1
     BIN="$BUILD/steerd-pm"
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"

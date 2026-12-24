@@ -1,10 +1,8 @@
 #!/bin/sh
-# Списки экспорта разделяемых библиотек (шаг 4 выпуска 1.10): что libsteer.so отдаёт steerd и
-# модулям, а libsteer-wolfssl.so и libsteer-ngtcp2.so (2.1.4) — libsteer, net1 и мосту tgws.
+# Списки экспорта разделяемых библиотек (шаг 4 выпуска 1.10): что libsteer.so отдаёт steerd, а
+# libs2p-net.so.1 — плагинам протоколов и ядру.
 #
-#     sh build/libs-exports.sh gen     переписать build/libsteer.map, build/wolfssl/libsteer-wolfssl.map,
-#                                      build/ngtcp2/libsteer-ngtcp2.map и build/net1/libs2p-net.map (экспорт
-#                                      плагина net1)
+#     sh build/libs-exports.sh gen     переписать build/libsteer.map и build/net1/libs2p-net.map (с exports.lst)
 #     sh build/libs-exports.sh check   сверить файлы с кодом (выход 1 — расходятся)
 #
 # ЗАЧЕМ СПИСКИ, А НЕ «ВСЁ ВИДИМОЕ». Без version-script библиотека отдаёт наружу каждый глобальный
@@ -19,9 +17,8 @@
 # СИМВОЛЫ НЕ ЗАВИСЯТ ОТ АРХИТЕКТУРЫ, поэтому считаются один раз на хосте (nm образа сборщика нет:
 # там только zig) и лежат в дереве; кросс-сборка (build/build-libs.sh) их только читает.
 #
-# Нужны исходники wolfSSL (слой scrypto.c включает её заголовки): STEER_WOLFSSL или
-# $BUILD/wolfssl-host/src, и исходники ngtcp2 с патчем (обёртка QUIC): STEER_NGTCP2 или
-# $BUILD/ngtcp2-host/src (их кладёт tests/ext-test.sh).
+# Нужны исходники ngtcp2 с патчем (заголовки — обёртке QUIC): STEER_NGTCP2 или $BUILD/ngtcp2-host/src (их
+# кладёт tests/ext-test.sh).
 set -eu
 # sort и comm — в одном порядке байтов, иначе в UTF-8-локали comm отказывает «не отсортирован».
 export LC_ALL=C
@@ -31,22 +28,17 @@ CC="${CC:-cc}"
 . build/sources.sh
 STEER_INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done)"
 THIRD_DEFS="$(profile_var THIRD_DEFS)"
-WSRC="${STEER_WOLFSSL:-$BUILD/wolfssl-host/src}"
-[ -f "$WSRC/wolfssl/wolfcrypt/settings.h" ] || {
-    echo "libs-exports: нет исходников wolfSSL ($WSRC) — STEER_WOLFSSL=/путь" >&2; exit 2; }
 NSRC="${STEER_NGTCP2:-$BUILD/ngtcp2-host/src}"
 [ -f "$NSRC/lib/includes/ngtcp2/ngtcp2.h" ] || {
     echo "libs-exports: нет исходников ngtcp2 ($NSRC) — STEER_NGTCP2=/путь (build/ngtcp2/fetch.sh)" >&2; exit 2; }
 W="$BUILD/libs-exports"
 rm -rf "$W"
 mkdir -p "$W/lib" "$W/app"
-F="-O0 -w -fPIC -DSTEER_LIBSTEER -DWOLFSSL_USER_SETTINGS -Ibuild/wolfssl -I$WSRC $STEER_INC $THIRD_DEFS"
+F="-O0 -w -fPIC -DSTEER_LIBSTEER $STEER_INC $THIRD_DEFS"
 QUIC_ALL="$(profile_var QUIC_SRC)"
 QUIC_STAND="$(profile_var QUIC_STAND_SRC)"
-# ngtcp2 нужна ради двух вещей: заголовков (обёртка QUIC и стенд-потребитель) и списка функций
-# wolfSSL, которые зовёт её криптобэкенд (crypto/wolfssl) — libsteer-wolfssl обязана их отдавать.
-# Архив собирается тем же рецептом, что и в build-libs.sh, но без оптимизаций: нужны только символы.
-CC="$CC" AR="${AR:-ar}" CFLAGS="-O0 -w -fPIC" sh build/ngtcp2/build.sh "$NSRC" "$WSRC" "$W/libngtcp2.a"
+# Ключи заголовков ngtcp2 даёт её рецепт — вместе с архивом; сам архив здесь не нужен.
+CC="$CC" AR="${AR:-ar}" CFLAGS="-O0 -w -fPIC" sh build/ngtcp2/build.sh "$NSRC" "$W/libngtcp2.a"
 NGCFLAGS="$(cat "$W/libngtcp2.a.cflags")"
 comp() {  # ДЕЛО КАТАЛОГ ФАЙЛЫ…
     d="$1"; shift
@@ -101,14 +93,6 @@ for f in $(profile_var NET1_QUIC_SRC); do
 done
 for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done | tr ' ' '\n' | sort -u | grep -v '^$' > "$W/plug.lst"
 comp "$W/plug" $(cat "$W/plug.lst")
-# wolfSSL, нужная net1 (с 2.8 слой примитивов и обёртка QUIC ядра — тоже в ней): обёртка QUIC (qcssl.c) и криптобэкенд ngtcp2. Из
-# архива берутся все члены, а не достижимые: сборщик выбросит лишнее, а список экспорта от этого
-# зависеть не должен (nm на образе сборщика нет — список считается здесь, один на все архитектуры).
-{
-    nm -u "$W/net1/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
-    nm -u "$W/libngtcp2.a"
-} | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}' | sort -u > "$W/wneed"
-
 nm -g --defined-only "$W"/net1/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/n1defs"
 nm -u "$W"/plug/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1undef"
 # С 2.8 net1 берёт и само ядро — libsteer и steerd (общий код у ядра только в net1). Их нужды, которых нет у
@@ -126,21 +110,11 @@ fi
     grep -v '^s2p_' | sort -u > "$W/n1need"
 comm -12 "$W/n1defs" "$W/n1coreundef" | grep -v '^s2p_' | comm -23 - "$W/n1need" > "$W/n1core"
 
-# ---- libsteer-ngtcp2.so -----------------------------------------------------------------------
-# Что берут из ngtcp2 обёртки QUIC libsteer и net1 (исходник один, но net1 собирает свой набор NET1_QUIC_SRC).
-# net1 и tgws зовут из wolfSSL то же, что слой libsteer (тот же scrypto.c и qcssl.c), — wneed выше их покрывает.
-nm -g --defined-only "$W/libngtcp2.a" 2>/dev/null | awk 'NF==3 && $2 != "U" {print $3}' | sort -u > "$W/ngdefs"
-for f in $QUIC_ALL $(profile_var NET1_QUIC_SRC); do
-    o="$W/lib/$(echo "$f" | tr / _).o"
-    [ -f "$o" ] || o="$W/net1/$(echo "$f" | tr / _).o"
-    nm -u "$o"
-done | awk '$1=="U" || $1=="w" {print $2}' | sort -u | comm -12 "$W/ngdefs" - > "$W/ngneed"
-
 emit_net1() {
     echo "/* Экспорт libs2p-net.so.1 (плагин net1) — ЭТОТ ФАЙЛ ПОРОЖДАЕТ build/libs-exports.sh (gen), руками"
     echo " * не правится. Имена исходников стека, которые берут плагины протоколов ($(profile_var PLUGINS_NET1 | sed 's/ /, /g')),"
     echo " * с приставкой s2p_; из той же карты сборка порождает заголовок переименования (src/net1/s2pnet.h)."
-    echo " * Остальное, вместе с wolfSSL и ngtcp2, скрыто. Удалить или изменить имя — major net1. */"
+    echo " * Остальное, вместе с криптографией и ngtcp2, скрыто. Удалить или изменить имя — major net1. */"
     echo "LIBS2P_NET_1 {"
     echo "  global:"
     echo "    s2p_net_abi;"
@@ -167,48 +141,21 @@ emit_libsteer() {
     echo "    *;"
     echo "};"
 }
-emit_wolfssl() {
-    echo "/* Экспорт libsteer-wolfssl.so — ЭТОТ ФАЙЛ ПОРОЖДАЕТ build/libs-exports.sh (gen), руками не правится."
-    echo " * Символы wolfSSL, которые зовут обёртка QUIC src/proto/quic/qcssl.c и криптобэкенд ngtcp2"
-    echo " * (crypto/wolfssl). Остальное скрыто: наружу торчит не библиотека, а нужное. Новое имя — минор оси steer-crypto, убранное — её мажор (crypto.lst). */"
-    echo "{"
-    echo "  global:"
-    sed 's/$/;/; s/^/    /' "$W/wneed"
-    echo "  local:"
-    echo "    *;"
-    echo "};"
-}
-emit_ngtcp2() {
-    echo "/* Экспорт libsteer-ngtcp2.so (ngtcp2 с криптобэкендом wolfSSL, build/build-libs.sh) — ЭТОТ ФАЙЛ ПОРОЖДАЕТ"
-    echo " * build/libs-exports.sh (gen), руками не правится. То, что зовёт обёртка QUIC src/proto/quic в libsteer.so и"
-    echo " * в net1. Новое имя — минор оси steer-crypto, убранное — её мажор (build/wolfssl/crypto.lst). */"
-    echo "LIBSTEER_NGTCP2 {"
-    echo "  global:"
-    sed 's/$/;/; s/^/    /' "$W/ngneed"
-    echo "  local:"
-    echo "    *;"
-    echo "};"
-}
 emit_libsteer > "$W/libsteer.map"
-emit_ngtcp2 > "$W/libsteer-ngtcp2.map"
-emit_wolfssl > "$W/libsteer-wolfssl.map"
 emit_net1 > "$W/libs2p-net.map"
 sed -n '/^LIBS2P_NET_1 {/,/^};/s/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$W/libs2p-net.map" | sort -u > "$W/exports.lst"
 
 case "$MODE" in
 gen)
     cp "$W/libsteer.map" build/libsteer.map
-    cp "$W/libsteer-wolfssl.map" build/wolfssl/libsteer-wolfssl.map
-    cp "$W/libsteer-ngtcp2.map" build/ngtcp2/libsteer-ngtcp2.map
     mkdir -p build/net1
     cp "$W/libs2p-net.map" build/net1/libs2p-net.map
     cp "$W/exports.lst" build/net1/exports.lst
-    echo "libs-exports: libsteer.map — $(wc -l < "$W/need") символов, libsteer-wolfssl.map — $(wc -l < "$W/wneed"), libsteer-ngtcp2.map — $(wc -l < "$W/ngneed"), libs2p-net.map — $(($(wc -l < "$W/n1need") + 1)) и ядру $(wc -l < "$W/n1core")"
+    echo "libs-exports: libsteer.map — $(wc -l < "$W/need") символов, libs2p-net.map — $(($(wc -l < "$W/n1need") + 1)) и ядру $(wc -l < "$W/n1core")"
     ;;
 check)
     bad=0
-    for pair in libsteer.map:build/libsteer.map libsteer-wolfssl.map:build/wolfssl/libsteer-wolfssl.map \
-                libsteer-ngtcp2.map:build/ngtcp2/libsteer-ngtcp2.map libs2p-net.map:build/net1/libs2p-net.map \
+    for pair in libsteer.map:build/libsteer.map libs2p-net.map:build/net1/libs2p-net.map \
                 exports.lst:build/net1/exports.lst; do
         gen="$W/${pair%%:*}"; have="${pair#*:}"
         if ! diff -u "$have" "$gen" > "$W/diff" 2>&1; then

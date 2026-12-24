@@ -29,7 +29,7 @@
 # WireGuard за сервером VLESS (fake-vless.py --udp-relay пересылает UDP по адресу из запроса);
 # без wg или модуля wireguard эта часть пропускается вслух.
 #
-# Движок — расширенная сборка с wolfSSL (build/build-ext.sh) и src/kinds/awg.c, статикой musl (glibc не даёт потокам
+# Движок — расширенная сборка (build/build-ext.sh) и src/kinds/awg.c, статикой musl (glibc не даёт потокам
 # туннеля стек в 128 КБ при их __thread-буферах — pthread_create отвечает EINVAL). Для
 # Android-сборки на обычном Linux: -DSTEER_DEFAULT_PLATFORM=android и каталоги в /tmp (-DSTEER_TMP_DIR,
 # -DSTEER_STATE_DIR, -DSTEER_ETC_DIR, как в шапке local49.sh) плюс -DSTEER_TUN_DEV='"/dev/net/tun"'.
@@ -45,7 +45,7 @@ cd "$(dirname "$0")/.."
 MODE="${1:-router}"
 BIN="${STEER:-./build/libs-host/steerd}"
 [ -x "$BIN" ] || { echo "нет бинарника: $BIN (раскладку build/libs-host собирает make libs-test)"; exit 2; }
-# steerd динамический: libsteer.so и libsteer-wolfssl.so лежат рядом с ним, а не в системных путях.
+# steerd динамический: libsteer.so и libs2p-net.so.1 лежат рядом с ним, а не в системных путях.
 LD_LIBRARY_PATH="$(cd "$(dirname "$BIN")" && pwd)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 MB=4

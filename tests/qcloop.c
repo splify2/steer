@@ -21,7 +21,7 @@
  * Нужны wolfSSL и ngtcp2 — поэтому стенд собирает tests/ext-test.sh, а не `make test`.
  *
  *     cc -O2 -w -DQC_WITH_SERVER $(make -s print-inc) -Itests -o build/qcloop tests/qcloop.c \
- *        src/proto/quic/quic.c src/proto/quic/qcssl.c <ngtcp2.a> <wolfssl.a> -lpthread
+ *        tests/qcssl_server.c $QUIC_ENGINE_SRC $TLSC_SRC $CRYPTO_SRC <ngtcp2.a> <wolfssl.a> -lpthread   (списки — build/sources.mk)
  */
 #define _GNU_SOURCE
 #include <errno.h>
