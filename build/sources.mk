@@ -24,7 +24,7 @@
 # Каталоги слоёв (docs/architecture.md). Заголовки подключаются по имени (`#include "spec.h"`)
 # из любого слоя, поэтому каждая сборка получает -I на все каталоги сразу; имена заголовков
 # в дереве уникальны, и стенд tests/buildmatch.sh за этим следит.
-CORE_DIRS := src/lib src/model src/platform src/compile src/daemon src/kinds src/cli src/dnsd src/tools
+CORE_DIRS := src/lib src/crypt src/model src/platform src/compile src/daemon src/kinds src/cli src/dnsd src/tools
 # Файлы профилей (src/profile, profile.h): profile.c — умолчания, в каждой сборке (с платформой,
 # PLATFORM_SRC); остальные — по одному на профиль, у base своего файла нет. Отдельно от ядра и
 # от расширенной части, потому что файл профиля не входит ни в одну сборку, кроме своей.
@@ -169,15 +169,17 @@ LIBSTEER_BASE_SRC := src/lib/run.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_S
                      $(LIBSTEER_OWN_SRC) src/lib/awgconf.c src/lib/awgparams.c
 CORE_SRC := $(DAEMON_SRC) $(LIBSTEER_BASE_SRC)
 
-# Слой криптографических примитивов (src/lib/scrypto.h, docs/architecture.md, «Криптография»):
-# единственный файл движка, который видит wolfSSL. Лежит в src/lib, потому
-# что это кирпич библиотеки (в 1.10 он уходит в libsteer.so вместе с TLS и стеком), но в профиль
-# base не входит: базовому движку криптография не нужна, и библиотеки в его сборке нет. Поэтому
-# отдельной переменной — как KINDS_EXT_SRC, у которых тот же расклад: каталог ядра, профили
-# полного пакета (tests/buildmatch.sh сверяет каталоги ядра с base вместе с обеими). Собирается
-# с опциями wolfSSL (-DWOLFSSL_USER_SETTINGS, -I на build/wolfssl и исходники библиотеки) —
-# остальным файлам движка они ничего не значат.
-CRYPTO_SRC := src/lib/scrypto.c
+# Криптография движка (docs/architecture.md, «Криптография») — своя, без сторонней библиотеки: src/crypt —
+# примитивы (cr.h), подписи и разбор X.509 (cr_x509.h), src/lib/scrypto.c — слой, который видят протоколы
+# (scrypto.h). Каталоги — ядра, а в профиль base файлы не входят: базовому движку криптография не нужна.
+# Поэтому отдельной переменной (tests/buildmatch.sh сверяет каталоги ядра с base вместе с ней). Ключей сборки
+# у файлов нет: ускорение под процессор включается атрибутами функций и выбирается при запуске (cr_cpu.c).
+# Списка два — по цене такта: через CRYPTO_HOT_SRC идёт каждый байт (или рукопожатие, где -Os заметен:
+# P-256 и ML-KEM на aarch64 — в полтора раза), остальному -Os ничего не стоит.
+CRYPTO_HOT_SRC := src/lib/scrypto.c src/crypt/cr_cpu.c src/crypt/cr_mp.c src/crypt/cr_aes.c src/crypt/cr_ghash.c \
+                  src/crypt/cr_chacha.c src/crypt/cr_sha2.c src/crypt/cr_keccak.c src/crypt/cr_ecdsa.c src/crypt/cr_mlkem.c
+CRYPTO_COLD_SRC := src/crypt/cr_sha1.c src/crypt/cr_25519.c src/crypt/cr_rsa.c src/crypt/cr_mldsa.c src/crypt/cr_x509.c
+CRYPTO_SRC := $(CRYPTO_HOT_SRC) $(CRYPTO_COLD_SRC)
 
 # Общее для обеих ролей: формат кадра, конфигурация, маршрутизация, рукопожатие, соединение
 # и то, на чём они стоят (TLS-записи, примитивы Reality, TUN). Расходиться на проводе этим
@@ -406,8 +408,8 @@ PLUGINS_EXTENDED :=
 # данных), QUIC, стек TUN и пул, транспорты, данные протоколов (дайлеры и провод), обфускатор, резолвер (каждый
 # запрос DNS: src/dnsd, индекс доменов, наборы nft). Холодный — компилятор спеки, модель, YAML и JSON, команды,
 # виды, менеджер плагинов, подписки и разбор ссылок, сторож, doctor и diag: там размер важнее тактов.
-# Рукопожатие (certverify.c, ech.c, roots.c) — холодное: оно раз на соединение, а время в нём — подписи wolfSSL.
-HOT_SRC := $(AWG_WIRE_SRC) $(CRYPTO_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) \
+# Рукопожатие (certverify.c, ech.c, roots.c) — холодное: оно раз на соединение, а время в нём — подписи (CRYPTO_HOT_SRC).
+HOT_SRC := $(AWG_WIRE_SRC) $(CRYPTO_HOT_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) \
            src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/reality.c src/proto/tls/h2.c \
            src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/vless/vldial.c \
            src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2wire.c \

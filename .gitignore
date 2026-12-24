@@ -34,6 +34,7 @@ build/loopfairmatch
 build/httpsget
 build/sigmatch
 build/tarmatch
+build/xsrnoisematch
 build/tarmatch-real
 build/dcmatch
 build/rtxmatch
@@ -124,6 +125,9 @@ build/crypto-vec
 build/bx-*
 # wolfSSL стендов расширенной части (tests/ext-test.sh): исходники и архив под хост
 build/wolfssl-host/
+# Стенды своей криптографии (tests/crypt/run.sh, refdiff.sh).
+build/crypt/
+build/refdiff/
 build/ngtcp2-host/
 # Стенды QUIC (tests/ext-test.sh): собираются рядом, в дерево не входят.
 build/qcbench

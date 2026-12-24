@@ -1,9 +1,7 @@
 /* Encrypted Client Hello, клиентская половина — см. ech.h (что это, что здесь, чего нет).
  *
- * Свой HPKE, а не wolfCrypt HPKE: режим base с DHKEM(X25519) — это два HKDF и один AEAD, и всё нужное уже
- * лежит в слое примитивов (scrypto.h: X25519, HKDF-SHA256, AES-128-GCM, ChaCha20-Poly1305). Включать ради
- * ста строк HAVE_HPKE в поставляемую wolfSSL значило бы менять раскладку библиотеки и её размер для всех
- * пакетов; своя реализация сверена с Go crypto/hpke (tests/echmatch.sh) и с настоящим сервером ECH
+ * HPKE в режиме base с DHKEM(X25519) — это два HKDF и один AEAD, и всё нужное лежит в слое примитивов
+ * (scrypto.h: X25519, HKDF-SHA256, AES-128-GCM, ChaCha20-Poly1305); реализация сверена с Go crypto/hpke (tests/echmatch.sh) и с настоящим сервером ECH
  * (Xray-core на crypto/tls Go) — оба расшифровывают то, что она запечатывает. */
 #define _GNU_SOURCE
 #include <stdio.h>

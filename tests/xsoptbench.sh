@@ -11,7 +11,7 @@ cc=${CC:-cc}
 "$cc" -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections $(make -s print-inc) \
     -o "$out/xsbench" tests/xsbench.c src/proto/xsteer/xswire.c \
     src/proto/tls/reality.c src/proto/tls/certverify.c \
-    "$build/wolfssl-host/scrypto-cc.o" "$build/wolfssl-host/libwolfssl-cc.a" -lpthread -lm
+    "$build/wolfssl-host/scrypto-cc.a" "$build/wolfssl-host/libwolfssl-cc.a" -lpthread -lm
 "$cc" -O2 -Isrc/proto/xsteer tests/xsqosbench.c src/proto/xsteer/xsqos.c -lpthread -o "$out/qbench"
 cd "${XSTEER_GO:-../xsteer-go}"
 go test -c ./wire -o "$out/wire"

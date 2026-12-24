@@ -16,8 +16,7 @@
 # только рецепт. Файлы на выходе называются по SONAME, а не по «libсteer.so»: у libsteer версия
 # движка (ABI между версиями не обещается, и бинарник, слинкованный с чужой версией, должен не
 # запуститься с понятной ошибкой загрузчика, а не молча взять несовместимую), у libsteer-wolfssl —
-# версия wolfSSL (пакет обновляется отдельно, а совместимость раскладки при этом сторожит сверка
-# размеров при загрузке — build/wolfssl/abi.c).
+# версия wolfSSL (пакет обновляется отдельно).
 #
 # ИНТЕРПРЕТАТОР. У статического бинарника загрузчика нет, у динамического он вшит по абсолютному
 # пути, и умолчание zig для musl — путь без поправок на мягкую плавающую точку и разные ABI ARM,
@@ -119,12 +118,9 @@ env CC="$CC" AR="$AR" CFLAGS="-O2 -fPIC -ffunction-sections -fdata-sections $NOU
     sh build/wolfssl/build.sh "$WOLFSSL_DIR" "$WLIB" asm
 WCFLAGS="$(cat "$WLIB.cflags")"
 
-# shellcheck disable=SC2086
-$CC -O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections $NOUNW -Wall -Wextra \
-    -Isrc/lib $WCFLAGS -c build/wolfssl/abi.c -o "$OBJ/abi.o"
-# Экспортируется из библиотеки ровно то, что зовёт слой src/lib/scrypto.c (и отпечаток сборки):
+# Экспортируется из библиотеки ровно то, что зовут qcssl.c и криптобэкенд ngtcp2:
 # список лежит в дереве (build/wolfssl/libsteer-wolfssl.map), а `sh build/libs-exports.sh check`
-# сверяет его с неопределёнными символами объекта слоя. Забытый символ ловит и сама сборка:
+# сверяет его с неопределёнными символами их объектов. Забытый символ ловит и сама сборка:
 # libsteer.so не слинкуется (-z defs). Список — файлом, а не вычисляется здесь, потому что nm в
 # образе сборщика нет (там только zig), а состав символов от архитектуры не зависит.
 WMAP="build/wolfssl/libsteer-wolfssl.map"
@@ -212,13 +208,12 @@ if [ -n "${ZIG:-}" ]; then
     done
 fi
 
-CRYPTO="$(profile_var CRYPTO_SRC)"
 QUIC_ALL="$(profile_var QUIC_SRC)"
 QUIC_SSL="$(profile_var QUIC_SSL_SRC)"
 LIB_PROFILE=PROFILE_libsteer; LIB_MAP=build/libsteer.map
 LIB_SRC=""
 for f in $(profile_var "$LIB_PROFILE"); do
-    case " $CRYPTO $QUIC_ALL " in *" $f "*) ;; *) LIB_SRC="$LIB_SRC $f" ;; esac
+    case " $QUIC_ALL " in *" $f "*) ;; *) LIB_SRC="$LIB_SRC $f" ;; esac
 done
 # shellcheck disable=SC2086
 compile "$LIBF" "$OBJ/lib" $LIB_SRC
@@ -253,7 +248,7 @@ WSO="$OUT/libsteer-wolfssl.so.$WVER"
 # компоновка архива не вытянула бы ни одного члена; --gc-sections потом выбрасывает все секции,
 # недостижимые от экспортов.
 # shellcheck disable=SC2086
-$CC -shared -o "$WSO" "$OBJ/abi.o" $MEMOPS -Wl,--whole-archive "$WLIB" -Wl,--no-whole-archive \
+$CC -shared -o "$WSO" $MEMOPS -Wl,--whole-archive "$WLIB" -Wl,--no-whole-archive \
     -Wl,-soname,"libsteer-wolfssl.so.$WVER" -Wl,--version-script="$WMAP" -Wl,--gc-sections \
     $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
 
@@ -278,8 +273,7 @@ mkdir -p "$OUT/plugins/net1/lib" "$OBJ/net1"
 # net1 нет. Видимость задаёт карта (local: *). wolfSSL и ngtcp2 с 2.1.4 — не копией внутри, а общие
 # библиотеки ядра (libsteer-wolfssl.so, libsteer-ngtcp2.so, DT_NEEDED): net1 их имён не экспортирует и
 # не переименовывает — в процессе steerd это те же самые библиотеки, что у libsteer. Какая сборка ядра
-# годится, net1 объявляет осью compat.steer-crypto (plugins/net1/plugin.json, build/wolfssl/crypto.lst);
-# SC_ABI_NET1 — строка отказа сверки размеров (scrypto.c, sc_abi_check) называет net1.
+# годится, net1 объявляет осью compat.steer-crypto (plugins/net1/plugin.json, build/wolfssl/crypto.lst).
 # -Wno-address: src/lib/sockmark.h спрашивает слабую `plat` (стенды без платформы), а под
 # переименованием это уже сильная s2p_plat — проверка верна, но gcc предупреждает о ней.
 # TLS — модель по умолчанию (global-dynamic), а НЕ initial-exec, как у libsteer: net1 грузят не
@@ -294,12 +288,10 @@ N1F="-Wno-address $NOUNW -fPIC -fno-semantic-interposition -ffunction-sections -
      -Wall -Wextra -include $OBJ/steer_version.h -include $N1H $STEER_INC $THIRD_DEFS"
 N1_PLAIN=""
 for f in $(profile_var PROFILE_net1); do
-    case " $CRYPTO $QUIC_ALL " in *" $f "*) ;; *) N1_PLAIN="$N1_PLAIN $f" ;; esac
+    case " $QUIC_ALL " in *" $f "*) ;; *) N1_PLAIN="$N1_PLAIN $f" ;; esac
 done
 # shellcheck disable=SC2086
 compile "$N1F" "$OBJ/net1" $N1_PLAIN
-# shellcheck disable=SC2086
-$CC $(optf "$CRYPTO") $N1F $WCFLAGS -c "$CRYPTO" -o "$OBJ/net1/$(echo "$CRYPTO" | tr / _).o"
 for f in $(profile_var NET1_QUIC_SRC); do
     case " $QUIC_SSL " in *" $f "*) _wc="$WCFLAGS" ;; *) _wc="" ;; esac
     # shellcheck disable=SC2086
@@ -401,18 +393,10 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
         mkdir -p "$_od" "$_pd"
         if [ "$_net" = 1 ]; then _pf="$APPF -DSTEER_NET1_PLUGIN_$_n"; else _pf="$APPF"; fi
         _ps=""
-        for f in $(profile_var "PROFILE_plug_$_n"); do
-            [ "$_net" = tls ] && [ "$f" = "$CRYPTO" ] && continue
-            _ps="$_ps $f"
-        done
+        for f in $(profile_var "PROFILE_plug_$_n"); do _ps="$_ps $f"; done
         # shellcheck disable=SC2086
         compile "$_pf" "$_od" $_ps
-        if [ "$_net" = tls ]; then
-            # shellcheck disable=SC2086
-            $CC $(optf "$CRYPTO") $_pf $WCFLAGS -c "$CRYPTO" -o "$_od/$(echo "$CRYPTO" | tr / _).o"
-            # shellcheck disable=SC2086
-            link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$WSO" $_ldi $RPL -Wl,--gc-sections -Wl,--as-needed
-        elif [ "$_net" = 1 ]; then
+        if [ "$_net" = 1 ]; then
             # shellcheck disable=SC2086
             link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$N1SO" '-Wl,-rpath,$ORIGIN/../../net1/lib' $_ldi $RPL \
                 -Wl,--gc-sections -Wl,--as-needed
@@ -438,11 +422,9 @@ if [ -n "${STEER_EXT_STATIC:-}" ] && [ -n "${STEER_EXT_APPS:-}" ]; then
     _xod="$OBJ/ext-tls"
     mkdir -p "$_xod"
     _xs=""
-    for f in $(profile_var EXT_TLS_SRC); do [ "$f" = "$CRYPTO" ] || _xs="$_xs $f"; done
+    for f in $(profile_var EXT_TLS_SRC); do _xs="$_xs $f"; done
     # shellcheck disable=SC2086
     compile "-O2 $APPF" "$_xod" $_xs
-    # shellcheck disable=SC2086
-    $CC -O2 $APPF $WCFLAGS -c "$CRYPTO" -o "$_xod/$(echo "$CRYPTO" | tr / _).o"
 fi
 for _ea in ${STEER_EXT_APPS:-}; do
     _en="${_ea%%:*}"; _ed="${_ea#*:}"
@@ -452,7 +434,7 @@ for _ea in ${STEER_EXT_APPS:-}; do
     compile "-O2 $APPF -I$_ed" "$_eod" $(ls "$_ed"/*.c)
     if [ -n "${STEER_EXT_STATIC:-}" ]; then
         # shellcheck disable=SC2086
-        $CC -o "$OUT/$_en" "$_eod"/*.o "$_xod"/*.o "$WLIB" $_eldi -Wl,--gc-sections -s $LIBS
+        $CC -o "$OUT/$_en" "$_eod"/*.o "$_xod"/*.o $_eldi -Wl,--gc-sections -s $LIBS
         continue
     fi
     # shellcheck disable=SC2086

@@ -289,11 +289,9 @@ $(BUILD)/hwidsum: tests/hwidsum.c src/tools/hwid.c src/tools/hwid.h src/lib/json
 # даже когда ext не компилировался вовсе — так в main пролез 654e4e6. -fsyntax-only ловит
 # ровно тот класс ошибок (несуществующее имя, снесённое объявление). Заглушки заголовков
 # библиотеки больше не нужны: протоколы видят только src/lib/scrypto.h, где её типов нет.
-# Сам scrypto.c — единственный файл, который включает заголовки wolfSSL, — отсюда исключён:
-# в `make test` библиотеки нет по построению, а компилирует его ext-test вместе с ней.
 # Компоновку по-прежнему проверяет build.sh.
 ext-syntax:
-	@for f in $(filter-out $(CRYPTO_SRC),$(EXT_ALL_SRC)); do \
+	@for f in $(EXT_ALL_SRC); do \
 		$(CC) $(CFLAGS) -fsyntax-only $$f || exit 1; \
 	done
 	@echo "ext-syntax: расширенная часть компилируется"
@@ -1272,7 +1270,7 @@ hy2-interop-local-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
 	$(CC) $(CFLAGS) $$(cat "$(NGTCP2_LIBRARY).cflags" "$(WOLFSSL_LIBRARY).cflags") \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections -o "$(BUILD)/hy2-audit/hy2local" \
 	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) src/proto/quic/quic.c src/proto/quic/qcssl.c \
-	    src/lib/scrypto.c $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
+	    $(CRYPTO_SRC) $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
 	python3 -B tests/hy2local.py "$(BUILD)/hy2-audit/hy2local" "$(HY2_SERVER)" "$(SING_BOX)"
 
 .PHONY: dns-pending-test

@@ -53,8 +53,8 @@ with tempfile.TemporaryDirectory(prefix="steer-cert-prepared-") as directory:
     openssl("x509", "-in", work / "expired.pem", "-outform", "DER", "-out", work / "expired.der")
     (work / "content").write_bytes(b" " * 64 + b"TLS 1.3, server CertificateVerify\0" + hashlib.sha256(b"transcript").digest())
     openssl("dgst", "-sha256", "-sign", work / "leaf.key", "-out", work / "verify.sig", work / "content")
-    run(cc + base + san + flags + ["-Wno-switch", "-c", "src/lib/scrypto.c", "-o", str(work / "crypto.o")])
-    run(cc + base + san + ["tests/certpreparedmatch.c", "src/proto/tls/certverify.c", str(work / "crypto.o"),
+    run(["sh", "build/crypt.sh", str(work / "crypto.a"), *base, *san])
+    run(cc + base + san + ["tests/certpreparedmatch.c", "src/proto/tls/certverify.c", str(work / "crypto.a"),
                          str(library), "-Wl,-wrap,fopen", "-pthread", "-lm", "-o", str(work / "test")])
     env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1", UBSAN_OPTIONS="halt_on_error=1", TSAN_OPTIONS="halt_on_error=1")
     run([str(work / "test"), str(work / "root.pem"), str(work / "wrong.pem"),

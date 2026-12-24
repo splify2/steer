@@ -20,7 +20,7 @@
  *
  *     cc -O2 -w $(make -s print-inc) -o build/xsepochmatch tests/xsepochmatch.c \
  *        src/proto/xsteer/xsepoch.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
- *        src/proto/tls/reality.c src/proto/tls/h2.c build/wolfssl-host/scrypto-cc.o \
+ *        src/proto/tls/reality.c src/proto/tls/h2.c build/wolfssl-host/scrypto-cc.a \
  *        build/wolfssl-host/libwolfssl-cc.a -lpthread
  */
 #include <stdio.h>

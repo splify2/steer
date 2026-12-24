@@ -67,12 +67,12 @@ if [ "${DOH3UP_INNER:-}" != 1 ]; then
         WCF=$(cat "$WLIB.cflags")
         NGC=$(cat "$NGLIB.cflags")
         # shellcheck disable=SC2086
-        $CC -O2 -g -w $INC $WCF -c src/lib/scrypto.c -o "$BUILD/doh3up/scrypto.o" || skip "scrypto не собрался"
+        CC="$CC" sh build/crypt.sh "$BUILD/doh3up/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
         # shellcheck disable=SC2086
         $CC -O2 -g -w $INC $NGC $WCF -DSTEER_VERSION='"doh3up"' -o "$BUILD/doh3up/steer" $(profile_var CORE_SRC) \
             src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
             src/proto/tls/h2.c src/proto/tls/roots.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/qcdoq.c \
-            "$BUILD/doh3up/scrypto.o" "$NGLIB" "$WLIB" -lpthread -lm || skip "движок с QUIC не собрался"
+            "$BUILD/doh3up/scrypto.a" "$NGLIB" "$WLIB" -lpthread -lm || skip "движок с QUIC не собрался"
         BIN="$BUILD/doh3up/steer"
     fi
     DOH3UP_INNER=1 DOH3UP_BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")" DOH3UP_PROXY="$PROXY" \

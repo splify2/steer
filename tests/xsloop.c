@@ -17,7 +17,7 @@
  *     cc -O2 -w $(make -s print-inc) -o build/xsloop tests/xsloop.c \
  *        src/proto/xsteer/xshake.c src/proto/tls/chello.c src/proto/xsteer/xswire.c src/proto/tls/reality.c \
  *        src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c \
- *        build/wolfssl-host/scrypto-cc.o build/wolfssl-host/libwolfssl-cc.a -lpthread
+ *        build/wolfssl-host/scrypto-cc.a build/wolfssl-host/libwolfssl-cc.a -lpthread
  */
 #include <stdio.h>
 #include <string.h>

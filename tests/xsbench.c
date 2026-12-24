@@ -31,7 +31,7 @@
  * (build/wolfssl-host), либо под цель рецептом build/bench.sh:
  *     cc -O2 -w $(make -s print-inc) -o build/xsbench tests/xsbench.c src/proto/xsteer/xswire.c \
  *        src/proto/tls/reality.c src/proto/tls/certverify.c \
- *        build/wolfssl-host/scrypto-cc.o build/wolfssl-host/libwolfssl-cc.a -lpthread
+ *        build/wolfssl-host/scrypto-cc.a build/wolfssl-host/libwolfssl-cc.a -lpthread
  *     ./build/xsbench [размер_нагрузки] [секунд_на_замер] [потоков]
  */
 #define _GNU_SOURCE

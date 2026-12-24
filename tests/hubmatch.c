@@ -21,7 +21,7 @@
  * без библиотеки стенд не компонуется. Поэтому в make test стенд не входит; собирает и
  * прогоняет его tests/ext-test.sh (make ext-test). Список исходников живёт там, а не здесь:
  * модель и виды выхода он берёт из манифеста сборки (build/sources.mk), и копия списка в этой
- * шапке отставала бы от него молча. Криптография — build/wolfssl-host/scrypto-cc.o и
+ * шапке отставала бы от него молча. Криптография — build/wolfssl-host/scrypto-cc.a и
  * build/wolfssl-host/libwolfssl-cc.a, которые ext-test.sh собирает перед стендами.
  */
 #define _GNU_SOURCE

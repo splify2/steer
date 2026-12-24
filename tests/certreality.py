@@ -23,9 +23,9 @@ def run(command, **kwargs):
     return subprocess.run(command, cwd=root, check=True, timeout=90, **kwargs)
 with tempfile.TemporaryDirectory(prefix="steer-reality-cv-") as directory:
     work = Path(directory)
-    run(cc + base + san + flags + ["-Wno-switch", "-c", "src/lib/scrypto.c", "-o", str(work / "crypto.o")])
+    run(["sh", "build/crypt.sh", str(work / "crypto.a"), *base, *san])
     run(cc + base + san + flags + ["-c", "tests/certgen.c", "-o", str(work / "certgen.o")])
-    run(cc + base + san + ["tests/certrealitymatch.c", "src/proto/tls/certverify.c", str(work / "crypto.o"),
+    run(cc + base + san + ["tests/certrealitymatch.c", "src/proto/tls/certverify.c", str(work / "crypto.a"),
         str(work / "certgen.o"), str(library), "-pthread", "-lm", "-o", str(work / "test")])
     run([str(work / "test")], env=dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1",
                                      UBSAN_OPTIONS="halt_on_error=1", TSAN_OPTIONS="halt_on_error=1"))

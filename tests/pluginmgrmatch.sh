@@ -40,12 +40,12 @@ if [ -z "$BIN" ]; then
     INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) $(profile_var THIRD_DEFS)"
     WCF=$(cat "$WLIB.cflags")
     # shellcheck disable=SC2086
-    $CC -O2 -g -w $INC $WCF -c src/lib/scrypto.c -o "$BUILD/wolfssl-host/scrypto-pm-$CCTAG.o" || exit 1
+    CC="$CC" sh build/crypt.sh "$BUILD/wolfssl-host/scrypto-pm-$CCTAG.a" -O2 -g -w || exit 1
     SRC="$(for f in $(profile_src extended) $(profile_var PLUGMGR_SRC); do
-        [ "$f" = "$(profile_var CRYPTO_SRC)" ] || printf '%s ' "$f"; done)"
+        case " $(profile_var CRYPTO_SRC) " in *" $f "*) ;; *) printf '%s ' "$f" ;; esac; done)"
     echo "pluginmgrmatch: собираю steerd с менеджером плагинов..."
     # shellcheck disable=SC2086
-    $CC -O1 -g -w $INC -DSTEER_VERSION='"2.1.0"' -o "$BUILD/steerd-pm" $SRC "$BUILD/wolfssl-host/scrypto-pm-$CCTAG.o" \
+    $CC -O1 -g -w $INC -DSTEER_VERSION='"2.1.0"' -o "$BUILD/steerd-pm" $SRC "$BUILD/wolfssl-host/scrypto-pm-$CCTAG.a" \
         "$WLIB" -lpthread || exit 1
     BIN="$BUILD/steerd-pm"
 fi

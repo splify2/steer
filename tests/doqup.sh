@@ -90,12 +90,12 @@ if [ "${DOQUP_INNER:-}" != 1 ]; then
     WCF=$(cat "$WLIB.cflags")
     NGC=$(cat "$NGLIB.cflags")
     # shellcheck disable=SC2086
-    $CC -O2 -g -w $INC $WCF -c src/lib/scrypto.c -o "$BUILD/doqup/scrypto.o" || skip "scrypto не собрался"
+    CC="$CC" sh build/crypt.sh "$BUILD/doqup/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
     # shellcheck disable=SC2086
     $CC -O2 -g -w $INC $NGC $WCF -DSTEER_VERSION='"doqup"' -o "$BUILD/doqup/steer" $(profile_var CORE_SRC) \
         src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
         src/proto/tls/h2.c src/proto/tls/roots.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/qcdoq.c \
-        "$BUILD/doqup/scrypto.o" "$NGLIB" "$WLIB" -lpthread -lm || skip "движок с QUIC не собрался"
+        "$BUILD/doqup/scrypto.a" "$NGLIB" "$WLIB" -lpthread -lm || skip "движок с QUIC не собрался"
     DOQUP_INNER=1 DOQUP_BIN="$(cd "$BUILD/doqup" && pwd)/steer" DOQUP_SRV="$(cd tests && pwd)/dnsup-server.py" \
         DOQUP_PROXY="$(cd "$(dirname "$PROXY")" && pwd)/$(basename "$PROXY")" \
         exec unshare -nm sh "$0" "$@"

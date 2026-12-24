@@ -41,7 +41,6 @@ W="$BUILD/libs-exports"
 rm -rf "$W"
 mkdir -p "$W/lib" "$W/app"
 F="-O0 -w -fPIC -DSTEER_LIBSTEER -DWOLFSSL_USER_SETTINGS -Ibuild/wolfssl -I$WSRC $STEER_INC $THIRD_DEFS"
-CRYPTO="$(profile_var CRYPTO_SRC)"
 QUIC_ALL="$(profile_var QUIC_SRC)"
 QUIC_STAND="$(profile_var QUIC_STAND_SRC)"
 # ngtcp2 нужна ради двух вещей: заголовков (обёртка QUIC и стенд-потребитель) и списка функций
@@ -102,16 +101,11 @@ for f in $(profile_var NET1_QUIC_SRC); do
 done
 for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done | tr ' ' '\n' | sort -u | grep -v '^$' > "$W/plug.lst"
 comp "$W/plug" $(cat "$W/plug.lst")
-# wolfSSL, нужная net1 (с 2.8 слой примитивов и обёртка QUIC ядра — тоже в ней): слой примитивов, обёртка QUIC (qcssl.c) и криптобэкенд ngtcp2. Из
+# wolfSSL, нужная net1 (с 2.8 слой примитивов и обёртка QUIC ядра — тоже в ней): обёртка QUIC (qcssl.c) и криптобэкенд ngtcp2. Из
 # архива берутся все члены, а не достижимые: сборщик выбросит лишнее, а список экспорта от этого
 # зависеть не должен (nm на образе сборщика нет — список считается здесь, один на все архитектуры).
-# Слой примитивов на 32-битном MIPS идёт своей веткой ChaCha20-Poly1305 (SC_CP_OWN в scrypto.c) и зовёт
-# другие функции wolfSSL (wc_Chacha_SetIV, wc_Chacha_Process), чем на остальных целях
-# (wc_ChaCha20Poly1305_*_ex): символы «не зависят от архитектуры» только если взять оба набора.
-# shellcheck disable=SC2086
-$CC $F -DSTEER_CP_OWN -c $CRYPTO -o "$W/scrypto-own.o"
 {
-    nm -u "$W/net1/$(echo "$CRYPTO" | tr / _).o" "$W/scrypto-own.o" "$W/net1/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
+    nm -u "$W/net1/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
     nm -u "$W/libngtcp2.a"
 } | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}' | sort -u > "$W/wneed"
 
@@ -175,13 +169,10 @@ emit_libsteer() {
 }
 emit_wolfssl() {
     echo "/* Экспорт libsteer-wolfssl.so — ЭТОТ ФАЙЛ ПОРОЖДАЕТ build/libs-exports.sh (gen), руками не правится."
-    echo " * Символы wolfSSL, которые зовут слой src/lib/scrypto.c, обёртка QUIC src/proto/quic/qcssl.c и"
-    echo " * криптобэкенд ngtcp2 (crypto/wolfssl), и отпечаток сборки steer_wolfssl_abi (build/wolfssl/"
-    echo " * abi.c); net1 и мост tgws берут те же (те же исходники). Остальное скрыто: наружу торчит не"
-    echo " * библиотека, а нужное. Новое имя — минор оси steer-crypto, убранное — её мажор (crypto.lst). */"
+    echo " * Символы wolfSSL, которые зовут обёртка QUIC src/proto/quic/qcssl.c и криптобэкенд ngtcp2"
+    echo " * (crypto/wolfssl). Остальное скрыто: наружу торчит не библиотека, а нужное. Новое имя — минор оси steer-crypto, убранное — её мажор (crypto.lst). */"
     echo "{"
     echo "  global:"
-    echo "    steer_wolfssl_abi;"
     sed 's/$/;/; s/^/    /' "$W/wneed"
     echo "  local:"
     echo "    *;"

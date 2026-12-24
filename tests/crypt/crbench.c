@@ -21,13 +21,21 @@ static double now(void) {
 static double g_t = 0.2;
 static unsigned char buf[16384 + 64] __attribute__((aligned(64)));
 
-/* Лучший из пяти отрезков: соседи по машине только портят время, но не улучшают. */
+/* Лучший из пяти отрезков: соседи по машине только портят время, но не улучшают. Часы спрашиваются раз в
+ * пачку: вызов ядра стоит сотни наносекунд, а запись в 64 байта — полсотни. */
 #define RUN(best, body) do { \
     best = 0; \
+    unsigned long m_ = 1; \
+    for (;;) { \
+        const double a_ = now(); \
+        for (unsigned long i_ = 0; i_ < m_; i_++) { body; } \
+        if (now() - a_ > g_t / 100 || m_ > 1u << 24) break; \
+        m_ *= 2; \
+    } \
     for (int s_ = 0; s_ < 5; s_++) { \
         unsigned long k_ = 0; \
         double a_ = now(), b_; \
-        do { for (int i_ = 0; i_ < 8; i_++) { body; } k_ += 8; b_ = now(); } while (b_ - a_ < g_t / 5); \
+        do { for (unsigned long i_ = 0; i_ < m_; i_++) { body; } k_ += m_; b_ = now(); } while (b_ - a_ < g_t / 5); \
         double r_ = (double)k_ / (b_ - a_); \
         if (r_ > best) best = r_; \
     } } while (0)

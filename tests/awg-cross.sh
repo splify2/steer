@@ -14,7 +14,7 @@ export CGO_CFLAGS="-O2 -I$root/src/kinds -I$root/src/lib -I$root/src/proto/awg"
 export CGO_LDFLAGS="$dir/libawg.a $lib -lm -pthread"
 cc=${CC:-cc}
 objects=
-for f in src/lib/awgconf.c src/lib/awgparams.c src/lib/scrypto.c ${AWG_SRCS:?запустите make awg-userspace-memory}; do
+for f in src/lib/awgconf.c src/lib/awgparams.c src/lib/scrypto.c src/crypt/cr_*.c ${AWG_SRCS:?запустите make awg-userspace-memory}; do
     objects="$objects $dir/$(basename "$f").o"
     $cc -O2 -Wall -Wextra -Werror $STEER_INC $(cat "$lib.cflags") -c "$f" -o "$dir/$(basename "$f").o"
 done

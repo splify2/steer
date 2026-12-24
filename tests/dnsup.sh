@@ -51,11 +51,11 @@ if [ "${DNSUP_INNER:-}" != 1 ]; then
     fi
     WCF=$(cat "$WLIB.cflags")
     # shellcheck disable=SC2086
-    $CC -O2 -g -w $INC $WCF -c src/lib/scrypto.c -o "$BUILD/dnsup/scrypto.o" || skip "scrypto не собрался"
+    CC="$CC" sh build/crypt.sh "$BUILD/dnsup/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
     # shellcheck disable=SC2086
     $CC -O2 -g -w $INC -DSTEER_VERSION='"dnsup"' -o "$BUILD/dnsup/steer" $(profile_var CORE_SRC) \
         src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
-        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsup/scrypto.o" "$WLIB" -lpthread -lm ||
+        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsup/scrypto.a" "$WLIB" -lpthread -lm ||
         skip "движок с TLS не собрался"
     DNSUP_INNER=1 DNSUP_BIN="$(cd "$BUILD/dnsup" && pwd)/steer" DNSUP_SRV="$(cd tests && pwd)/dnsup-server.py" \
         exec unshare -nm sh "$0" "$@"

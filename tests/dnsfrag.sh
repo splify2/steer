@@ -38,11 +38,11 @@ if [ "${DNSFRAG_INNER:-}" != 1 ]; then
     fi
     WCF=$(cat "$WLIB.cflags")
     # shellcheck disable=SC2086
-    $CC -O2 -g -w $INC $WCF -c src/lib/scrypto.c -o "$BUILD/dnsfrag/scrypto.o" || skip "scrypto не собрался"
+    CC="$CC" sh build/crypt.sh "$BUILD/dnsfrag/scrypto.a" -O2 -g -w || skip "scrypto не собрался"
     # shellcheck disable=SC2086
     $CC -O2 -g -w $INC -DSTEER_VERSION='"dnsfrag"' -o "$BUILD/dnsfrag/steer" $(profile_var CORE_SRC) \
         src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/chello.c \
-        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsfrag/scrypto.o" "$WLIB" -lpthread -lm ||
+        src/proto/tls/h2.c src/proto/tls/roots.c "$BUILD/dnsfrag/scrypto.a" "$WLIB" -lpthread -lm ||
         skip "движок с TLS не собрался"
     DNSFRAG_INNER=1 DNSFRAG_BIN="$(cd "$BUILD/dnsfrag" && pwd)/steer" DNSFRAG_DIR="$(cd tests && pwd)" \
         exec unshare -nm sh "$0" "$@"

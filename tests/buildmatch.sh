@@ -44,9 +44,8 @@ disk_ext="$(in_dirs "$(profile_var EXT_DIRS)" | names)"
 # файл, не попавший ни в один профиль, не соберётся в релизе — и только в релизе, на чужой
 # машине. Снять проверку нельзя, она стоит на этой поломке.
 words() { tr ' ' '\n' | grep -v '^$'; }
-# Слой примитивов (CRYPTO_SRC, src/lib/scrypto.c) и PLUGIN_PRIM_SRC (sigverify.c, untar.c) лежат в каталоге
-# ядра, но в base не входят — базовой сборке криптография не нужна, и wolfSSL в ней нет. Видов протоколов в
-# ядре нет вовсе (они — в манифестах плагинов), поэтому с каталогами ядра сверяется base с ними двумя.
+# Криптография (CRYPTO_SRC, src/lib/scrypto.c и src/crypt) и PLUGIN_PRIM_SRC (sigverify.c, untar.c) лежат в
+# каталогах ядра, но в base не входят — базовой сборке криптография не нужна. Видов протоколов в ядре нет вовсе (они — в манифестах плагинов), поэтому с каталогами ядра сверяется base с ними двумя.
 m_base="$( { profile_src base; echo; profile_var CRYPTO_SRC; echo; profile_var PLUGIN_PRIM_SRC; } | words | names)"
 # Профили разделяемой раскладки (libsteer, net1, steerd и программы плагинов plug_<id>, в их числе мост tgws) — тоже
 # профили: точки входа программ (src/modules/main_*.c) существуют только в них и в статических профилях;
@@ -866,7 +865,7 @@ check "$W: длинный вывод препроцессора без ошиб�
 check "$W: профиль с gmtime_r сохранился" 1 \
     "$(grep -c 'STEER_WOLFSSL_POSIX_TIME_SAFE=1' "$wd/lib.a.cflags")"
 rm -rf "$wd"
-for f in build/build-ext.sh build/build-ext-sdk.sh build/bench.sh tests/ext-test.sh; do
+for f in build/build-ext.sh build/build-ext-sdk.sh tests/ext-test.sh; do
     check "$f: wolfSSL собирает общим рецептом build/wolfssl/build.sh" "1" \
         "$([ "$(grep -v '^[[:space:]]*#' "$f" | grep -c 'build/wolfssl/build\.sh')" -ge 1 ] && echo 1 || echo 0)"
     check "$f: своей копии списка файлов wolfSSL нет" "" \
@@ -891,12 +890,10 @@ check "Android.bp: движок компонуется с libsteer_wolfssl" "1" 
 
 # ---- wolfSSL видит один файл движка --------------------------------------------
 #
-# Слой примитивов (src/lib/scrypto.h) обещает: код протоколов криптобиблиотеку не зовёт, её типов в
-# заголовках нет, и сменить её — правка одного файла. Обещание держится только проверкой: один
-# #include <wolfssl/...> в tls13.c вернул бы и зависимость стендов `make test` от библиотеки, и
-# второе место, где живёт её API.
-# Второй файл — src/proto/quic/qcssl.c: ngtcp2 берёт не примитивы, а сам TLS-стек (см. шапку qcssl.h).
-check "заголовки wolfSSL включают только scrypto.c и qcssl.c" "src/lib/scrypto.c src/proto/quic/qcssl.c " \
+# Примитивы, подписи и X.509 — свои (src/crypt за слоем src/lib/scrypto.h); от wolfSSL остался TLS для QUIC
+# (src/proto/quic/qcssl.c, см. шапку qcssl.h). Один #include <wolfssl/...> в tls13.c вернул бы и зависимость
+# стендов `make test` от библиотеки, и второе место, где живёт её API.
+check "заголовки wolfSSL включает только qcssl.c" "src/proto/quic/qcssl.c " \
     "$(grep -rlE '#include [<"]wolfssl/' src | sort | tr '\n' ' ')"
 check "в src не осталось вызовов mbedtls" "" \
     "$(grep -rhoE '\<mbedtls_[a-z0-9_]+\(' src | sort -u | tr '\n' ' ')"
@@ -1049,7 +1046,7 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
     crnow="$crax $(sh build/wolfssl/fetch.sh version) $(sh build/ngtcp2/fetch.sh soname) \
 $(sed -n 's/^    \([A-Za-z0-9_]*\);$/\1/p' build/wolfssl/libsteer-wolfssl.map | LC_ALL=C sort | sha256sum | cut -c1-16) \
 $(sed -n 's/^    \([A-Za-z0-9_]*\);$/\1/p' build/ngtcp2/libsteer-ngtcp2.map | LC_ALL=C sort | sha256sum | cut -c1-16) \
-$(cat build/ngtcp2/patches/*.patch | sha256sum | cut -c1-16) $(cat build/wolfssl/abi.c build/wolfssl/user_settings.h | sha256sum | cut -c1-16)"
+$(cat build/ngtcp2/patches/*.patch | sha256sum | cut -c1-16) $(cat build/wolfssl/user_settings.h | sha256sum | cut -c1-16)"
     check "crypto.lst: библиотеки ядра = записанным для steer-crypto $crax (изменились — новая ось, строка, версия net1)" \
         "$crrow" "$crnow"
     check "crypto.lst: оси не повторяются и растут" "" \
@@ -1112,12 +1109,6 @@ check "build-libs.sh линкует libsteer с version-script и SONAME по в
 $(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c -- '-soname,"libsteer.so.$VERSION"')"
 check "build-libs.sh берёт списки файлов из манифеста, а не перечисляет сам" "" \
     "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -oE 'src/[a-z0-9_/]+\.c' | tr '\n' ' ')"
-# Размеры хранилищ слоя — ABI между libsteer и libsteer-wolfssl: и в сборке (abi.c), и при загрузке
-# (scrypto.c, sc_abi_check) они сверяются с настоящими sizeof.
-check "abi.c сверяет хранилища слоя со структурами wolfSSL при сборке библиотеки" "8" \
-    "$(grep -c '^_Static_assert' build/wolfssl/abi.c)"
-check "отпечаток библиотеки и его сверка при загрузке — одного размера" "1" \
-    "$([ "$(grep -c '^#define SC_ABI_N' src/lib/scrypto.h)" = 1 ] && grep -q 'steer_wolfssl_abi\[SC_ABI_N\]' src/lib/scrypto.c build/wolfssl/abi.c && echo 1 || echo 0)"
 
 # ---- каждый тарбол в образе сверяется по контрольной сумме ---------------------
 #

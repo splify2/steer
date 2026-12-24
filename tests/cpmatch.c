@@ -1,11 +1,10 @@
-/* ChaCha20-Poly1305 своим порядком (src/lib/scrypto.c, ветка SC_CP_OWN, src/lib/poly1305_32.h) против
- * wolfSSL: та же ветка, что на 32-битном MIPS, но собранная на хосте (-DSTEER_CP_OWN
- * -DSTEER_POLY32_PORTABLE) — логика проверяется здесь, а команды multu/maddu — тем же файлом под
+/* ChaCha20-Poly1305 32-битным путём (src/crypt/cr_chacha.c, src/lib/poly1305_32.h) против wolfSSL: тот же
+ * код, что на 32-битном MIPS, но собранный на хосте (-DCR_FORCE32 -DSTEER_POLY32_PORTABLE) — логика проверяется здесь, а команды multu/maddu — тем же файлом под
  * qemu-user (tests/cpmips.sh). Сверка случайная, с предельными ключами (r и s из одних единиц, сообщение из
  * 0xff — худший случай для переносов), со всеми четырьмя выравниваниями буфера и со всеми длинами у границ
  * блока (16, 64) и куска обмена (256). Любое расхождение — провал.
  *
- * Собирается с ключами wolfSSL (как scrypto.c): против него идёт сравнение. */
+ * Сам стенд собирается с ключами wolfSSL: против неё идёт сравнение. */
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/poly1305.h>
 #include <wolfssl/wolfcrypt/chacha20_poly1305.h>

@@ -1,52 +1,31 @@
 #!/bin/sh
-# Собрать замер шифров (tests/xsbench.c) и векторы слоя (tests/scryptomatch.c) под цель — тем же
-# zig, той же wolfSSL и с теми же опциями, что расширенная сборка (build/build-ext.sh). Запускается
-# в образе сборки:
+# Собрать под цель замер шифров (tests/xsbench.c, tests/crypt/crbench.c) и векторы слоя (tests/scryptomatch.c) —
+# тем же zig и с теми же ключами, что сборка поставки. Запускается в образе сборки:
 #
-#     docker run --rm -v "$PWD:/src" -w /src --entrypoint sh steer-builder:wolfssl \
+#     docker run --rm -v "$PWD:/src" -w /src --entrypoint sh steer-builder:<версия> \
 #         /src/build/bench.sh aarch64-linux-musl cortex_a53 /src/build/bench
 #
-# Получится <выход>-xsbench-* и <выход>-scryptomatch-* — статические бинарники, которые копируются
-# на роутер (или гоняются под qemu-user) как есть. Векторы едут вместе с замером нарочно: скорость
-# ассемблерного пути, который на этом процессоре считает неверно, ничего не стоит, а проверить
-# ответ можно только на том же железе, где мерили.
-#
-# ДВА ВАРИАНТА на aarch64 и x86_64 — с ускорением (ассемблер wolfSSL) и без него (переносимый C,
-# STEER_WOLFSSL_NO_ARMASM / без STEER_WOLFSSL_ASM): вопрос стоит именно так — что даёт ускорение
-# на этом железе. Прежде здесь было три варианта конфигурации mbedtls (без AES-NI/AESCE, с ним, с
-# большой таблицей GHASH); вместе с mbedtls сняты и они.
+# Получится <выход>-xsbench, <выход>-crbench и <выход>-scryptomatch — статические бинарники, которые копируются
+# на роутер (или гоняются под qemu-user) как есть. Векторы едут вместе с замером нарочно: скорость пути,
+# который на этом процессоре считает неверно, ничего не стоит, а проверить ответ можно только на том же
+# железе, где мерили. Ускорение выбирается при запуске; SC_BENCH_SOFT=1 у crbench — без расширений процессора.
 set -eu
 TARGET="${1:-aarch64-linux-musl}"
 MCPU="${2:-cortex_a53}"
-OUT="${3:-/src/build/bench}"
-WOLFSSL_DIR="${WOLFSSL_DIR:-/opt/wolfssl}"
+OUT="${3:-build/bench}"
+cd "$(dirname "$0")/.."
+. build/sources.sh
+INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done)"
+CRYPTO="$(profile_var CRYPTO_SRC)"
 
-export SOURCES_MK=/src/build/sources.mk
-. /src/build/sources.sh
-STEER_INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I/src/%s ' "$d"; done)"
-
-build() {  # СУФФИКС asm|noasm ДОП_КЛЮЧИ_БИБЛИОТЕКИ
-    suffix="$1"; asm="$2"; defs="$3"
-    tag=$(echo "$TARGET$MCPU$suffix" | tr -c 'a-zA-Z0-9' '_')
-    lib="/src/build/wolfssl-obj/bench-$tag/libwolfssl.a"
+one() {  # ИМЯ ФАЙЛЫ…
+    name="$1"; shift
     # shellcheck disable=SC2086
-    CC="zig cc -target $TARGET ${MCPU:+-mcpu=$MCPU}" AR="zig ar" CFLAGS="-O2 -ffunction-sections -fdata-sections" \
-        STEER_WOLFSSL_DEFS="$defs" sh /src/build/wolfssl/build.sh "$WOLFSSL_DIR" "$lib" "$asm"
-    wcf=$(cat "$lib.cflags")
-    # shellcheck disable=SC2086
-    zig cc -target "$TARGET" ${MCPU:+-mcpu=$MCPU} -static -O2 -s -Wl,--gc-sections $STEER_INC $wcf \
-        -o "$OUT-xsbench-$suffix" /src/tests/xsbench.c /src/src/proto/xsteer/xswire.c \
-        /src/src/proto/tls/reality.c /src/src/proto/tls/certverify.c /src/src/lib/evline.c \
-        /src/src/lib/jsonw.c /src/src/lib/scrypto.c "$lib"
-    # shellcheck disable=SC2086
-    zig cc -target "$TARGET" ${MCPU:+-mcpu=$MCPU} -static -O2 -s -Wl,--gc-sections $STEER_INC \
-        -I/src/tests $wcf -o "$OUT-scryptomatch-$suffix" /src/tests/scryptomatch.c \
-        /src/src/lib/scrypto.c "$lib"
+    zig cc -target "$TARGET" ${MCPU:+-mcpu=$MCPU} -static -O2 -s -Wl,--gc-sections $INC -Itests \
+        -o "$OUT-$name" "$@" $CRYPTO
 }
-
-build asm asm ""
-case "$TARGET" in
-    aarch64-*) build noasm asm "-DSTEER_WOLFSSL_NO_ARMASM" ;;
-    x86_64-*) build noasm noasm "" ;;
-esac
+one xsbench tests/xsbench.c src/proto/xsteer/xswire.c src/proto/tls/reality.c src/proto/tls/certverify.c \
+    src/lib/evline.c src/lib/jsonw.c
+one crbench tests/crypt/crbench.c
+one scryptomatch tests/scryptomatch.c
 ls -la "$OUT"-*

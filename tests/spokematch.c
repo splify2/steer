@@ -22,7 +22,7 @@
  * в make test стенд не входит, как и xsloop; собирает и прогоняет его tests/ext-test.sh
  * (make ext-test), под AddressSanitizer, когда тот на месте. Список исходников живёт там, а не
  * здесь: модель и виды выхода он берёт из манифеста сборки (build/sources.mk), и копия списка в
- * этой шапке отставала бы от него молча. Криптография — build/wolfssl-host/scrypto-cc.o и
+ * этой шапке отставала бы от него молча. Криптография — build/wolfssl-host/scrypto-cc.a и
  * build/wolfssl-host/libwolfssl-cc.a, которые ext-test.sh собирает перед стендами.
  */
 /* До любого include: xsclient.c просит расширения GNU (sendmmsg), а первый

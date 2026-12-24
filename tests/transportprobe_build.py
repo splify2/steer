@@ -40,8 +40,8 @@ if args.vless_fixture:
 else:
     sources += ["src/proto/vless/" + name + ".c" for name in ("sub", "sublink", "vless_proto")]
 with tempfile.TemporaryDirectory(prefix="steer-transport-build-") as directory:
-    crypto = str(Path(directory) / "crypto.o")
-    subprocess.run(cc + base + san + includes + flags + ["-Wno-switch", "-c", "src/lib/scrypto.c", "-o", crypto],
+    crypto = str(Path(directory) / "crypto.a")
+    subprocess.run(["sh", "build/crypt.sh", crypto, *base, *san],
                    cwd=root, check=True, timeout=90)
     objects = [crypto]
     if args.vless_fixture:

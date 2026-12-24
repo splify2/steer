@@ -151,6 +151,7 @@ cc_defaults {
     // Каталоги слоёв — те же, что INC_DIRS в build/sources.mk (сверяет tests/buildmatch.sh).
     local_include_dirs: [
         "src/lib",
+        "src/crypt",
         "src/model",
         "src/platform",
         "src/compile",
@@ -219,7 +220,7 @@ cc_library_static {
 // wolfSSL with the engine's own options (build/wolfssl/user_settings.h): the sources come from
 // external/der-wolfssl (its Android.bp is build/wolfssl/Android.bp until the der-exp fork exists,
 // step 6 of 1.10), the options from here, because in wolfSSL the options header is seen by every
-// .c and must be the one src/lib/scrypto.c is compiled with — the only engine file that sees
+// .c and must be the one src/proto/quic/qcssl.c is compiled with — the only engine file that sees
 // wolfSSL. The same file list as build/wolfssl/build.sh, checked by tests/buildmatch.sh.
 cc_library_static {
     name: "libsteer_wolfssl",
@@ -277,9 +278,23 @@ cc_binary {
         "src/proto/tls/h2.c",
         "src/proto/xsteer/xsinvite.c",
         "src/proto/xsteer/xsadmin.c",
-        // CRYPTO_SRC in build/sources.mk: the primitives layer, the only file that includes
-        // wolfSSL headers (they come with libsteer_wolfssl below, with -DWOLFSSL_USER_SETTINGS).
+        // CRYPTO_SRC in build/sources.mk: the engine's own cryptography. No special flags: the
+        // CPU-specific paths are function attributes, picked at run time (src/crypt/cr_cpu.c).
         "src/lib/scrypto.c",
+        "src/crypt/cr_cpu.c",
+        "src/crypt/cr_mp.c",
+        "src/crypt/cr_aes.c",
+        "src/crypt/cr_ghash.c",
+        "src/crypt/cr_chacha.c",
+        "src/crypt/cr_sha2.c",
+        "src/crypt/cr_keccak.c",
+        "src/crypt/cr_ecdsa.c",
+        "src/crypt/cr_mlkem.c",
+        "src/crypt/cr_sha1.c",
+        "src/crypt/cr_25519.c",
+        "src/crypt/cr_rsa.c",
+        "src/crypt/cr_mldsa.c",
+        "src/crypt/cr_x509.c",
         "src/proto/vless/sub.c",
         "src/proto/vless/sublink.c",
         // The VLESS module (VLESS_MOD_SRC), the tunnel stack (STACK_SRC) and the transports
@@ -337,7 +352,7 @@ cc_binary {
         "src/plugkit/pkembed.c",
     ],
     cflags: [
-        // For src/lib/scrypto.c: wolfSSL reads its options from user_settings.h (exported by
+        // For src/proto/quic/qcssl.c: wolfSSL reads its options from user_settings.h (exported by
         // libsteer_wolfssl). The other engine files never include wolfSSL, the define means
         // nothing to them. The former -Wno-comment is gone: the comment in certverify.c that
         // tripped -Wcomment ("*val/*val_n") was reworded when the file moved to the layer.

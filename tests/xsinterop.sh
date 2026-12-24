@@ -33,7 +33,7 @@ lib=$w/libwolfssl-cc.a
     src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/xsteer/xsepoch.c \
     src/proto/xsteer/xswire.c src/proto/tls/chello.c src/proto/tls/reality.c \
     src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c \
-    src/proto/quic/quic.c src/proto/quic/qcssl.c "$w/scrypto-cc.o" "$ng" "$lib" -lpthread -ldl
+    src/proto/quic/quic.c src/proto/quic/qcssl.c "$w/scrypto-cc.a" "$ng" "$lib" -lpthread -ldl
 if [ "${2:-}" = perf ]; then
     export XS_PERF="$(realpath "$b/$target")"
     exec python3 tests/xsmemory.py

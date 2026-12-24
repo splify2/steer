@@ -10,8 +10,6 @@
 #   • команды протоколов — из манифестов плагинов: без плагина команды нет, с плагином steerd
 #     запускает его программу и отвечает ровно тем же (вывод и код); вид без плагина — «нужен плагин»;
 #   • hello: первое сообщение программы плагина — api, версия сборки и id;
-#   • ABI между библиотеками: libsteer и net1 при загрузке сверяют отпечаток libsteer-wolfssl.so, и
-#     библиотека другой сборки — отказ со строкой, а не порча памяти;
 #   • снимок генератора динамическим steerd (139 снимков) — ядро в раскладке пакета ведёт себя
 #     так же, как статическое.
 #
@@ -391,37 +389,6 @@ for m in vless hysteria2 proxy xsteer; do
 done
 out="$("$L/plugins/hysteria2/bin/hysteria2" vless x 2>&1)"
 check "программа плагина чужой команды не берёт" "steer: hysteria2: подкоманды vless нет" "$out"
-
-# ---- ABI между библиотеками ---------------------------------------------------------------------
-# Подложная libsteer-wolfssl.so с чужим отпечатком: то же имя (SONAME) и те же символы (иначе
-# загрузчик отказал бы раньше, не дойдя до сверки), но steer_wolfssl_abi другой — так выглядела бы
-# библиотека иной сборки (иные опции — иные размеры структур). Собирается из того же архива wolfSSL.
-bad="$L/badabi"
-mkdir -p "$bad"
-cp "$L"/libsteer.so.* "$NGSO" "$N1SO" "$bad/"
-cat > "$bad/abi.c" <<'EOF'
-__attribute__((visibility("default")))
-const unsigned long steer_wolfssl_abi[13] = { 0x05009004, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-EOF
-WLIB="$(ls "$L"/wolfssl-pic/*/libwolfssl.a | head -1)"
-$CC -shared -fPIC -o "$bad/libsteer-wolfssl.so.$WVER" "$bad/abi.c" \
-    -Wl,--whole-archive "$WLIB" -Wl,--no-whole-archive -Wl,-soname,"libsteer-wolfssl.so.$WVER" \
-    -Wl,--version-script=build/wolfssl/libsteer-wolfssl.map -Wl,--gc-sections \
-    -lpthread -lm > "$bad/build.log" 2>&1
-# Протоколы с libsteer не связаны — сверку показывает сам steerd.
-o="$(LD_LIBRARY_PATH="$bad" "$L/steerd" version 2>&1)"; r=$?
-check "libsteer-wolfssl другой сборки: процесс не стартует, код 3" "3" "$r"
-check "  и строка называет причину и лечение" "1" \
-    "$(printf '%s' "$o" | grep -c '^steer: библиотека libsteer-wolfssl.so другой сборки, чем ядро steer.*переустановите пакет steer-core')"
-# net1 связана с той же библиотекой ядра (2.1.4) и сверяют её сами: программа плагина на net1 с
-# библиотекой другой сборки не стартует, а строка начинается с «steer: библиотека» — её узнаёт проба менеджера
-# плагинов (src/pluginmgr/pminst.c, ABI_MARK).
-o="$(STEER_LIB_PROBE=1 LD_LIBRARY_PATH="$bad" "$L/plugins/vless/bin/vless" 2>&1)"; r=$?
-check "libsteer-wolfssl другой сборки под net1: код 3 и строка для пробы менеджера" "3 1" \
-    "$r $(printf '%s' "$o" | grep -c '^steer: библиотека libsteer-wolfssl.so другой сборки, чем ядро steer.*переустановите пакет steer-core')"
-# Настоящая библиотека — проходит.
-o="$("$L/steerd" version 2>&1)"
-check "настоящая libsteer-wolfssl: сверка молчит" "0" "$(printf '%s' "$o" | grep -c 'другой сборки')"
 
 # ---- ABI net1 (src/net1/s2pnet.h, s2pcheck.c) ------------------------------------------------------
 # Плагин сверяет net1 при запуске: minor не меньше своего и тот же отпечаток раскладки структур.

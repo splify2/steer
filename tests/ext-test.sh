@@ -98,10 +98,10 @@ WCFLAGS=$(cat "$WLIB.cflags")
 # Слой и выпуск сертификатов — отдельными объектами, со своими ключами: заголовки wolfSSL видят
 # только они, как в движке (остальные файлы собираются без -I на библиотеку).
 # shellcheck disable=SC2086
-$CC -O2 -g -w $STEER_INC $WCFLAGS -c src/lib/scrypto.c -o "$BUILD/wolfssl-host/scrypto-$CCTAG.o"
+CC="$CC" AR="$WAR" sh build/crypt.sh "$BUILD/wolfssl-host/scrypto-$CCTAG.a" -O2 -g -Wall -Wextra
 # shellcheck disable=SC2086
 $CC -O2 -g -w $STEER_INC $WCFLAGS -c tests/certgen.c -o "$BUILD/wolfssl-host/certgen-$CCTAG.o"
-CRYPTO="$BUILD/wolfssl-host/scrypto-$CCTAG.o $WLIB"
+CRYPTO="$BUILD/wolfssl-host/scrypto-$CCTAG.a $WLIB"
 CERTGEN="$BUILD/wolfssl-host/certgen-$CCTAG.o"
 
 # ---- векторы слоя и заморозка Hello ------------------------------------------------------------
@@ -133,17 +133,26 @@ $CC -O2 -g -w $STEER_INC -o "$BUILD/httpsget" tests/httpsget.c src/proto/tls/htt
 	$(profile_var PLATFORM_SRC) src/lib/err.c $CRYPTO -lpthread
 sh tests/httpsmatch.sh "$BUILD/httpsget"
 
-# cpmatch — ветка ChaCha20-Poly1305 для 32-битного MIPS (scrypto.c, SC_CP_OWN; poly1305_32.h) на хосте,
-# с переносимой арифметикой вместо multu/maddu, против wolfSSL; сама scryptomatch на этой же ветке — по векторам RFC 8439.
-# Настоящие команды MIPS — tests/cpmips.sh под qemu-user (в make test не входит).
+# cpmatch — ChaCha20-Poly1305 32-битным путём (CR_FORCE32, poly1305_32.h с переносимой арифметикой вместо multu/maddu)
+# на хосте против wolfSSL; сама scryptomatch на 32-битных путях всего слоя — по векторам. Настоящие команды MIPS —
+# tests/cpmips.sh и tests/crypt/crkat.sh под qemu-user.
 echo "ext-test: собираю и прогоняю cpmatch..."
+CC="$CC" AR="$WAR" sh build/crypt.sh "$BUILD/wolfssl-host/scrypto-own-$CCTAG.a" -O2 -g -w -DCR_FORCE32 -DSTEER_POLY32_PORTABLE
 # shellcheck disable=SC2086
-$CC -O2 -g -w $STEER_INC $WCFLAGS -DSTEER_CP_OWN -DSTEER_POLY32_PORTABLE -c src/lib/scrypto.c -o "$BUILD/wolfssl-host/scrypto-own-$CCTAG.o"
-# shellcheck disable=SC2086
-$CC -O2 -g -w $STEER_INC $WCFLAGS -Isrc/lib -Itests -o "$BUILD/cpmatch" tests/cpmatch.c "$BUILD/wolfssl-host/scrypto-own-$CCTAG.o" $WLIB -lpthread
+$CC -O2 -g -w $STEER_INC $WCFLAGS -Isrc/lib -Itests -o "$BUILD/cpmatch" tests/cpmatch.c "$BUILD/wolfssl-host/scrypto-own-$CCTAG.a" $WLIB -lpthread
 "$BUILD/cpmatch"
-$CC -O2 -g -w $STEER_INC -Itests -o "$BUILD/scryptomatch-own" tests/scryptomatch.c "$BUILD/wolfssl-host/scrypto-own-$CCTAG.o" $WLIB -lpthread
+$CC -O2 -g -w $STEER_INC -Itests -o "$BUILD/scryptomatch-own" tests/scryptomatch.c "$BUILD/wolfssl-host/scrypto-own-$CCTAG.a" -lpthread
 "$BUILD/scryptomatch-own" | tail -1
+
+# Криптография (src/crypt) против эталонов: OpenSSL (crdiff, x509diff), фаззинг разбора сертификатов, постоянное время
+# и векторы на архитектурах поставки (tests/crypt/run.sh); refdiff — весь слой scrypto.h против прежнего, на wolfSSL.
+echo "ext-test: своя криптография против OpenSSL и wolfSSL (tests/crypt)..."
+BUILD="$BUILD" CC="$CC" sh tests/crypt/run.sh
+if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
+	BUILD="$BUILD" CC="$CC" sh tests/crypt/refdiff.sh "$WSRC" 300
+else
+	echo "ext-test: нет nm или objcopy — refdiff (слой против wolfSSL) ПРОПУЩЕН"
+fi
 
 echo "ext-test: собираю и прогоняю hellofreeze..."
 $CC -O2 -w $STEER_INC -o "$BUILD/hellofreeze" tests/hellofreeze.c $CRYPTO -lpthread
@@ -391,7 +400,7 @@ BUILD="$BUILD" sh tests/run-proxy.sh
 # РУКАМИ, не барьер, а список, переписанный руками, — второй список.
 echo "ext-test: собираю серверный бинарник для стенда зондирования..."
 SERVER_SRC="$(for f in $(profile_src server); do
-    [ "$f" = "$(profile_var CRYPTO_SRC)" ] || printf '%s ' "$f"; done)"
+    case " $(profile_var CRYPTO_SRC) " in *" $f "*) ;; *) printf '%s ' "$f" ;; esac; done)"
 # shellcheck disable=SC2086
 $CC -O1 -w $STEER_INC -o "$BUILD/steer-hub-native" $SERVER_SRC $CRYPTO -lpthread
 echo "ext-test: прогоняю probe (зондирование порта хаба)..."
