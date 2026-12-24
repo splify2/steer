@@ -6,7 +6,8 @@
  * [длина(2) XOR маска SHAKE128(IV)][нагрузка+тег AEAD], nonce = счётчик(2) ‖ IV[2:12]. Ответ —
  * свой AEAD-заголовок (проверяем эхо байта V) и такие же куски на ключах SHA256(ключ/IV тела).
  * UDP (команда 2): каждая датаграмма — один кусок. Шифр тела — aes-128-gcm или chacha20-poly1305
- * (auto = aes-128-gcm); none/zero не поддержаны (pxsub). */
+ * (auto — как у эталона: aes-128-gcm там, где AES идёт командами процессора, иначе chacha20-poly1305;
+ * у v2ray-core это amd64, arm64 и s390x против остальных); none/zero не поддержаны (pxsub). */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -77,7 +78,9 @@ static int vm_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     struct vmess_sess *s = sess;
     s->udp = (uint8_t)udp;
     s->v6 = k->v6; memcpy(s->dst, flow_dst_bytes(k), flow_alen(k)); s->dport = k->dport;
-    s->sec = n->vmess_sec == VMESS_CHACHA20_POLY1305 ? 4 : 3;   /* auto и aes → 3 */
+    /* auto: программный AES-GCM на MIPS и ARMv7 впятеро-вшестеро дороже ChaCha20-Poly1305 на байт (счёт тактов
+     * 24Kc на 1400 байт: 222 тыс. против 39 тыс.), сервер принимает оба. Явный aes-128-gcm остаётся AES. */
+    s->sec = n->vmess_sec == VMESS_CHACHA20_POLY1305 || (n->vmess_sec == VMESS_AUTO && !sc_aead_aes_hw()) ? 4 : 3;
     return 0;
 }
 

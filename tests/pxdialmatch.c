@@ -98,6 +98,8 @@ static int g_shake_fail;
 enum { F_OKAY, F_SEAL, F_SHAKE, F_KEY, F_MD5, F_KDF, F_AES };
 static int g_fault;
 size_t sc_aead_key_len(enum sc_aead_alg a) { return a == SC_AES128_GCM ? 16 : 32; }
+static int g_aes_hw = 1;                 /* VMess auto: с аппаратным AES — aes-128-gcm, без него — chacha20-poly1305 */
+int sc_aead_aes_hw(void) { return g_aes_hw; }
 int sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key) {
     if (g_fault == F_KEY) return SC_ECRYPTO;
     (void)key; k->alg = (int)a; return 0;
@@ -427,6 +429,24 @@ static void test_vmess_limit(enum vmess_sec sec, int udp, int incoming) {
     check("vmess: повторного nonce у AEAD нет, лишних данных нет", 1,
           g_body_seals == (incoming ? 1u : 65536u) && g_opens == replies && !g_tx_n && g_em_calls == replies);
     ops->close(s); free(s);
+}
+
+/* auto выбирает шифр тела по тому, идёт ли AES командами процессора; явный выбор от процессора не зависит.
+ * Байт security лежит в заголовке запроса сразу за V и опциями (у заглушек маска нулевая, заголовок виден). */
+static void test_vmess_auto_cipher(void) {
+    static const struct { enum vmess_sec sec; int hw; int want; } t[] = {
+        { VMESS_AUTO, 1, 3 }, { VMESS_AUTO, 0, 4 }, { VMESS_AES128_GCM, 0, 3 }, { VMESS_CHACHA20_POLY1305, 1, 4 } };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        const struct dialer_ops *ops = &proxy_vmess_dialer;
+        struct px_node n = { .proto = PX_VMESS, .vmess_sec = t[i].sec };
+        struct flow_key k = { .dport = 53 };
+        g_aes_hw = t[i].hw;
+        void *s = vm_open_flow(ops, &n, &k, 0);
+        check("vmess auto: запрос ушёл", SEND_OK, ops->send(&n, s, &k, 0, (const unsigned char *)"x", 1));
+        check("vmess auto: шифр тела по процессору", t[i].want, g_tx[16 + 18 + 8 + 35] & 15);
+        ops->close(s); free(s);
+    }
+    g_aes_hw = 1;
 }
 
 static void test_vmess_limit_batch(int udp) {
@@ -1389,6 +1409,7 @@ int main(void) {
     test_vmess_key_fail();
     test_vmess_faults();
     test_vmess_window();
+    test_vmess_auto_cipher();
     test_vmess_limit_batch(0);
     test_vmess_limit_batch(1);
     const enum vmess_sec modes[] = { VMESS_AUTO, VMESS_AES128_GCM, VMESS_CHACHA20_POLY1305 };
