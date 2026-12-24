@@ -73,7 +73,8 @@ THIRD_DEFS := -DHAVE_CONFIG_H
 # Журнал (src/lib/log.h) — здесь же: его зовёт сама платформа, а нужен он всякому, кто её компонует. У программ
 # плагинов на net1 копия своя, с другими именами (-DSTEER_PLUGLOG): из net1 журнал отдаётся только ядру.
 LOG_SRC := src/lib/log.c
-PLATFORM_SRC := src/platform/platform.c src/platform/openwrt.c src/platform/android.c src/profile/profile.c $(LOG_SRC)
+PLATFORM_ONLY_SRC := src/platform/platform.c src/platform/openwrt.c src/platform/android.c src/profile/profile.c
+PLATFORM_SRC := $(PLATFORM_ONLY_SRC) $(LOG_SRC)
 
 # Чтение YAML (docs/architecture.md, «3. Спека v2»): событийный парсер libyaml 0.2.5
 # (src/third_party/libyaml, MIT; только разбор — без загрузчика и эмиттера) и обёртка движка
@@ -437,7 +438,7 @@ EXT_TLS_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certve
 # `steer` — маленький клиент сокета, один на все профили: в нём нет ни спеки, ни компилятора,
 # только разбор команды, протокол v1 и exec движка. Платформа — ради путей по умолчанию (спека,
 # сокет, каталог состояния): клиент выбирает их так же, как движок (src/platform).
-CLIENT_SRC := src/client/main.c src/lib/ctlcall.c $(PLATFORM_SRC)
+CLIENT_SRC := src/client/main.c src/client/clog.c src/lib/ctlcall.c $(PLATFORM_ONLY_SRC)
 
 # Ключей профилей нет (шапка файла): всё, чем профили различаются, — их списки выше.
 PROFILE_DEFS_base     :=

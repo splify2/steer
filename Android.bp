@@ -361,12 +361,12 @@ cc_binary {
     relative_install_path: "der",
     srcs: [
         "src/client/main.c",
+        "src/client/clog.c",
         "src/lib/ctlcall.c",
         "src/platform/platform.c",
         "src/platform/openwrt.c",
         "src/platform/android.c",
         "src/profile/profile.c",
-        "src/lib/log.c",
     ],
     local_include_dirs: [
         "src/platform",
