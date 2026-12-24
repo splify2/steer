@@ -73,8 +73,25 @@
 | `authority` | `authority` в ссылке или JSON. Затем имя TLS, домен без REALITY, иначе цель с портом | Игнорировалось | Отдельный выбор с поддержкой IPv6, `host` не подменяет `authority` |
 | `user_agent` | JSON. Пусто или `chrome`, `firefox`, `edge`, `golang` либо строка | Фиксированный `grpc-go/1.60.0` | Как в Xray, версии браузеров фиксированы, `golang` даёт пустое значение |
 | `idle_timeout`, `health_check_timeout`, `permit_without_stream`, `initial_windows_size` | Нулевые значения оставляют настройки grpc-go | Нет | Собственные окна HTTP/2 и таймауты Steer |
-| `address`, `port` в `streamSettings`, `sockopt`, `finalmask` | Переопределения транспорта и сокета, в панелях бывает `fm` | Нет | Адрес берётся из настроек узла, сокетом управляет маршрутизатор |
+| `address`, `port` в `streamSettings`, `sockopt` | Переопределения транспорта и сокета | Нет | Адрес берётся из настроек узла, сокетом управляет маршрутизатор |
+| `finalmask.tcp`, маска `fragment` | `packets` (`tlshello` или номера записей), `length`, `delay`, `lengths`, `delays`, `maxSplit`. В ссылке — `fm` | Нет | Да, для ClientHello у TLS и REALITY. См. ниже |
 | `kcp`/`mkcp`, `hysteria`, `masque`, `xdrive` | Отдельные реализации транспорта. Старые `http`, `h2`, `h3`, `quic` удалены как самостоятельные транспорты | Нет | Нет носителя VLESS этих типов. Плагин Hysteria2 самостоятельный |
+
+### Нарезка ClientHello
+
+Маска `fragment` из `streamSettings.finalmask.tcp` помогает там, где посредник
+обрывает рукопожатие по имени сервера в ClientHello.
+
+- `packets: "tlshello"` делит ClientHello на записи TLS длиной `length`. При одной
+  нулевой `delay` все записи уходят одной отправкой, иначе каждая отдельно с паузой.
+- Пустое `packets` и диапазон, начинающийся с 1, режут первую запись в сокет, то есть
+  тот же ClientHello, на отдельные отправки. Следующие записи Steer не режет.
+  Диапазон, начинающийся позже, на ClientHello не влияет и пропускается.
+- В `lengths` и `delays` до 8 диапазонов, задержка до 1000 мс. Значения вне этих
+  пределов и нулевая последняя длина исключают узел с причиной
+  «негодный fragment в finalmask».
+- Берётся первая маска `fragment`. У `downloadSettings` XHTTP маска своя.
+- В Clash и sing-box этой настройки у узла нет, поэтому для них нарезка не включается.
 
 ## Остальные методы Xray и настройки сокета
 
@@ -90,7 +107,7 @@
 | `xdriveSettings` | `remoteFolder`, `service` (`google-drive`, `s3`, `template`, `local`), `secrets`, `template`, `s3` (`endpoint`, `region`, `bucket`, `pathStyle`), `xmux`. По умолчанию `segmentBytes` 524288, `flushIntervalMs` 20, `pollIntervalMs` 50, `maxPollIntervalMs` 500, `sessionTtlSeconds` 300, `concurrency` 8, `eagerWindowMs` 2000, `holeTimeoutMs` 30000 | Нет транспорта через хранилище объектов |
 | `sockopt` | `mark`, `interface`, `tproxy`, `domainStrategy`, `dialerProxy`, `addressPortStrategy`, `penetrate`, `v6only`, `acceptProxyProtocol`, `trustedXForwardedFor`, `tcpFastOpen`, `tcpKeepAliveInterval`, `tcpKeepAliveIdle`, `tcpCongestion`, `tcpWindowClamp`, `tcpMaxSeg`, `tcpUserTimeout`, `tcpMptcp` | Не читаются. Метку и подложку определяет выход Steer |
 | `sockopt.happyEyeballs`, `sockopt.customSockopt` | Для перебора адресов есть `prioritizeIPv6`, `tryDelayMs`, `interleave`, `maxConcurrentTry`. Для параметров ОС — `system`, `network`, `level`, `opt`, `value`, `type` | Адреса перебирает `trdial.c`. Произвольные параметры ОС из подписки не устанавливаются |
-| `finalmask` | Наборы `tcp`, `udp` и объект `quicParams` | Маски и параметры QUIC не импортируются |
+| `finalmask` | Наборы `tcp`, `udp` и объект `quicParams` | Из `tcp` читается `fragment`, остальные маски и параметры QUIC не импортируются |
 
 ## XHTTP
 
@@ -109,7 +126,7 @@
 | `xPaddingPlacement`, `xPaddingKey`, `xPaddingHeader` | `queryInHeader`, `x_padding`, `X-Padding` при включённой опции | Два специальных варианта | При обычном расположении сессии поддерживаются `queryInHeader`, `header`, `cookie`, `query` |
 | `xPaddingMethod` | `repeat-x` или `tokenish` | Оба в специальных вариантах | Оба при включённой обфускации до 1000 байт. `tokenish` без включения опции по-прежнему исключает узел |
 | `noGRPCHeader` | `false`, в YAML `no-grpc-header` | Игнорировалось | При `true` нет автоматического Content-Type на потоковом POST |
-| `sessionIDPlacement`, `sessionIDKey`, `seqPlacement`, `seqKey` | Оба по умолчанию `path`. Для query/cookie — `x_session`, `x_seq`, для header — `X-Session`, `X-Seq` | Частично | `path` и два сочетания с `seqPlacement=query` из [таблицы клиента](vless.md#формат-подписки). В обоих вариантах можно передать дополнительные `headers` |
+| `sessionIDPlacement`, `sessionIDKey`, `seqPlacement`, `seqKey` | Оба по умолчанию `path`. Для query/cookie — `x_session`, `x_seq`, для header — `X-Session`, `X-Seq` | Частично | `path` и сочетания с `seqPlacement=query` из [таблицы клиента](vless.md#формат-подписки). В обоих вариантах можно передать дополнительные `headers` |
 | `sessionIDTable`, `sessionIDLength` | UUID при пустой таблице. Возможны именованные алфавиты и свой ASCII. В YAML `session-table`, `session-length` | UUID | UUID v4, параметры алфавита и длины не применяются |
 | `uplinkHTTPMethod`, `uplinkDataPlacement`, `uplinkDataKey` | `POST`, `auto`/`body`. Возможны заголовки `X-Data` и cookie `x_data` | Частично | Тело POST или специальный пакетный вариант с заголовками и GET/POST. Данных в cookie нет |
 | `uplinkChunkSize` | В заголовках по умолчанию 3000–4000, в cookie 2048–3072 байта | Фиксировано | В заголовках до 3500 знаков на часть, до 4000 исходных байт на пакет |

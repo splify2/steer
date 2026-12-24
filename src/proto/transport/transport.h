@@ -72,6 +72,19 @@ struct xh_config {
     const struct tr_node *download;
 };
 
+/* Нарезка ClientHello (Xray: finalmask.tcp, маска fragment; раньше — fragment у freedom). Один неизменяемый
+ * экземпляр на набор значений, как у xh_config: в узле только указатель. Правила — как у Xray:
+ *   records=1 (packets "tlshello") — Hello делится на несколько ЗАПИСЕЙ TLS; если задержка одна и нулевая,
+ *             все записи уходят одной отправкой;
+ *   records=0 — та же запись режется на отдельные отправки (сегменты TCP), байты не меняются.
+ * Для куска номер i берётся i-й диапазон длины и задержки (мс), дальше последнего — последний.
+ * split — предел числа кусков, 0 — без предела. */
+#define TR_FRAG_MAX 8
+struct tr_frag {
+    struct xh_range len[TR_FRAG_MAX], delay[TR_FRAG_MAX], split;
+    uint32_t len_n, delay_n, records;
+};
+
 /* Узел глазами транспорта: только то, что касается связи. Указатели — в узел подписки
  * (struct vless_node), без копий: узел живёт дольше любого соединения к нему. */
 struct tr_node {
@@ -115,6 +128,7 @@ struct tr_node {
     const char *encryption;
     const struct xh_config *xh;
     const char *packet_headers;  /* дополнительные заголовки особых профилей packet-up */
+    const struct tr_frag *frag;  /* нарезка ClientHello; NULL — одной записью */
 };
 
 /* Связь: сокет и безопасность над ним — один защищённый поток байт.

@@ -247,4 +247,124 @@ static inline const char *xray_xhttp(struct sj *j, struct vless_node *n, const c
     /* В Xray extra заменяет настройки, кроме host, path и mode. */
     return extra ? extra : settings;
 }
+/* Диапазон Xray (Int32Range): 15, "15" или "10-20". Числа — до max. 0 — разобран. */
+static inline int frag_range(struct sj *j, struct xh_range *out, uint32_t max) {
+    char text[32];
+    sj_ws(j);
+    if (*j->p == '"') {
+        if (sj_str(j, text, sizeof text) || j->cut) return -1;
+    } else {
+        size_t n = strcspn(j->p, ",}] \t\r\n");
+        if (n >= sizeof text) return -1;
+        memcpy(text, j->p, n);
+        text[n] = '\0';
+        j->p += n;
+    }
+    const char *p = text;
+    uint32_t v[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        if (*p < '0' || *p > '9') return -1;
+        while (*p >= '0' && *p <= '9') {
+            v[i] = v[i] * 10u + (uint32_t)(*p++ - '0');
+            if (v[i] > max) return -1;
+        }
+        if (!i) {
+            v[1] = v[0];
+            if (*p != '-') break;
+            v[1] = 0;
+            p++;
+        }
+    }
+    if (*p) return -1;
+    /* Xray принимает и «20-10»: границы меняются местами. */
+    out->from = v[0] < v[1] ? v[0] : v[1];
+    out->to = v[0] < v[1] ? v[1] : v[0];
+    return 0;
+}
+
+static inline int frag_ranges(struct sj *j, struct xh_range *out, uint32_t *cnt, uint32_t max) {
+    int first = 1, rc;
+    *cnt = 0;
+    while ((rc = sj_arr_next(j, &first)) == 0)
+        if (*cnt == TR_FRAG_MAX || frag_range(j, &out[(*cnt)++], max)) return -1;
+    return rc == 1 ? 0 : -1;
+}
+
+#define FRAG_LEN_MAX   65535u
+#define FRAG_DELAY_MAX 1000u    /* мс: дольше рукопожатие не уложилось бы в срок соединения */
+
+/* settings маски fragment. 0 — готово, 1 — Hello эта маска не касается, -1 — негодна. */
+static inline int frag_settings(struct sj *j, struct tr_frag *f) {
+    struct xh_range one_len = {0}, one_delay = {0};
+    char k[32], packets[32] = "";
+    int first = 1, rc;
+    memset(f, 0, sizeof *f);
+    while ((rc = sj_obj_key(j, &first, k, sizeof k)) == 0) {
+        int bad = 0;
+        if (ci_eq(k, "packets")) bad = sj_str(j, packets, sizeof packets) || j->cut;
+        else if (ci_eq(k, "length")) bad = frag_range(j, &one_len, FRAG_LEN_MAX);
+        else if (ci_eq(k, "delay")) bad = frag_range(j, &one_delay, FRAG_DELAY_MAX);
+        else if (ci_eq(k, "lengths")) bad = frag_ranges(j, f->len, &f->len_n, FRAG_LEN_MAX);
+        else if (ci_eq(k, "delays")) bad = frag_ranges(j, f->delay, &f->delay_n, FRAG_DELAY_MAX);
+        else if (ci_eq(k, "maxSplit")) bad = frag_range(j, &f->split, FRAG_LEN_MAX);
+        else sj_skip(j);
+        if (bad) return -1;
+    }
+    if (rc != 1) return -1;
+    if (!f->len_n) { f->len[0] = one_len; f->len_n = 1; }
+    if (!f->delay_n) { f->delay[0] = one_delay; f->delay_n = 1; }
+    if (!f->len[f->len_n - 1].from) return -1;          /* то же требование у Xray */
+    if (ci_eq(packets, "tlshello")) { f->records = 1; return 0; }
+    /* Номера записей в сокет: первая — это и есть ClientHello. Пусто — все. Остальные записи
+     * (Finished, данные) Steer не режет: имени сервера в них нет. */
+    if (!packets[0]) return 0;
+    char quoted[sizeof packets + 2];
+    snprintf(quoted, sizeof quoted, "\"%s\"", packets);
+    struct sj q = { .p = quoted };
+    struct xh_range num;
+    if (frag_range(&q, &num, INT32_MAX) || !num.from) return -1;
+    return num.from == 1 ? 0 : 1;
+}
+
+/* streamSettings.finalmask и параметр fm ссылки: из набора tcp берётся первая маска fragment.
+ * Прочие маски и quicParams к этой связи не применяются, как и раньше. */
+static inline void json_finalmask(struct sj *j, struct vless_node *n) {
+    char k[32];
+    int first = 1, bad = 0;
+    n->frag = NULL;
+    sj_ws(j);
+    if (*j->p != '{') { sj_skip(j); return; }
+    while (!bad && sj_obj_key(j, &first, k, sizeof k) == 0) {
+        sj_ws(j);
+        if (!ci_eq(k, "tcp") || *j->p != '[') { sj_skip(j); continue; }
+        int fa = 1;
+        while (!bad && sj_arr_next(j, &fa) == 0) {
+            sj_ws(j);
+            if (*j->p != '{') { sj_skip(j); continue; }
+            char type[32] = "";
+            const char *settings = NULL;
+            int fm = 1;
+            while (sj_obj_key(j, &fm, k, sizeof k) == 0) {
+                sj_ws(j);
+                if (ci_eq(k, "type")) sj_str_soft(j, type, sizeof type);
+                else {
+                    if (ci_eq(k, "settings") && *j->p == '{') settings = j->p;
+                    sj_skip(j);
+                }
+            }
+            if (n->frag || !ci_eq(type, "fragment")) continue;
+            struct sj body = { .p = settings ? settings : "{}" };
+            struct tr_frag f;
+            int rc = frag_settings(&body, &f);
+            if (rc < 0) bad = 1;
+            else if (!rc) {
+                const char *saved = sl_intern((const char *)&f, sizeof f);
+                if (saved == SL_FULL) sl_mark_cut(n, "нет памяти под настройки fragment", 1);
+                else n->frag = (const void *)saved;
+            }
+        }
+    }
+    if (bad) sl_mark_cut(n, "негодный fragment в finalmask", 1);
+}
+
 #endif

@@ -173,7 +173,8 @@ int sl_xh_setting_bad(const char *key, const char *val);
  * Структуры на границе с net1 остаются прежними. */
 #define SL_XH_NO_GRPC "#xhttp-no-grpc1\n"
 #define SL_XH_PAD_PREFIX "#xhttp-pad1 "
-#define SL_XH_QUERY_PREFIX "#xhttp-query1 "
+/* Метод и набивка, затем имена параметров: сессия («/» — сессия в пути), номер пакета, набивка. */
+#define SL_XH_QUERY_PREFIX "#xhttp-query2 "
 #define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
 enum sl_xh_layout { SL_XH_DEFAULT, SL_XH_HEADER, SL_XH_QUERY };
 static inline enum sl_xh_layout sl_xh_layout_of(const char *stored) {
@@ -240,8 +241,9 @@ static inline int sl_xh_headers_decode(const char *stored, struct sl_xh_headers 
     enum sl_xh_layout layout = sl_xh_layout_of(stored);
     if (layout == SL_XH_DEFAULT) return layout;
     if (layout == SL_XH_QUERY)
-        return sscanf(stored + sizeof(SL_XH_QUERY_PREFIX) - 1, "%c %31s %31s %c",
-                      &out->pad_method, out->seq, out->padding, &tail) == 3 &&
+        return sscanf(stored + sizeof(SL_XH_QUERY_PREFIX) - 1, "%c%c %31s %31s %31s %c",
+                      &out->method, &out->pad_method, out->session, out->seq, out->padding, &tail) == 5 &&
+               (out->method == 'g' || out->method == 'p') &&
                (out->pad_method == 't' || out->pad_method == 'x') ? SL_XH_QUERY : -1;
     return sscanf(stored + sizeof(SL_XH_HEADERS_PREFIX) - 1, "%c%c %31s %31s %31s %31s %31s %c",
                   &out->method, &out->pad_method, out->session, out->seq, out->uplink,
@@ -328,6 +330,7 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->encryption = n->encryption;
     t->xh = n->xh;
     t->packet_headers = n->packet_headers;
+    t->frag = n->frag;
 }
 
 #endif

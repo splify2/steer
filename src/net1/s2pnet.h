@@ -44,7 +44,8 @@
  * net1 спал бы в тысячу раз дольше. */
 /* 1.18: операция raw_fd у dialer_ops и биты DC_RAW_FD (splice после Vision direct) и DC_UDP_CONE (одна
  * UDP-сессия на источник); на старом net1 плагин с ними шёл бы по раскладке без raw_fd. */
-#define S2P_NET_ABI_MINOR 18
+/* 1.19: у узла и его вида для транспорта — frag (нарезка ClientHello, struct tr_frag). */
+#define S2P_NET_ABI_MINOR 19
 /* Версия net1 (major = номер в id) — в s2pver.h: её читает и менеджер плагинов. */
 #include "s2pver.h"
 
@@ -97,6 +98,7 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, offsetof(struct xh_state, mux));
     S2P_FP_MIX(h, offsetof(struct xh_state, up));
     S2P_FP_MIX(h, sizeof(struct xh_config));
+    S2P_FP_MIX(h, sizeof(struct tr_frag));
     S2P_FP_MIX(h, offsetof(struct xh_config, concurrency));
     S2P_FP_MIX(h, offsetof(struct xh_config, connections));
     S2P_FP_MIX(h, offsetof(struct xh_config, reuse));

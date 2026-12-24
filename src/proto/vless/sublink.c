@@ -283,7 +283,7 @@ static const char *const xh_names[] = {
     "sessionPlacement", "sessionIDPlacement", "seqPlacement",
     "uplinkDataPlacement", "xPaddingMethod", "xPaddingObfsMode", "uplinkHTTPMethod",
     "seqKey", "xPaddingKey", "xPaddingPlacement", "sessionIDKey", "uplinkDataKey",
-    "xPaddingHeader", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader"
+    "xPaddingHeader", "sessionKey", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader"
 };
 #define XH_KEYS (sizeof xh_names / sizeof *xh_names)
 struct xh_opts { const char *at[XH_KEYS], *headers, *mux, *interval, *download; };
@@ -397,13 +397,18 @@ static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) 
         xh_key(json, "xPaddingKey", "x_padding", h.padding, 0)) return -1;
     if (!xh_is_value(json, "seqPlacement", "query")) return xh_padding_settings(n, json, &h);
     if (xh_is_value(json, "xPaddingPlacement", "query")) {
-        const char *path_keys[] = { "sessionIDPlacement", "sessionPlacement" };
-        for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
-            if (xh_value(json, path_keys[i], v, sizeof v) < 0 || (*v && strcmp(v, "path"))) return -1;
+        /* sessionPlacement и sessionKey — прежние имена sessionIDPlacement и sessionIDKey. */
+        if (xh_value(json, "sessionIDPlacement", v, sizeof v) < 0 ||
+            (!*v && xh_value(json, "sessionPlacement", v, sizeof v) < 0)) return -1;
+        if (!*v || !strcmp(v, "path")) strcpy(h.session, "/");
+        else if (strcmp(v, "query") || xh_key(json, "sessionKey", "x_session", v, 0) ||
+                 xh_key(json, "sessionIDKey", v, h.session, 0)) return -1;
         if (xh_value(json, "uplinkDataPlacement", v, sizeof v) < 0 ||
-            (*v && strcmp(v, "body") && strcmp(v, "auto")) || h.method != 'p' ||
-            !strcmp(h.seq, h.padding)) return -1;
-        snprintf(n->headers, sizeof n->headers, SL_XH_QUERY_PREFIX "%c %s %s", h.pad_method, h.seq, h.padding);
+            (*v && strcmp(v, "body") && strcmp(v, "auto")) ||
+            !strcmp(h.seq, h.padding) || !strcmp(h.session, h.seq) || !strcmp(h.session, h.padding)) return -1;
+        int len = snprintf(n->headers, sizeof n->headers, SL_XH_QUERY_PREFIX "%c%c %s %s %s",
+                           h.method, h.pad_method, h.session, h.seq, h.padding);
+        if (len < 0 || (size_t)len >= sizeof n->headers) return -1;
         return 0;
     }
     if (!xh_is_value(json, "xPaddingPlacement", "queryInHeader") ||
@@ -493,7 +498,8 @@ static void xh_parse(struct vless_node *n, const char *extra, int nested);
 static const struct tr_node *xh_download(const char *raw) {
     struct vless_node d = {0};
     struct sj j = {.p = raw};
-    const char *tls = NULL, *reality = NULL, *settings = NULL, *split = NULL, *method = NULL;
+    const char *tls = NULL, *reality = NULL, *settings = NULL, *split = NULL, *method = NULL,
+               *mask = NULL;
     int first = 1, rc;
     char key[48];
     while ((rc = sj_obj_key(&j, &first, key, sizeof key)) == 0) {
@@ -514,6 +520,7 @@ static const struct tr_node *xh_download(const char *raw) {
             if (!strcasecmp(key, "realitySettings")) reality = j.p;
             if (!strcasecmp(key, "xhttpSettings")) settings = j.p;
             if (!strcasecmp(key, "splithttpSettings")) split = j.p;
+            if (!strcasecmp(key, "finalmask")) mask = j.p;
             sj_skip(&j);
         }
     }
@@ -530,6 +537,10 @@ static const struct tr_node *xh_download(const char *raw) {
         j.p = sec;
         if (*sec != '{') return NULL;
         xray_security(&j, &d);
+    }
+    if (mask) {
+        j.p = mask;
+        json_finalmask(&j, &d);
     }
     if (!settings) settings = split;
     if (settings) {
@@ -1015,6 +1026,15 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
             free(ex);
         }
         else sl_mark_cut(n, "extra", 1);
+    }
+    /* fm — объект finalmask целиком, как его пишут Xray и Remnawave. */
+    else if (klen == 2 && !strncmp(k, "fm", 2)) {
+        char *d = sl_param_dup(v, vlen);
+        if (d) {
+            struct sj j = { .p = d };
+            json_finalmask(&j, n);
+            free(d);
+        } else sl_mark_cut(n, "fm", 1);
     }
     else return 0;
     return 1;

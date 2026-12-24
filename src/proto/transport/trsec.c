@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -39,6 +40,69 @@ static int sec_none(struct tr_link *l, const struct tr_node *n, const char *alpn
     (void)n; (void)alpn;
     l->plain = 1;
     return 0;
+}
+
+/* Отправить всё. MSG_NOSIGNAL: узел, закрывший соединение до ClientHello, — отказ записи, а не сигнал. */
+static int hello_write(int fd, const unsigned char *d, size_t n) {
+    while (n) {
+        ssize_t w = send(fd, d, n, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return w < 0 && (errno == ECONNRESET || errno == EPIPE) ? TLS13_ECLOSED : TR_EIO;
+        }
+        d += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+/* Случайное из [from, to], обе границы достижимы. */
+static uint32_t frag_pick(const struct xh_range *r) {
+    uint32_t v = 0;
+    if (r->to <= r->from) return r->from;
+    if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v) v = (uint32_t)rand();
+    return r->from + v % (r->to - r->from + 1);
+}
+
+/* Отправить ClientHello (готовая запись TLS), нарезав по правилам узла (struct tr_frag). Хеш
+ * рукопожатия считается по сообщению, а не по записям (RFC 8446, 5.1), поэтому вызывающий
+ * по-прежнему отдаёт в tls13_handshake_auth исходную запись. */
+static int hello_send(int fd, const unsigned char *h, size_t n, const struct tr_frag *f) {
+    if (!f || !f->len_n || !f->delay_n || n <= 5 || h[0] != 22 ||
+        (size_t)(h[3] << 8 | h[4]) + 5 != n) return hello_write(fd, h, n);
+    const int one = f->records && f->delay_n == 1 && !f->delay[0].to;
+    const size_t head = f->records ? 5 : 0;
+    const unsigned char *d = h + head;
+    const size_t total = n - head;
+    const uint32_t split = frag_pick(&f->split);
+    /* Худший случай — куски по байту: заголовок записи на каждый. */
+    unsigned char *out = malloc(one ? total * 6 : total + head);
+    if (!out) return TR_EIO;
+    size_t from = 0, used = 0;
+    int rc = 0;
+    for (uint32_t i = 0; from < total; i++) {
+        size_t len = frag_pick(&f->len[i < f->len_n ? i : f->len_n - 1]);
+        if (!len) len = 1;                      /* нулевой кусок ничего не прячет, а пустая запись запрещена */
+        if (len > total - from || (split && i + 1 >= split)) len = total - from;
+        unsigned char *p = out + used;
+        if (head) {
+            memcpy(p, h, 3);
+            p[3] = (unsigned char)(len >> 8);
+            p[4] = (unsigned char)len;
+        }
+        memcpy(p + head, d + from, len);
+        from += len;
+        if (one) { used += head + len; continue; }
+        if ((rc = hello_write(fd, p, head + len)) != 0) break;
+        uint32_t ms = frag_pick(&f->delay[i < f->delay_n ? i : f->delay_n - 1]);
+        if (ms && from < total) {
+            struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+        }
+    }
+    if (one) rc = hello_write(fd, out, used);
+    free(out);
+    return rc;
 }
 
 /* security=tls — обычный TLS, без Reality, и security=reality.
@@ -126,17 +190,8 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
         te.random = eh->st.random;
     }
 
-    size_t sent = 0;
-    while (sent < send_n) {
-        /* MSG_NOSIGNAL: узел, закрывший соединение до ClientHello, — отказ записи, а не сигнал. */
-        ssize_t w = send(l->fd, send_hello + sent, send_n - sent, MSG_NOSIGNAL);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            hrc = w < 0 && (errno == ECONNRESET || errno == EPIPE) ? TLS13_ECLOSED : TR_EIO;
-            goto out;
-        }
-        sent += (size_t)w;
-    }
+    hrc = hello_send(l->fd, send_hello, send_n, n->frag);
+    if (hrc) goto out;
 
     /* Передаётся наш ПРИВАТНЫЙ ключ, а не готовый секрет: TLS-расписание строится на
      * обмене с эфемерным ключом сервера, который приедет только в ServerHello. */

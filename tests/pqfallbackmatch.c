@@ -21,6 +21,9 @@ extern long tr_nopq_ttl_s;      /* шов trsec.c */
 
 /* ---- заглушки -------------------------------------------------------------------- */
 static char g_cur[64];
+static int g_peer = -1;
+static unsigned char g_ch[4096];
+static size_t g_ch_n;
 static int g_dials, g_hs, g_last_pq, g_short_hello_profile;
 
 const char *transport_strerror(int rc) { (void)rc; return ""; }
@@ -29,11 +32,11 @@ int tr_dial(const char *host, uint16_t port, int timeout_s) {
     g_dials++;
     snprintf(g_cur, sizeof g_cur, "%s", host);
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return TR_ECONNECT;
-    /* Второй конец держим открытым: на закрытый send() Hello вернул бы EPIPE, а не дошёл до заглушки. */
-    static int peer = -1;
-    if (peer >= 0) close(peer);
-    peer = sv[1];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0) return TR_ECONNECT;
+    /* Второй конец держим открытым: на закрытый send() Hello вернул бы EPIPE, а не дошёл до заглушки.
+     * SEQPACKET хранит границы отправок: видно, сколько раз и по сколько байт писали. */
+    if (g_peer >= 0) close(g_peer);
+    g_peer = sv[1];
     return sv[0];
 }
 
@@ -46,7 +49,9 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
     g_short_hello_profile = cfg->plain ? cfg->alpn && !strcmp(cfg->alpn, "h2") :
                             !strcmp(cfg->sni, "www.example.com") && !cfg->alpn;
     *out_len = cfg->pq ? 1760 : 537;
-    memset(out, 0x16, *out_len);
+    for (size_t i = 0; i < *out_len; i++) out[i] = (unsigned char)(i * 7);
+    out[0] = 0x16; out[1] = 3; out[2] = 1;
+    out[3] = (unsigned char)((*out_len - 5) >> 8); out[4] = (unsigned char)(*out_len - 5);
     return 0;
 }
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,
@@ -56,8 +61,10 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
 /* dpi.invalid роняет длинный Hello; dead.invalid молчит на любой; прочие отвечают. */
 int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_t n,
                          const unsigned char *ss, const struct tls13_auth *auth) {
-    (void)t; (void)fd; (void)ch; (void)ss; (void)auth;
+    (void)t; (void)fd; (void)ss; (void)auth;
     g_hs++;
+    g_ch_n = n;                                   /* в хеш рукопожатия обязан уйти исходный Hello */
+    if (n <= sizeof g_ch) memcpy(g_ch, ch, n);
     if (!strcmp(g_cur, "dead.invalid")) return TLS13_ETIMEOUT;
     if (!strcmp(g_cur, "responded.invalid")) return TLS13_EHS_TIMEOUT;
     if ((!strcmp(g_cur, "dpi.invalid") || !strcmp(g_cur, "exp.invalid")) && g_short_hello_profile && n > 1400)
@@ -101,9 +108,64 @@ static int open_to(const char *host, const char *sec, int *dials, int *hs, int *
     return open_profile(host, sec, "www.example.com", NULL, dials, hs, pq);
 }
 
+/* Нарезка ClientHello (struct tr_frag). records: сколько записей TLS дошло; возвращает число отправок,
+ * -1 — байты Hello не собрались обратно, кусок не в [lo, hi] (последний короче lo можно). */
+static int frag_open(const struct tr_frag *f, size_t lo, size_t hi, int *records) {
+    static unsigned char body[4096], msg[16384];
+    struct tr_node n = { .host = "ok.invalid", .port = 443, .type = "ws", .security = "tls",
+                         .sni = "www.example.com", .fp = "firefox", .alpn = "http/1.1", .frag = f };
+    struct tr_link l;
+    if (tr_link_open(&l, &n, "http/1.1", 1) != 0) return -1;
+    int sends = 0, bad = 0;
+    size_t total = 0, last = 0;
+    ssize_t r;
+    *records = 0;
+    while ((r = recv(g_peer, msg, sizeof msg, MSG_DONTWAIT)) > 0) {
+        sends++;
+        if (!f || !f->records) {
+            if (last && last < lo) bad = 1;
+            last = (size_t)r;
+            if (last > hi || total + last > sizeof body) { bad = 1; break; }
+            memcpy(body + total, msg, last); total += last;
+            continue;
+        }
+        for (size_t o = 0; o < (size_t)r; ) {
+            if ((size_t)r - o < 5 || msg[o] != 22 || msg[o + 1] != 3 || msg[o + 2] != 1) { bad = 1; break; }
+            size_t len = (size_t)(msg[o + 3] << 8 | msg[o + 4]);
+            if (last && last < lo) bad = 1;
+            if (!len || len > hi || o + 5 + len > (size_t)r || total + len > sizeof body) { bad = 1; break; }
+            memcpy(body + total, msg + o + 5, len);
+            total += len; last = len; o += 5 + len; (*records)++;
+        }
+        if (bad) break;
+    }
+    close(l.fd);
+    const size_t skip = f && f->records ? 5 : 0;
+    return !bad && total == g_ch_n - skip && !memcmp(body, g_ch + skip, total) ? sends : -1;
+}
+
+static void frag_tests(void) {
+    int rec;
+    check("fragment: без настройки — одна отправка", 1, frag_open(NULL, 1, 4096, &rec));
+    struct tr_frag f = { .len = {{10, 20}}, .delay = {{0, 0}}, .len_n = 1, .delay_n = 1, .records = 1 };
+    check("fragment tlshello 10-20, без задержки: одна отправка", 1, frag_open(&f, 10, 20, &rec));
+    check("  записей TLS — от 88 до 176", 1, rec >= 88 && rec <= 176);
+    f.split = (struct xh_range){3, 3};
+    check("fragment maxSplit=3: одна отправка", 1, frag_open(&f, 10, 4096, &rec));
+    check("  три записи", 3, rec);
+    f.delay[0] = (struct xh_range){1, 1};
+    check("fragment с задержкой: каждая запись отдельно", 3, frag_open(&f, 10, 4096, &rec));
+    struct tr_frag g = { .len = {{100, 100}, {500, 500}}, .delay = {{0, 0}}, .len_n = 2, .delay_n = 1 };
+    check("fragment сегментами 100, затем по 500: пять отправок", 5, frag_open(&g, 100, 500, &rec));
+    struct tr_frag z = { .len = {{0, 0}, {1000, 1000}}, .delay = {{0, 0}}, .len_n = 2, .delay_n = 1, .records = 1 };
+    check("fragment: нулевая длина не даёт пустых записей", 1, frag_open(&z, 1, 1000, &rec));
+    check("  записи 1, 1000 и остаток", 3, rec);
+}
+
 int main(void) {
     unsetenv("STEER_NOPQ");
     int d, h, pq;
+    frag_tests();
 
     /* Срок памяти: 0 — не помнить, каждый раз гибрид и запасной путь (два соединения). */
     tr_nopq_ttl_s = 0;

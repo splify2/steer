@@ -195,7 +195,7 @@ static int xh_request(const struct tr_node *n, struct h2 *h, const struct h2_io 
         }
     }
     fields[count] = (struct h2_header){NULL, NULL};
-    return h2_packet(h, io, x->authority, path, ref, method, method == H2_GET, count ? fields : NULL);
+    return h2_packet(h, io, x->authority, path, ref, method, method == H2_GET && !length, count ? fields : NULL);
 }
 
 static size_t header_base64(char *out, const unsigned char *raw, size_t length) {
@@ -277,21 +277,36 @@ static int header_packet(struct xh_request_state *x, struct h2 *h, const struct 
 static int body_request(struct xh_request_state *x, struct h2 *h, const struct h2_io *io,
                         long long seq, size_t length) {
     char path[2048], size[32];
-    int n;
+    int n, method = H2_POST;
     if (sl_xh_layout_of(x->node.headers) == SL_XH_QUERY) {
         const struct xh_header_state *profile = (const void *)x->node_mem;
         const struct sl_xh_headers *opts = &profile->options;
         char pad[1601];
         int rc = packet_padding(x, pad, sizeof pad, opts->pad_method);
         if (rc) return rc;
-        /* Base62, проверенные имена и десятичный seq не требуют percent-encoding.
+        /* Base62, проверенные имена, UUID и десятичный seq не требуют percent-encoding.
          * url.Values.Encode сортирует имена ключей. Пустую набивку upstream не добавляет. */
-        if (seq < 0 && !*pad) n = snprintf(path, sizeof path, "%s", x->up_path);
-        else if (seq < 0) n = snprintf(path, sizeof path, "%s?%s=%s", x->up_path, opts->padding, pad);
-        else if (!*pad) n = snprintf(path, sizeof path, "%s?%s=%lld", x->up_path, opts->seq, seq);
-        else if (strcmp(opts->padding, opts->seq) < 0)
-            n = snprintf(path, sizeof path, "%s?%s=%s&%s=%lld", x->up_path, opts->padding, pad, opts->seq, seq);
-        else n = snprintf(path, sizeof path, "%s?%s=%lld&%s=%s", x->up_path, opts->seq, seq, opts->padding, pad);
+        char num[24];
+        struct { const char *key, *value; } arg[3];
+        size_t cnt = 0;
+        if (*pad) { arg[cnt].key = opts->padding; arg[cnt++].value = pad; }
+        if (strcmp(opts->session, "/")) { arg[cnt].key = opts->session; arg[cnt++].value = profile->session; }
+        if (seq >= 0) {
+            snprintf(num, sizeof num, "%lld", seq);
+            arg[cnt].key = opts->seq; arg[cnt++].value = num;
+        }
+        for (size_t i = 1; i < cnt; i++)
+            for (size_t k = i; k && strcmp(arg[k].key, arg[k - 1].key) < 0; k--) {
+                const char *key = arg[k].key, *value = arg[k].value;
+                arg[k] = arg[k - 1];
+                arg[k - 1].key = key; arg[k - 1].value = value;
+            }
+        n = snprintf(path, sizeof path, "%s", x->up_path);
+        for (size_t i = 0; i < cnt && n >= 0 && (size_t)n < sizeof path; i++) {
+            int k = snprintf(path + n, sizeof path - (size_t)n, "%c%s=%s", i ? '&' : '?', arg[i].key, arg[i].value);
+            n = k < 0 ? k : n + k;
+        }
+        method = opts->method == 'g' ? H2_GET : H2_POST;
     } else {
         const char *query = xhttp_query(&x->node);
         if (seq < 0) n = snprintf(path, sizeof path, "%s%s", x->up_path, query);
@@ -300,7 +315,7 @@ static int body_request(struct xh_request_state *x, struct h2 *h, const struct h
     if (n < 0 || (size_t)n >= sizeof path) return H2_ETOOBIG;
     snprintf(size, sizeof size, "%zu", length);
     return xh_request(&x->node, h, io, x, path,
-                      seq < 0 ? H2_GET : H2_POST, seq < 0 ? NULL : size);
+                      seq < 0 ? H2_GET : method, seq < 0 ? NULL : size);
 }
 
 /* ---- вторая связь: под выгрузку ------------------------------------------------------- */
@@ -395,6 +410,7 @@ int xh_same_node(const struct tr_node *a, const struct tr_node *b) {
     if (a->port != b->port || a->insecure != b->insecure || a->pad_set != b->pad_set ||
         a->pad_from != b->pad_from || a->pad_to != b->pad_to ||
         a->post_from != b->post_from || a->post_to != b->post_to) return 0;
+    if (a->frag != b->frag && (!a->frag || !b->frag || memcmp(a->frag, b->frag, sizeof *a->frag))) return 0;
     const char *const *left[] = { XH_STRINGS(a) }, *const *right[] = { XH_STRINGS(b) };
     for (size_t i = 0; i < sizeof left / sizeof *left; i++) {
         const char *x = *left[i], *y = *right[i];
@@ -510,7 +526,9 @@ int xh_prepare(struct xh_request_state *x, const struct tr_node *n, enum xhttp_m
     if (layout < 0 || (layout && (x->mode != XH_PACKET_UP || n->pad_to > 1000 ||
                                            n->pad_from > n->pad_to)))
         return H2_EPROTO;
-    if (tr_xhttp_path(n->path, !with_headers, path, sizeof path)) return H2_ETOOBIG;
+    /* Сессия и номер в параметрах: к пути ничего не дописывается, косой черты в конце нет. */
+    const int bare = with_headers || (layout == SL_XH_QUERY && strcmp(profile.options.session, "/"));
+    if (tr_xhttp_path(n->path, !bare, path, sizeof path)) return H2_ETOOBIG;
     memcpy(x->authority, authority, authority_n + 1);
     x->pad_from = n->pad_from;
     x->pad_to = n->pad_to;
@@ -533,7 +551,7 @@ int xh_prepare(struct xh_request_state *x, const struct tr_node *n, enum xhttp_m
         if (!*id && session_id(id, 40)) return H2_EIO;
         strcpy(profile.session, id);
     }
-    const char *suffix = with_headers ? xhttp_query(n) : id;
+    const char *suffix = with_headers ? xhttp_query(n) : bare ? "" : id;
     if (snprintf(x->up_path, sizeof x->up_path, "%s%s", path, suffix) >= (int)sizeof x->up_path)
         return H2_ETOOBIG;
     if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;

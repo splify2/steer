@@ -75,6 +75,17 @@ body_profile(issue, [base + q for q in ('?x_padding=0', '?x_padding=00&x_seq=0',
                                        '?x_padding=0000&x_seq=1')], [None]*3)
 body_profile(issue + '\nx-padding-key: zPad\nseq-key: Seq',
              [base + q for q in ('?zPad=0', '?Seq=0&zPad=00', '?Seq=1&zPad=0000')], [None]*3)
+# Сессия тоже в параметрах, выгрузка — GET с телом: пути ничего не добавляется, имена по алфавиту.
+opts = issue.replace('uplink-http-method: POST', 'uplink-http-method: GET') + '''
+session-placement: query
+session-key: s_id
+seq-key: s_no
+x-padding-key: zpad'''
+for i, (_, h, body, _) in enumerate(requests(opts)):
+    q = ['?s_id=%s&zpad=0', '?s_id=%s&s_no=0&zpad=00', '?s_id=%s&s_no=1&zpad=0000'][i] % session
+    assert h[':method'] == 'GET' and h[':path'] == '/sync/stream' + q, h
+    assert h.get('content-length') == [None, '3', '1'][i] and 'content-type' not in h, h
+    assert body == [b'', b'\x00\xfb\xff', b'\x00'][i]
 base = '/exchange/' + session
 body_profile('path: /exchange/\nmode: auto\nx-padding-bytes: 100-1000',
              [base, base+'/0', base+'/1'],

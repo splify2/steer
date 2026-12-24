@@ -275,11 +275,11 @@ static void xray_upg(struct sj *j, struct upg_cfg *u, int hu) {
 /* Сначала запоминаем начало секций. Выбор транспорта и защиты может идти
  * последним. Из невыбранных секций нельзя брать даже ошибку обрезки. */
 static void xray_stream(struct sj *j, struct vless_node *n) {
-    enum { NET, METHOD, SEC, TLS, REALITY, RAW, TCP, WS, HU, GRPC, XHTTP, SPLIT, COUNT };
+    enum { NET, METHOD, SEC, TLS, REALITY, RAW, TCP, WS, HU, GRPC, XHTTP, SPLIT, FMASK, COUNT };
     static const char *const keys[COUNT] = {
         "network", "method", "security", "tlsSettings", "realitySettings",
         "rawSettings", "tcpSettings", "wsSettings", "httpupgradeSettings",
-        "grpcSettings", "xhttpSettings", "splithttpSettings"
+        "grpcSettings", "xhttpSettings", "splithttpSettings", "finalmask"
     };
     const char *section[COUNT] = {0};
     int first = 1;
@@ -314,6 +314,10 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
     if (sec) {
         j->p = sec;
         xray_security(j, n);
+    }
+    if (section[FMASK]) {
+        j->p = section[FMASK];
+        json_finalmask(j, n);
     }
     first = 1;
     if (!strcmp(n->type, "tcp") && (section[RAW] || section[TCP])) {

@@ -1368,6 +1368,21 @@ int main(void) {
         check_n("extra: верхняя граница POST", 262144, n.post_to);
         snprintf(url, sizeof url, "%s,\"seqKey\":\"x_padding\"}", profile);
         check_n("extra: номер пакета не должен затирать набивку", 1, vless_parse_url(url, &n));
+        struct sl_xh_headers h = {0};
+        snprintf(url, sizeof url, "%s,\"sessionIDPlacement\":\"query\",\"sessionIDKey\":\"s_id\",\"sessionKey\":\"old\","
+                 "\"uplinkHTTPMethod\":\"GET\"}", profile);
+        check_n("extra: сессия в query, выгрузка GET с телом", 0, vless_parse_url(url, &n));
+        check_n("  профиль сохранился", SL_XH_QUERY, sl_xh_headers_decode(n.headers, &h));
+        check("  имя параметра сессии — sessionIDKey", "s_id", h.session);
+        check_n("  метод GET", 'g', h.method);
+        snprintf(url, sizeof url, "%s,\"sessionPlacement\":\"query\"}", profile);
+        check_n("extra: прежнее имя sessionPlacement", 0, vless_parse_url(url, &n));
+        check("  имя параметра по умолчанию", "x_session",
+              sl_xh_headers_decode(n.headers, &h) == SL_XH_QUERY ? h.session : "");
+        snprintf(url, sizeof url, "%s,\"sessionIDPlacement\":\"query\",\"sessionIDKey\":\"x_seq\"}", profile);
+        check_n("extra: сессия не должна затирать номер пакета", 1, vless_parse_url(url, &n));
+        snprintf(url, sizeof url, "%s,\"sessionIDPlacement\":\"cookie\"}", profile);
+        check_n("extra: сессия в cookie не поддержана", 1, vless_parse_url(url, &n));
         snprintf(url, sizeof url, "%s,\"uplinkDataPlacement\":\"cookie\"}", profile);
         check_n("extra: не подменять выгрузку в cookie телом POST", 1, vless_parse_url(url, &n));
     }
@@ -2323,6 +2338,51 @@ int main(void) {
         snprintf(txt, sizeof txt, "vless://%s@h.example:443?security=none#%s", U, big);
         check_n("длинное имя из эмодзи: разобрано", 0, vless_parse_url(txt, &n));
         check_n("  UTF-8 цел", 1, utf8_ok(n.name));
+    }
+
+    /* finalmask.tcp fragment: конфиг Xray и параметр fm ссылки. */
+    {
+        const char *fmt = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"id\":\"u\",\"address\":\"h.example\","
+            "\"port\":443},\"streamSettings\":{\"finalmask\":%s,\"network\":\"ws\",\"security\":\"tls\","
+            "\"tlsSettings\":{\"serverName\":\"h.example\"}}}]}";
+        #define FRAG(s) "{\"tcp\":[{\"type\":\"fragment\",\"settings\":" s "}]}"
+        char js[1024];
+        struct vless_node n, m;
+        struct vless_sub_stats st = {0};
+        const char *std = FRAG("{\"delay\":\"0\",\"length\":\"10-20\",\"packets\":\"tlshello\"}");
+        snprintf(js, sizeof js, fmt, std);
+        check_n("fragment: конфиг Xray принят", 1, vless_parse_sub(js, &n, 1, &st) == 1 && n.frag);
+        if (n.frag) check_n("  записи, 10-20, без задержки", 1, n.frag->records == 1 && n.frag->len_n == 1 &&
+                n.frag->len[0].from == 10 && n.frag->len[0].to == 20 && n.frag->delay_n == 1 &&
+                !n.frag->delay[0].to && !n.frag->split.to);
+        struct tr_node t = {0};
+        sl_tr_node(&n, &t);
+        check_n("  доходит до транспорта", 1, t.frag == n.frag);
+        snprintf(js, sizeof js, "vless://u@h.example:443?security=tls&sni=h.example&fm=%s",
+            "%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C"
+            "%22length%22%3A%2210-20%22%2C%22delay%22%3A0%7D%7D%5D%7D#x");
+        check_n("fragment: fm ссылки — те же настройки, один экземпляр", 1, !vless_parse_url(js, &m) && m.frag == n.frag);
+        snprintf(js, sizeof js, fmt, FRAG("{\"packets\":\"1-3\",\"lengths\":[5,\"40-30\"],\"delays\":[\"1-2\",3],\"maxSplit\":\"4\"}"));
+        check_n("fragment: наборы lengths и delays", 1, vless_parse_sub(js, &n, 1, &st) == 1 && n.frag &&
+                !n.frag->records && n.frag->len_n == 2 && n.frag->len[0].to == 5 && n.frag->len[1].from == 30 &&
+                n.frag->len[1].to == 40 && n.frag->delay_n == 2 && n.frag->delay[1].from == 3 && n.frag->split.to == 4);
+        const char *none[] = { "{}", "null", "{\"tcp\":[]}", "{\"tcp\":[{\"type\":\"noise\",\"settings\":{}}]}",
+            "{\"quicParams\":{\"congestion\":\"bbr\"}}", FRAG("{\"packets\":\"2-3\",\"length\":5}") };
+        for (size_t i = 0; i < sizeof none / sizeof *none; i++) {
+            snprintf(js, sizeof js, fmt, none[i]);
+            check_n("finalmask без нарезки Hello: узел пригоден", 1, vless_parse_sub(js, &n, 1, &st) == 1 && !n.frag);
+        }
+        const char *bad[] = { FRAG("{\"packets\":\"tlshello\"}"), FRAG("{\"packets\":\"tlshello\",\"length\":\"0-9\"}"),
+            FRAG("{\"packets\":\"0-3\",\"length\":5}"), FRAG("{\"packets\":\"x\",\"length\":5}"),
+            FRAG("{\"length\":\"5-\"}"), FRAG("{\"length\":5,\"delay\":60000}"),
+            FRAG("{\"lengths\":[1,2,3,4,5,6,7,8,9]}") };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            snprintf(js, sizeof js, fmt, bad[i]);
+            memset(&st, 0, sizeof st);
+            check_n("негодный fragment: узел пропущен", 0, vless_parse_sub(js, &n, 1, &st));
+            check("  с причиной", "негодный fragment в finalmask", st.reasons[0].reason);
+        }
+        #undef FRAG
     }
 
     /* Восемь цифр YAML помещаются в uint32_t, но не всегда в long на роутере. */

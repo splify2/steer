@@ -90,8 +90,8 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 
 | Форма | Что читается |
 |---|---|
-| список ссылок `vless://` (обычный или base64) | `type`, `security`, `sni`, `fp`, `alpn`, `pcs`, `vcn`, `allowInsecure`, `ech`, `pbk`, `sid`, `flow`, `path`, `host`, `serviceName`, `authority`, `mode`, `extra`, `x_padding_bytes`, `packetEncoding`, `headerType`, `encryption`, `pqv`; процентное кодирование, IPv6 в скобках, эмодзи в имени |
-| конфиг Xray (массив или один объект) | `outbounds` с `protocol: vless`: `vnext`/`users` и актуальная форма `settings.{address,port,id,flow,encryption}`; `streamSettings` (`method` или `network`, `security`, `realitySettings` с `password` или `publicKey` и `mldsa65Verify`, `tlsSettings`, `wsSettings`, `httpupgradeSettings`, `grpcSettings`, `xhttpSettings`/`splithttpSettings`, `rawSettings.header`/`tcpSettings.header`) |
+| список ссылок `vless://` (обычный или base64) | `type`, `security`, `sni`, `fp`, `alpn`, `pcs`, `vcn`, `allowInsecure`, `ech`, `pbk`, `sid`, `flow`, `path`, `host`, `serviceName`, `authority`, `mode`, `extra`, `x_padding_bytes`, `packetEncoding`, `headerType`, `encryption`, `pqv`, `fm` (`fragment`); процентное кодирование, IPv6 в скобках, эмодзи в имени |
+| конфиг Xray (массив или один объект) | `outbounds` с `protocol: vless`: `vnext`/`users` и актуальная форма `settings.{address,port,id,flow,encryption}`; `streamSettings` (`method` или `network`, `security`, `realitySettings` с `password` или `publicKey` и `mldsa65Verify`, `tlsSettings`, `wsSettings`, `httpupgradeSettings`, `grpcSettings`, `xhttpSettings`/`splithttpSettings`, `rawSettings.header`/`tcpSettings.header`, `finalmask.tcp` с маской `fragment`) |
 | конфиг sing-box | `outbounds` с `type: vless`: `server`, `server_port`, `uuid`, `flow`, `packet_encoding`, `tls` (`server_name`, `alpn`, `utls`, `reality`), `transport` (`ws`, `httpupgrade`, `grpc`; `max_early_data` с `early_data_header_name: Sec-WebSocket-Protocol` дают `?ed=`) |
 | Clash / Mihomo YAML | `proxies` с `type: vless`, блоком и потоком `{…}`: `network`, `tls`, `servername`, `client-fingerprint`, `alpn`, `flow`, `packet-encoding`, `encryption`, `reality-opts`, `ws-opts` (включая `v2ray-http-upgrade`), `grpc-opts`, `xhttp-opts`; якоря `&` отбрасываются, алиасы `*` пропускаются |
 
@@ -127,7 +127,7 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 
 | Сессия | Номер пакета | Набивка | Данные пакета |
 |---|---|---|---|
-| `path` (умолчание) | `seqPlacement: query` | `xPaddingPlacement: query` | Тело `POST` без перекодирования. `scMaxEachPostBytes` ограничивает размер пакета, но не требует заполнить его до нижней границы. |
+| `path` (умолчание) или `query` | `seqPlacement: query` | `xPaddingPlacement: query` | Тело `POST` или `GET` без перекодирования. `scMaxEachPostBytes` ограничивает размер пакета, но не требует заполнить его до нижней границы. |
 | `sessionIDPlacement: header` | `seqPlacement: query` | `xPaddingPlacement: queryInHeader` | `uplinkDataPlacement: header`: Base64url без `=`, метод `GET` или `POST`, не более 4000 исходных байт на пакет и не более лимита узла. |
 
 В первом случае GET скачивания идёт на `/путь/<сессия>?x_padding=<набивка>`, а у POST на тот же путь

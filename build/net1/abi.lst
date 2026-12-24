@@ -80,3 +80,5 @@
 1.19.2 1.18 4a653c0317bba4e2 fdd8e1c8f0ab01ad
 # Пересборка к ядру 2.8.2; раскладка и экспорт net1 — как у 1.19.0.
 1.19.3 1.18 4a653c0317bba4e2 fdd8e1c8f0ab01ad
+# ABI 1.19: frag у vless_node и tr_node (нарезка ClientHello, struct tr_frag); экспорт прежний.
+1.20.0 1.19 65b2f19ec98a0e42 fdd8e1c8f0ab01ad
