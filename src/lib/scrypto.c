@@ -112,6 +112,7 @@ size_t sc_aead_key_len(enum sc_aead_alg a) {
     }
     return 0;
 }
+int sc_aead_aes_hw(void) { return (cr_cpu() & CR_CPU_AES) != 0; }
 int sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key) {
     const size_t kn = sc_aead_key_len(a);
     k->alg = 0;

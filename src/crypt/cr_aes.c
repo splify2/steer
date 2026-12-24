@@ -234,7 +234,10 @@ CR_SMALL static void soft_dec(const unsigned char *raw, unsigned nr, const unsig
 
 #if defined(__x86_64__)
 #define CR_HW 1
-#define HW_FN __attribute__((target("aes,pclmul,ssse3,avx")))
+/* Без avx в списке: кодировка VEX здесь ничего не даёт (zig cc, ключи поставки: разница в пределах шума), а
+ * требование AVX отнимало AES-NI у процессоров без него — Atom от Silvermont до Gracemont-без-AVX (J1900, J4125,
+ * N5105, C3000), Westmere, Pentium и Celeron до Tiger Lake. Широкий путь (WIDE_FN) требует AVX2 сам. */
+#define HW_FN __attribute__((target("aes,pclmul,ssse3")))
 typedef __m128i hv;
 #define HV_LD(p) _mm_loadu_si128((const __m128i *)(p))
 #define HV_ST(p, v) _mm_storeu_si128((__m128i *)(p), v)

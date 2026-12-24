@@ -30,7 +30,8 @@ static unsigned detect(void) {
         ymm = (lo & 6) == 6;
     }
     const int avx = ymm && (c1 & (1u << 28));
-    if (avx && (c1 & (1u << 25)) && (c1 & (1u << 1)) && (c1 & (1u << 9))) f |= CR_CPU_AES;
+    /* AES-NI, PCLMULQDQ, SSSE3 — регистры XMM, их ОС сохраняет всегда; AVX аппаратному пути не нужен. */
+    if ((c1 & (1u << 25)) && (c1 & (1u << 1)) && (c1 & (1u << 9))) f |= CR_CPU_AES;
     if ((b7 & (1u << 29)) && (c1 & (1u << 19)) && (c1 & (1u << 9))) f |= CR_CPU_SHA256;
     if (avx && (b7 & (1u << 5))) f |= CR_CPU_AVX2;
     if ((f & CR_CPU_AVX2) && (f & CR_CPU_AES) && (c7 & (1u << 9)) && (c7 & (1u << 10))) f |= CR_CPU_VAES;

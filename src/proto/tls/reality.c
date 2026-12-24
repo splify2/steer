@@ -36,9 +36,6 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/random.h>
-#if defined(__aarch64__)
-#include <sys/auxv.h>
-#endif
 
 #include "scrypto.h"
 #include "reality.h"
@@ -120,20 +117,12 @@ static int cpu_has_aes(void) {
     const char *env = getenv("STEER_CIPHER");
     if (env && !strcmp(env, "aes")) return 1;
     if (env && !strcmp(env, "chacha")) return 0;
-#if defined(__x86_64__) || defined(__i386__)
-    unsigned a = 1, b = 0, c = 0, d = 0;
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    return (c & (1u << 25)) != 0;                 /* AESNI */
-#elif defined(__aarch64__)
-    return (getauxval(AT_HWCAP) & (1ul << 3)) != 0;      /* HWCAP_AES */
-#else
-    /* Всё остальное — включая 32-битный ARM с расширениями криптографии. Вопрос здесь не
-     * «есть ли инструкции у процессора», а «воспользуется ли ими НАША сборка»: аппаратный
-     * путь AES у нас есть только для x86_64 (AES-NI) и aarch64 (ARMv8 Crypto), см.
-     * src/crypt/cr_aes.c. На armv7 с crypto extensions AES у нас программный, то есть медленный,
-     * и объявлять его предпочтительным означало бы выбрать заведомо худший шифр. */
-    return 0;
-#endif
+    /* Вопрос не «есть ли команды у процессора», а «воспользуется ли ими НАША сборка», и отвечает на него сама
+     * реализация (sc_aead_aes_hw -> cr_cpu): аппаратный путь есть на x86_64 (AES-NI + PCLMULQDQ + SSSE3) и на
+     * aarch64 (AES + PMULL). Свой разбор CPUID здесь расходился с ней: бит AES-NI есть, а cr_cpu требовал ещё и
+     * AVX — и на Atom выбирался AES, который шёл программно. На 32-битном ARM с расширениями криптографии AES у
+     * нас программный, и объявлять его предпочтительным значило бы выбрать заведомо худший шифр. */
+    return sc_aead_aes_hw();
 }
 
 /* ---- X25519 --------------------------------------------------------------- */

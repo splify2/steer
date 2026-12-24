@@ -104,7 +104,7 @@ CR_INLINE unsigned cr_verdict(unsigned v) { CR_PUBLIC(&v, sizeof v); return v; }
 
 /* ---- процессор ------------------------------------------------------------------------------- */
 
-#define CR_CPU_AES    1u     /* x86: AES-NI + PCLMUL + SSSE3 + AVX; aarch64: AES + PMULL */
+#define CR_CPU_AES    1u     /* x86: AES-NI + PCLMUL + SSSE3; aarch64: AES + PMULL */
 #define CR_CPU_SHA256 2u     /* x86: SHA-NI + SSE4.1; aarch64: SHA2 */
 #define CR_CPU_AVX2   4u
 #define CR_CPU_VAES   8u     /* x86: VAES и VPCLMULQDQ на 256 битах (AVX2) */

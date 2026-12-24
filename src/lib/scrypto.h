@@ -99,6 +99,10 @@ struct sc_aead {
 };
 /* Длина ключа по алгоритму: 16 или 32. nonce — всегда 12 байт, тег — всегда 16. */
 size_t sc_aead_key_len(enum sc_aead_alg a);
+/* Пойдёт ли AES-GCM ЭТОЙ сборки командами процессора. Единственное место, где это решается: кто выбирает
+ * между AES-GCM и ChaCha20-Poly1305 (порядок наборов в Hello, xsteer, VMess auto), обязан спрашивать здесь, а не
+ * читать CPUID сам, — иначе «процессор умеет» и «реализация воспользуется» расходятся. */
+int    sc_aead_aes_hw(void);
 int    sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key);
 void   sc_aead_free(struct sc_aead *k);
 /* На месте: buf шифруется (расшифровывается) там же, где лежит. Тег — отдельным указателем, и
