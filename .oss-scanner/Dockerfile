@@ -1,6 +1,6 @@
 # Сборка ядра steer для OSS Scanner (github.com/anthropics/oss-scanner): контекст — корень репозитория,
 # исходники в /src. Сеть есть только на этом шаге, поэтому всё, что нужно стендам, ставится здесь же:
-# исходники wolfSSL и ngtcp2 (для внешних модулей и разделяемой раскладки) качаются скриптами build/*/fetch.sh
+# исходники ngtcp2 (для разделяемой раскладки) и wolfSSL (эталон стендов) качаются скриптами build/*/fetch.sh
 # со сверкой sha256.
 FROM debian:bookworm
 ENV DEBIAN_FRONTEND=noninteractive

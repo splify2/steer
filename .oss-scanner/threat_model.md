@@ -26,7 +26,7 @@ Untrusted input (attacker-controlled), most important first:
    from root-only callers does not.
 
 ## Components that matter most / least
-- Most: `src/proto/*`, `src/tunnel`, `src/dnsd`, `src/model/srs.c`, subscription parsers.
+- Most: `src/crypt` (own cryptography, X.509), `src/proto/*` (own TLS 1.3 in `src/proto/tls`), `src/tunnel`, `src/dnsd`, `src/model/srs.c`, subscription parsers.
 - Less: `src/daemon` (local control), `src/cli`, `build/`, `tests/`.
 - Out of scope: `src/third_party/` (vendored libyaml), wolfSSL/ngtcp2 themselves (fetched by
   `build/*/fetch.sh`), `tools/`.

@@ -1322,14 +1322,6 @@
    "Message": "Array overrun is possible. The value of 'i' index could reach _."
   },
   {
-   "CodeCurrent": 443723874,
-   "CodeNext": 2678928017,
-   "CodePrev": 3012480433,
-   "ErrorCode": "V600",
-   "FileName": "scrypto.c",
-   "Message": "Consider inspecting the condition. The 'steer_wolfssl_abi' pointer is always not equal to NULL."
-  },
-  {
    "CodeCurrent": 87621445,
    "CodeNext": 2754935586,
    "CodePrev": 3100495324,
@@ -2872,14 +2864,6 @@
    "ErrorCode": "V1065",
    "FileName": "xswire.h",
    "Message": "Expression can be simplified, check '_' and similar operands."
-  },
-  {
-   "CodeCurrent": 4292080035,
-   "CodeNext": 125,
-   "CodePrev": 3044461621,
-   "ErrorCode": "V614",
-   "FileName": "quic.c",
-   "Message": "Uninitialized buffer 'tmpbuffer' used. Consider checking the second actual argument of the 'wolfSSL_write_early_data' function."
   },
   {
    "CodeCurrent": 1208190009,

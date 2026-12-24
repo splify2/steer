@@ -104,4 +104,4 @@ STEER_ARCH=x86_64 ./build.sh
 
 ## Лицензия
 
-[GPL-3.0](LICENSE). У libyaml, wolfSSL и ngtcp2 свои лицензии.
+[GPL-3.0](LICENSE). У libyaml и ngtcp2 свои лицензии (MIT). wolfSSL (GPL-3.0) нужна только стендам, в поставку не входит.

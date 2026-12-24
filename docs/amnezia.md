@@ -131,4 +131,4 @@ AMNEZIAWG_GO=../amneziawg-go make awg-userspace-memory
 AMNEZIAWG_GO=../amneziawg-go make awg-userspace-interop
 ```
 
-Нужны Go, cgo и wolfSSL проекта. Для готового архива wolfSSL задайте `WOLFSSL_LIBRARY` с соседним файлом `.cflags`. Тесты не создают настоящий TUN и не требуют root.
+Нужны Go и cgo. Тесты не создают настоящий TUN и не требуют root.

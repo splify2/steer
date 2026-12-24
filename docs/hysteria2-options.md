@@ -54,7 +54,7 @@ QUIC располагаются на верхнем уровне исходящ�
 | `quic.maxIdleTimeout` по умолчанию 30 с | `idle_timeout` | `maxIdleTimeout` 30 с | Только `silence` | 4–120 с у узла. Явный `silence` приоритетнее, в том числе при пробе выхода |
 | `quic.keepAlivePeriod` по умолчанию 10 с | `keep_alive_period` | `keepAlivePeriod`, при 0 клиент Xray не задаёт 10 с | Минимум из 10 с и трети простоя | Период 2–60 с, не больше трети простоя. Короткий срок сервера также учитывается |
 | `quic.disablePathMTUDiscovery`, по умолчанию false | `disable_path_mtu_discovery`, `initial_packet_size` | `disablePathMTUDiscovery` | Нет настройки | Пробы PMTU включены. Отключаются через `disablePathMTUDiscovery=1`, поле sing-box или `disable-mtu-discovery: true` в Mihomo. Начальный размер пакета не задаётся |
-| `quic.disableChromeParrot` по умолчанию false | `disable_chrome_parrot` | `disableChromeParrot` | Нет | TLS wolfSSL и QUIC ngtcp2 без имитации Chrome |
+| `quic.disableChromeParrot` по умолчанию false | `disable_chrome_parrot` | `disableChromeParrot` | Нет | Свой TLS и QUIC ngtcp2 без имитации Chrome |
 | `DisableGSO` в core, в приложении связан с mimic | — | `disableGSO` | Автоматически | `disableGSO=1` выключает UDP_SEGMENT. По умолчанию доступность определяет ядро. Приём через GRO настраивается независимо |
 | Ограничения входящих потоков и stateless reset | `max_concurrent_streams` | `maxIncomingStreams`, `disableStatelessReset` | Нет настройки | Из подписки не настраиваются |
 | `quic.sockopts.bindInterface`, `fwmark`, `fdControlUnixSocket` | Поля Dial, в том числе `bind_interface`, `routing_mark`, `detour` | `sockopt` | Метка от steer | Маршрут и метку задаёт выход steer. Ограничения пути sing-box могут приводить к пропуску узла |
@@ -99,7 +99,7 @@ sing-box `f2f39e6` (`option/hysteria2.go`, `option/http.go`, `protocol/hysteria2
 ## Проверка на loopback
 
 `make hy2-interop-local-test` использует локальные переменные `HY2_SERVER`, `SING_BOX`
-(исполняемые файлы), `NGTCP2_LIBRARY`, `WOLFSSL_LIBRARY` (архивы с соседними `.cflags`).
+(исполняемые файлы), `NGTCP2_LIBRARY` (архив с соседним `.cflags`).
 Нужны Python 3 и openssl. Сценарий запускает два независимых сервера на 127.0.0.1,
 создаёт временный сертификат и передаёт события непосредственно дайлеру без TUN.
 Проверяются первое открытие TCP и UDP при `lazy`, рост обоих окон с 16 до 64 КиБ

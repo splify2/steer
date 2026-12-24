@@ -66,7 +66,7 @@ opkg install /tmp/luci-app-steer_${V}_all.ipk
 | демон и вся логика ядра: компилятор спеки, применение, watchdog, резолвер, инструменты, менеджер плагинов | `/usr/sbin/steerd` |
 | клиент управляющего сокета (то, что вы набираете как `steer`) | `/usr/sbin/steer` |
 | ссылка на `steerd`, которая отвечает только на инструменты и команды плагинов | `/usr/sbin/steer-tools` |
-| библиотеки ядра и криптографии (модель спеки, TLS, QUIC); wolfSSL и ngtcp2 из них берёт и плагин `net1` | `/usr/lib/libsteer.so.*`, `/usr/lib/libsteer-wolfssl.so.*`, `/usr/lib/libsteer-ngtcp2.so.*` |
+| библиотеки ядра и криптографии (модель спеки, TLS, QUIC, стек туннелей; вторую берут и плагины) | `/usr/lib/libsteer.so.*`, `/usr/lib/libs2p-net.so.1` |
 | служба, реакция на события сети, список настроек для sysupgrade | `/etc/init.d/steer`, `/etc/hotplug.d/iface/95-steer`, `/lib/upgrade/keep.d/steer` |
 | подписанные архивы плагинов и их индекс | `/usr/share/steer/seed` |
 | открытые ключи официальных репозиториев плагинов | `/usr/share/steer/keys` |
@@ -574,30 +574,29 @@ N` (номер таблицы — в `/var/lib/steer/registry`): в таблиц
 ```sh
 make                      # нативная сборка для разработки
 make test                 # весь набор стендов, офлайн: без роутера, без сети, без nft
-make ext-test             # стенды расширенной части на настоящем wolfSSL (скачивается со сверкой суммы)
-make libs-test            # разделяемая раскладка (библиотеки и плагины) на хосте, на настоящем wolfSSL
+make ext-test             # стенды расширенной части против wolfSSL (скачивается со сверкой суммы)
+make libs-test            # разделяемая раскладка (библиотеки и плагины) на хосте
 ./build.sh                # пакеты всех архитектур (нужен Docker); STEER_ARCH=<арх> — одной
 ```
 
 Роутерные сборки — musl через кросс-тулчейн zig. Ядро и программы плагинов — динамические
 бинарники: загрузчик musl (`/lib/ld-musl-<арх>.so.1`) берётся из самой прошивки, а `libsteer.so` и
-`libsteer-wolfssl.so` лежат в пакете `steer-core`. Версию libc под релиз OpenWrt подбирать не нужно,
+`libs2p-net.so.1` лежат в пакете `steer-core`. Версию libc под релиз OpenWrt подбирать не нужно,
 но нужен musl 1.2 и новее (OpenWrt 22.03 и новее): на 32-битных архитектурах бинарники берут из libc
 символы времени 64 бит (`__clock_gettime64` и соседи), которых в musl 1.1 нет.
 
 Скрипт пишет пакеты в `out/`. Для сборки архивов плагинов укажите путь к [`s2p`](https://github.com/splify2/plugin-sdk) через `S2P`, `PATH` или `../plugin-sdk/bin/s2p`. Без утилиты локальная сборка пропустит архивы. Тестовые подписи не подходят для официального каталога. Подробности в [build/pack-s2p.sh](../build/pack-s2p.sh).
 
-Криптография — [wolfSSL](https://github.com/wolfSSL/wolfssl), собранная из исходников выпуска со
-своими опциями: версия и контрольная сумма архива — в `build/wolfssl/fetch.sh`, опции — в
-`build/wolfssl/user_settings.h`. В пакете роутера это `libsteer-wolfssl.so` внутри `steer-core`
-(`steerd` ходит по HTTPS сам).
+Криптография и TLS 1.3 — свои (`src/crypt`, `src/proto/tls`), сторонней криптобиблиотеки в пакетах нет: устройство,
+правила и проверки — в [architecture.md](architecture.md#криптография). [wolfSSL](https://github.com/wolfSSL/wolfssl)
+и OpenSSL нужны только стендам, как эталоны (`build/wolfssl`).
 
 ## Лицензия
 
 steer распространяется под [GNU GPL v3](../LICENSE). Сторонний код: libyaml
-(`src/third_party/libyaml`, лицензия MIT), wolfSSL (GPLv3) и ngtcp2 (лицензия MIT, с нашим патчем
-Brutal), которые в дереве не лежат, а скачиваются и собираются из исходников (версии и суммы —
-`build/wolfssl/fetch.sh`, `build/ngtcp2/fetch.sh`).
+(`src/third_party/libyaml`, лицензия MIT) и ngtcp2 (лицензия MIT, с нашим патчем
+Brutal), которая в дереве не лежит, а скачивается и собирается из исходников (версия и сумма —
+`build/ngtcp2/fetch.sh`). Стенды так же скачивают wolfSSL (GPLv3), в пакеты она не попадает.
 
 ## Документация
 

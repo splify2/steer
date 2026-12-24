@@ -9,10 +9,9 @@
 Прогон на машине разработки (нужна лицензия PVS-Studio, `pvs-studio-analyzer credentials`):
 
 ```sh
-export STEER_WOLFSSL=<исходники wolfSSL, как для make ext-test>
 pvs-studio-analyzer trace -o /tmp/steer.trace -- make -B all ext-syntax libs-test
 pvs-studio-analyzer analyze -f /tmp/steer.trace -o /tmp/steer.pvs -j8 \
-    -s build/pvs/steer.suppress.json -e src/third_party -e /usr -e "$STEER_WOLFSSL"
+    -s build/pvs/steer.suppress.json -e src/third_party -e /usr
 plog-converter -t fullhtml -a 'GA:1,2,3;64:1,2,3;OP:1,2,3' -o /tmp/steer-pvs /tmp/steer.pvs
 ```
 
