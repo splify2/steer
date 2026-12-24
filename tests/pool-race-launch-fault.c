@@ -32,6 +32,7 @@ static int real_probe(void *arg, int id, char *why, size_t cap) {
     if (rc && poison) {
         /* Hostile diagnostic only; never change a real network result. */
         snprintf(why, cap, "PRIVATE 192.0.2.77/peer \"\\\n\xff: %0250d", 1);
+        dprintf(2, "RACE-POISON %ld %d 1\n", (long)getpid(), id);
     }
     return rc;
 }

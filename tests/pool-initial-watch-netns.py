@@ -388,7 +388,10 @@ rules: [{ name: body, to: targets, out: path }]
             mode('deny')
             before_exit()
             require(sorted(marks(b'PROBE')) == [(0,0),(1,0)] and probes() == (2 if proto == 'vless' else 1)
-                    and b'PRIVATE 192.0.2.77' in (LOG/'daemon.log').read_bytes(), 'missing actual negative control')
+                    and sorted(marks(b'POISON')) == [(0,1),(1,1)], 'missing actual negative control')
+            # Чужой текст причины журнал не повторяет: вместо него — отсылка к status.
+            log = (LOG/'daemon.log').read_bytes()
+            require(b'PRIVATE' not in log and b"see the reason in 'steer status'" in log, 'hostile reason in the log')
             h = down('ни один узел подписки не отвечает')
             note('PASS exhausted', pid=pid, health=h); return
     initial = []
