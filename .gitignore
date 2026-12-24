@@ -242,3 +242,8 @@ build/awg-cross/
 build/awgconf-test.o
 
 build/xsdatabench
+
+# Рабочий каталог разработки и сборки стендов своей криптографии (tests/crypt).
+/.context/
+/build/crkat/
+/build/ctcheck.d/
