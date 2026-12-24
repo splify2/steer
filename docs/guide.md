@@ -21,7 +21,7 @@ df -h /overlay /tmp
 |---|---|
 | AArch64 | `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a73`, `aarch64_cortex-a76`, `aarch64_generic` |
 | ARM | `arm_cortex-a7`, `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a9`, `arm_cortex-a9_neon`, `arm_cortex-a9_vfpv3-d16` |
-| MIPS | `mipsel_24kc`, `mips_24kc` |
+| MIPS | `mipsel_24kc`, `mips_24kc`, `mips64_octeonplus` |
 | x86 | `x86_64` |
 
 Нужны Linux с поддержкой NAT в `inet` (от 5.2), musl 1.2 или новее и доступ к репозиториям OpenWrt для установки зависимостей `nftables`, `ip-full`, `conntrack`, `kmod-nft-queue` и `kmod-tun`. Модули ядра Linux должны соответствовать прошивке. Для [коннектора](#обновление) сначала проверьте версию пакета.

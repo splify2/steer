@@ -12,6 +12,7 @@
 ### Сборка
 
 - Пакеты и плагины для `aarch64_cortex-a76` — Raspberry Pi 5 (#53).
+- Пакеты и плагины для `mips64_octeonplus` — Ubiquiti EdgeRouter Lite, 4, 6P и UniFi USG (#48).
 
 ## 2.8.1
 

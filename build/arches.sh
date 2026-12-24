@@ -7,6 +7,7 @@
 ISAS="
 mipsel_24kc:mipsel-linux-musl:mips32r2+soft_float
 mips_24kc:mips-linux-musl:mips32r2+soft_float
+mips64_octeonplus:mips64-linux-musl:octeon+soft_float
 aarch64_cortex-a53:aarch64-linux-musl:cortex_a53
 aarch64_cortex-a72:aarch64-linux-musl:cortex_a72
 aarch64_cortex-a73:aarch64-linux-musl:cortex_a73
@@ -25,6 +26,7 @@ x86_64:x86_64-linux-musl:baseline
 interp_of() {  # ТРОЙКА MCPU
     case "$1" in
         mipsel-linux-musl*)     echo /lib/ld-musl-mipsel-sf.so.1 ;;
+        mips64-linux-musl*)     echo /lib/ld-musl-mips64-sf.so.1 ;;
         mips-linux-musl*)       echo /lib/ld-musl-mips-sf.so.1 ;;
         aarch64-linux-musl*)    echo /lib/ld-musl-aarch64.so.1 ;;
         arm-linux-musleabihf*)  echo /lib/ld-musl-armhf.so.1 ;;

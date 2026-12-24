@@ -109,7 +109,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: splify2/plugin-sdk
-          ref: 27e7bf806fbb3878a77adbdff75f9107144cac79
+          ref: c009bf44d3bfce8cb0c5a3a402b379db7b81f8a7
           path: .plugin-sdk
       - uses: actions/setup-go@v5
         with:

@@ -24,6 +24,7 @@
     "arm_cortex-a9_vfpv3-d16",
     "mipsel_24kc",
     "mips_24kc",
+    "mips64_octeonplus",
     "x86_64"
   ],
   "libs": [
