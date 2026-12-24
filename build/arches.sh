@@ -10,6 +10,7 @@ mips_24kc:mips-linux-musl:mips32r2+soft_float
 aarch64_cortex-a53:aarch64-linux-musl:cortex_a53
 aarch64_cortex-a72:aarch64-linux-musl:cortex_a72
 aarch64_cortex-a73:aarch64-linux-musl:cortex_a73
+aarch64_cortex-a76:aarch64-linux-musl:cortex_a76
 aarch64_generic:aarch64-linux-musl:baseline
 arm_cortex-a7:arm-linux-musleabi:cortex_a7+soft_float-neon-vfp4-vfp3-vfp2-vfp2sp-vfp3d16-vfp3d16sp-vfp3sp-vfp4d16-vfp4d16sp-vfp4sp-fp16-fpregs-d32-fp64
 arm_cortex-a7_neon-vfpv4:arm-linux-musleabihf:cortex_a7
