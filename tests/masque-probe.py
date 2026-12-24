@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as t:
     net = pkg / "plugins/net1/lib/libs2p-net.so.1"
     env = dict(os.environ, LD_LIBRARY_PATH=f"{net.parent}:{pkg}")
     objs = pkg / "obj/plug-proxy"
-    objs = [objs / f"src_proto_proxy_{x}.c.o" for x in ("pxmasque", "pxmqx509")]
+    objs = [objs / f"src_proto_proxy_{x}.c.o" for x in ("pxmasque", "pxmqx509")] + [objs / "src_lib_log.c.o"]
     for name in ("probe", "session"):
         sp.run(
             [

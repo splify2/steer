@@ -62,8 +62,8 @@ static uint64_t renewed;
 static int short_lived,extended,revoked,logged;
 static void journal(void *arg,const char *line) {
     (void)arg;
-    if (strstr(line,"обновлён без отключения")) extended++;
-    if (strstr(line,"подписанный отзыв")) logged++;
+    if (strstr(line,"renewed without a disconnect")) extended++;
+    if (strstr(line,"signed revocation")) logged++;
 }
 static int persist(void *arg,const char *p,size_t n) {
     (void)arg;

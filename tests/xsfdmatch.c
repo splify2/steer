@@ -71,7 +71,7 @@ ssize_t __wrap_write(int fd,const void *p,size_t n) {
 static int eof_log,eof_stats;
 static void log_line(void *arg,const char *line) {
     CHECK(arg==tun);
-    if (strstr(line,"поток закрылся")) {
+    if (strstr(line,"stream closed")) {
         eof_log++;
         CHECK(write(stop[1],"x",1)==1);
     }

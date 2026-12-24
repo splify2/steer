@@ -13,7 +13,7 @@ if [ "${1:-}" = perf ] || [ "${1:-}" = perf-build ]; then
     export STEER_XNODE_PACKET="$host/xsperf"
 fi
 cc -O2 $trace -DXS_PERF_STATS -Wall -Wextra -Werror -Wl,--gc-sections $(make -s print-inc) "$main" "$obj"/src_proto_*.o \
-    "$obj"/src_plugkit_plugkit.c.o "$obj"/src_plugkit_pkjson.c.o "$obj"/src_lib_ctlcall.c.o \
+    "$obj"/src_plugkit_plugkit.c.o "$obj"/src_plugkit_pkjson.c.o "$obj"/src_lib_ctlcall.c.o "$obj"/src_lib_log.c.o \
     "$host/plugins/net1/lib/libs2p-net.so.1" -lpthread -o "$STEER_XNODE_PACKET"
 root=$(realpath "${XSTEER_GO:-../xsteer-go}")
 if [ "${1:-}" = perf ] || [ "${1:-}" = perf-build ]; then
