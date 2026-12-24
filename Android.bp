@@ -123,6 +123,7 @@ cc_defaults {
         "src/daemon/recon.c",
         "src/daemon/rulewd.c",
         "src/daemon/foprobe.c",
+        "src/daemon/foalive.c",
         "src/daemon/gaiw.c",
         "src/daemon/urltest.c",
         "src/daemon/fogroup.c",

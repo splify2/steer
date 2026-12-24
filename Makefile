@@ -487,7 +487,7 @@ $(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_
 # Проход сторожа — автомат на цикле событий: с ним компонуются цикл (loop.c), ожидания
 # (foprobe.c), рабочий поток имён (gaiw.c) и rtnetlink (rtnl.c). Всё, что из них полезло бы в
 # ядро или в сеть, стенд подменяет швами failover_int.h.
-FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/wandev.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
+FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/foalive.c src/daemon/wandev.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
                      src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/exitview.c src/daemon/urltest.c src/lib/nftvmap.c \
                      src/daemon/folat.c
 $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h src/daemon/folat.h \
@@ -538,10 +538,12 @@ $(BUILD)/clock64match: tests/clock64match.c src/daemon/loop.c src/daemon/loop.h 
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/clock64match.c src/daemon/loop.c src/daemon/helpers.c -Wl,--gc-sections -Wl,--wrap=clock_gettime -Wl,--wrap=timerfd_settime
 
-$(BUILD)/foprobematch: tests/foprobematch.c src/daemon/foprobe.c src/daemon/foprobe.h src/daemon/loop.c \
+FOPROBEMATCH_SRC := tests/foprobematch.c src/daemon/foprobe.c src/daemon/foalive.c src/daemon/urltest.c \
+                    src/daemon/gaiw.c src/kinds/grpurl.c src/daemon/loop.c
+$(BUILD)/foprobematch: $(FOPROBEMATCH_SRC) src/daemon/foprobe.h src/daemon/foalive.h src/daemon/urltest.h \
                        src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ $(FOPROBEMATCH_SRC) -lpthread
 
 # Замер urltest (src/daemon/urltest.c): свой цикл и ответчики на 127.0.0.1 — см. шапку стенда.
 $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urltest.h src/kinds/grpurl.c \

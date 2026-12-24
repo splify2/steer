@@ -145,6 +145,8 @@ struct urltest {
     /* Пока идёт urltest_start, итог не отдаётся обратным вызовом, а запоминается: договор —
      * «NULL и итог в *ms», когда замер кончился сразу. */
     int in_start, done, res;
+    int pinned;                 /* urltest_start_pinned: адрес узла задан, годен только 204 */
+    struct in_addr src;         /* ...и адрес, с которого соединяться */
 };
 
 /* ПРИЧИНА НЕУДАЧИ — строкой, для журнала. Замер отвечает числом (-1 — не измерилось), и по числу
@@ -202,18 +204,18 @@ static void ut_timeout(struct loop *l, struct loop_timer *t, void *arg) {
 }
 
 /* Строка статуса «HTTP/1.x NNN …»: годен ли ответ. */
-static int status_ok(const char *b, size_t n) {
+static int status_ok(const char *b, size_t n, int only204) {
     if (n < 12 || strncmp(b, "HTTP/1.", 7) != 0 || b[8] != ' ') return 0;
     if (b[9] < '0' || b[9] > '9' || b[10] < '0' || b[10] > '9' || b[11] < '0' || b[11] > '9')
         return 0;
     int code = (b[9] - '0') * 100 + (b[10] - '0') * 10 + (b[11] - '0');
-    return code == 204 || code == 200;
+    return code == 204 || (code == 200 && !only204);
 }
 
 /* Почему ответ негоден: код статуса, если он есть, иначе «не HTTP». */
 static void ut_status_why(struct urltest *u) {
     if (u->bn >= 12 && !strncmp(u->buf, "HTTP/1.", 7) && u->buf[8] == ' ')
-        ut_why(u, "ответ %.3s вместо 204/200", u->buf + 9);
+        ut_why(u, "ответ %.3s вместо %s", u->buf + 9, u->pinned ? "204" : "204/200");
     else
         ut_why(u, "ответ не похож на HTTP");
 }
@@ -265,7 +267,7 @@ static void ut_recv(struct urltest *u) {
             int64_t ms = u->t_first - u->t0;
             if (ms < 0) ms = 0;
             if (ms > INT_MAX) ms = INT_MAX;
-            int ok = status_ok(u->buf, u->bn);
+            int ok = status_ok(u->buf, u->bn, u->pinned);
             if (!ok) ut_status_why(u);
             ut_finish(u, ok ? (int)ms : -1);
             return;
@@ -346,6 +348,16 @@ static void ut_connect(struct urltest *u, const struct sockaddr_storage *a) {
             return;
         }
     }
+    if (u->pinned) {
+        struct sockaddr_in s4 = { .sin_family = AF_INET, .sin_addr = u->src };
+        steer_sock_mark(fd, 0);              /* бит «не твой» системному zapret */
+        if (bind(fd, (struct sockaddr *)&s4, sizeof(s4)) != 0) {
+            ut_why(u, "адрес устройства %s: %s", u->dev, strerror(errno));
+            close(fd);
+            ut_finish(u, -1);
+            return;
+        }
+    }
     u->t0 = loop_now_ms();
     int rc = connect(fd, (struct sockaddr *)&u->dst, dl);
     if (rc != 0 && errno != EINPROGRESS) {
@@ -382,8 +394,9 @@ static void ut_gai_cb(void *arg, const struct kind_name *names, size_t n) {
     ut_connect(u, &names[0].addr);
 }
 
-struct urltest *urltest_start(struct loop *l, const char *url, int fam, uint32_t mark,
-                              const char *dev, int timeout_ms, urltest_cb cb, void *arg, int *ms) {
+static struct urltest *ut_start(struct loop *l, const char *url, int fam, uint32_t mark, const char *dev,
+                                const struct in_addr *pin, const struct in_addr *src, int timeout_ms,
+                                urltest_cb cb, void *arg, int *ms) {
     *ms = -1;
     g_why[0] = '\0';
     struct urltest_url pu;
@@ -409,6 +422,7 @@ struct urltest *urltest_start(struct loop *l, const char *url, int fam, uint32_t
     u->cb = cb;
     u->arg = arg;
     u->fd = -1;
+    if (pin) { u->pinned = 1; u->src = *src; }
     u->tm = loop_timer_new(l, ut_timeout, u);
     if (!u->tm) {
         snprintf(g_why, sizeof(g_why), "нет памяти");
@@ -429,11 +443,12 @@ struct urltest *urltest_start(struct loop *l, const char *url, int fam, uint32_t
     u->in_start = 1;
     struct sockaddr_storage a;
     memset(&a, 0, sizeof(a));
-    struct in_addr a4;
+    struct in_addr a4 = {0};
+    if (pin) a4 = *pin;
     if (!u->req_n) {
         ut_why(u, "запрос не уместился в буфер");
         ut_finish(u, -1);
-    } else if (inet_pton(AF_INET, pu.host, &a4) == 1) {
+    } else if (pin || inet_pton(AF_INET, pu.host, &a4) == 1) {
         /* Литерал IPv4 — замера по IPv6 у такого адреса нет: AAAA не спросить. */
         if (fam == AF_INET6) {
             ut_finish(u, -1);
@@ -468,6 +483,22 @@ struct urltest *urltest_start(struct loop *l, const char *url, int fam, uint32_t
         return NULL;
     }
     return u;
+}
+
+struct urltest *urltest_start(struct loop *l, const char *url, int fam, uint32_t mark,
+                              const char *dev, int timeout_ms, urltest_cb cb, void *arg, int *ms) {
+    return ut_start(l, url, fam, mark, dev, NULL, NULL, timeout_ms, cb, arg, ms);
+}
+
+struct urltest *urltest_start_pinned(struct loop *l, const char *url, const char *ip, const char *src,
+                                     const char *dev, int timeout_ms, urltest_cb cb, void *arg, int *ms) {
+    struct in_addr a, s;
+    *ms = -1;
+    if (strncmp(url, "http://", 7) || inet_pton(AF_INET, ip, &a) != 1 || inet_pton(AF_INET, src, &s) != 1) {
+        snprintf(g_why, sizeof(g_why), "адрес проверки негоден");
+        return NULL;
+    }
+    return ut_start(l, url, AF_INET, 0, dev, &a, &s, timeout_ms, cb, arg, ms);
 }
 
 void urltest_cancel(struct urltest *u) {

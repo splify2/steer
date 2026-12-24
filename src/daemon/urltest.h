@@ -30,6 +30,11 @@ typedef void (*urltest_cb)(void *arg, int ms);
  * блокируется ни на миг. */
 struct urltest *urltest_start(struct loop *l, const char *url, int fam, uint32_t mark,
                               const char *dev, int timeout_ms, urltest_cb cb, void *arg, int *ms);
+/* Тот же запрос — вопросом «есть ли за устройством интернет» (foalive.c): к адресу IPv4 ip без
+ * разрешения имени (в url оно — только для Host), с адреса src через устройство dev. Годен ровно
+ * ответ 204: 200 отдаёт и страница портала. Только http://. Возврат и cb — как у urltest_start. */
+struct urltest *urltest_start_pinned(struct loop *l, const char *url, const char *ip, const char *src,
+                                     const char *dev, int timeout_ms, urltest_cb cb, void *arg, int *ms);
 /* Отменить идущий замер: сокет, таймер, разрешение имени и поток HTTPS снимаются, cb не
  * зовётся. NULL — ничего. */
 void urltest_cancel(struct urltest *u);

@@ -161,7 +161,7 @@ DAEMON_SRC := src/compile/groups.c src/compile/generate.c src/compile/balance.c 
               $(DNSD_SRC) src/daemon/failover.c src/tools/aggregate.c src/tools/output_file.c \
               src/tools/srsread.c src/daemon/ctl.c \
               src/daemon/conns.c src/daemon/loop.c src/daemon/state.c src/daemon/watchd.c src/daemon/exitwatch.c src/daemon/recon.c src/daemon/rulewd.c src/daemon/wandev.c \
-              src/daemon/foprobe.c src/daemon/gaiw.c src/daemon/urltest.c src/daemon/fogroup.c src/daemon/exitview.c src/lib/nftvmap.c \
+              src/daemon/foprobe.c src/daemon/foalive.c src/daemon/gaiw.c src/daemon/urltest.c src/daemon/fogroup.c src/daemon/exitview.c src/lib/nftvmap.c \
               src/daemon/folat.c src/daemon/plugso.c $(MODCMD_SRC)
 LIBSTEER_OWN_SRC := $(MODEL_SPEC_SRC) src/cli/cli.c src/cli/azimport.c src/lib/amnezia.c src/tools/hwid.c src/lib/ctlcall.c \
                     $(KINDS_OWN_SRC)

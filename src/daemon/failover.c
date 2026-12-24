@@ -50,6 +50,7 @@
 #include "rtnl.h"
 #include "loop.h"
 #include "foprobe.h"
+#include "foalive.h"
 #include "gaiw.h"
 #include "failover_int.h"
 #include "fostate.h"
@@ -245,7 +246,8 @@ struct fo_hsrc fo_hsrc_files = { &files_hops };
  * совпадает с видом выхода, который его назвал.
  *
  * Для kind=interface (wireguard, openvpn и т.п.)
- * ICMP годится: ядро проксирует его вместе с TCP/UDP. Для kind=vless ICMP НЕ проходит
+ * ICMP обычно годится: ядро проксирует его вместе с TCP/UDP; туннелю, который ICMP не везёт
+ * (TrustTunnel и другие прокси за TUN), отвечает запасной запрос HTTP (foalive.c). Для kind=vless ICMP НЕ проходит
  * вовсе — туннель завершает TCP у себя и наружу соединяется сокетом, поэтому пинг к
  * внешнему адресу через VLESS-устройство всегда теряется. Та же самая «не отвечает» на
  * рабочем туннеле, что и с masquerade для traceroute, только по отношению к ICMP целиком.
@@ -311,7 +313,7 @@ const struct output *out_for_device(const struct spec *sp, const struct output *
  * наличию устройства: врать в сторону «сломано» здесь дороже всего — при on_fail=drop это
  * blackhole работающему выходу. Туннель, который завершает TCP у себя (vless), — пробой TCP,
  * а под демоном, чей клиент сам следит за узлом, — словом клиента, без пробы (fostate.h, watch);
- * остальное — пробой ICMP. */
+ * остальное — эхом ICMP, а если оно молчит — запросом HTTP (foalive.c). */
 int (*g_health_probe)(const struct spec *, const struct output *, const char *);
 
 /* Работает ли системный обход (любой nfqws) — нужен on_fail=zapret у выходов с устройством. */
@@ -2010,12 +2012,6 @@ static void fo_emit(fo_event_fn ev, void *arg, enum fo_ev_kind kind, const struc
  * считается — предел ожидания прежний, — и за шаг она одна: пачка событий от одного ifup не
  * превращается в пачку проб. */
 
-#define ICMP_PROBE_TIMEOUT_MS 3000                     /* как у прежнего `ping -W 3` */
-/* Эхо-запросов на цель за её срок: сразу, через секунду и через две. Одна датаграмма теряется и
- * на исправном туннеле (очередь под нагрузкой, смена ключей, предел ICMP у адресата), а цель,
- * записанная мёртвой по одной потере, — половина пути к перезапуску туннеля. Три потери подряд
- * у одной цели и три у другой — это уже не случайность. Срок цели и прохода не вырос. */
-#define ICMP_PROBE_TRIES 3
 #define TCP_PROBE_TIMEOUT_MS  (TCP_PROBE_TIMEOUT * 1000)
 #define REVIVE_WAIT_STEPS 10
 #define REVIVE_STEP_MS 1000
@@ -2245,6 +2241,7 @@ struct fo_run {
         int net;                      /* приговор здоровья — от пробы в сеть (ICMP, TCP), а не от помощника или вида */
         char src[64];
         struct foprobe *p;
+        struct foalive *al;           /* здоровье устройства системы: ICMP и HTTP */
         unsigned mark;                /* проба TCP: метка выхода с KC_TCP_REDIR (0 — через устройство) */
         const struct output *m;       /* замер: член группы (метка — у именованного) */
         struct folat_m *fm;           /* замер: идущий urltest члена (IPv4 и, если надо, IPv6) */
@@ -2330,33 +2327,13 @@ static void hp_tcp_cb(void *arg, int ok, int ms) {
     fo_step(r);
 }
 
-static void hp_icmp_cb(void *arg, int ok, int ms);
-
-static int hp_icmp_next(struct fo_run *r) {
-    for (; PROBE_TARGETS[r->hp.ti]; r->hp.ti++) {
-        int ok = 0;
-        r->hp.p = foprobe_icmp(r->l, r->hp.dev, r->hp.src, PROBE_TARGETS[r->hp.ti],
-                               ICMP_PROBE_TIMEOUT_MS, ICMP_PROBE_TRIES, hp_icmp_cb, r, &ok);
-        if (r->hp.p) return 1;
-        if (ok) break;
-    }
-    r->res = PROBE_TARGETS[r->hp.ti] != NULL;
-    probe_rule_clear(r);
-    return 0;
-}
-
-static void hp_icmp_cb(void *arg, int ok, int ms) {
-    (void)ms;
+/* Проба устройства системы: эхо ICMP и, если оно молчит, HTTP (foalive.c). */
+static void hp_alive_cb(void *arg, int ok) {
     struct fo_run *r = arg;
-    r->hp.p = NULL;
-    if (ok) {
-        r->res = 1;
-        r->probe_ok = 1;
-        probe_rule_clear(r);
-    } else {
-        r->hp.ti++;
-        if (hp_icmp_next(r)) return;
-    }
+    r->hp.al = NULL;
+    r->res = ok;
+    if (ok) r->probe_ok = 1;
+    probe_rule_clear(r);
     fo_step(r);
 }
 
@@ -2438,7 +2415,13 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
     if (!device_src(dev, r->hp.src, sizeof(r->hp.src))) return 0;
     r->hp.path_error = probe_rule_set(r, &path);
     if (r->hp.path_error) { r->hp.net = 0; return 0; }
-    return hp_icmp_next(r);
+    int ok = 0;
+    r->hp.al = foalive_start(r->l, dev, r->hp.src, hp_alive_cb, r, &ok);
+    if (r->hp.al) return 1;
+    r->res = ok;
+    if (ok) r->probe_ok = 1;
+    probe_rule_clear(r);
+    return 0;
 }
 
 /* Здоровье кандидата k текущего выхода. У группы v2 — приговор прохода самого члена в этом же
@@ -2657,6 +2640,7 @@ static struct fo_run *run_new(struct loop *l, struct spec *sp, struct fo_store *
 
 static void run_free(struct fo_run *r) {
     if (r->hp.p) foprobe_cancel(r->hp.p);
+    foalive_cancel(r->hp.al);
     if (r->hp.fm) folat_member_cancel(r->hp.fm);
     probe_rule_clear(r);
     if (r->rv.sp) fospawn_cancel(r->rv.sp);
