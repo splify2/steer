@@ -9,7 +9,7 @@ build_one() (
     cd "$1"; binary=$2; . ./build/sources.sh
     set -- -O2 -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections
     for inc in $(profile_var INC_DIRS); do set -- "$@" "-I$inc"; done
-    ${CC:-cc} "$@" -Itests "$dir/driver.c" src/lib/evline.c src/lib/jsonw.c $(profile_var PLATFORM_SRC) -Wl,--gc-sections -pthread -ldl -o "$binary"
+    ${CC:-cc} "$@" -Itests "$dir/driver.c" src/lib/evline.c src/proto/whyen.c src/lib/jsonw.c $(profile_var PLATFORM_SRC) -Wl,--gc-sections -pthread -ldl -o "$binary"
 )
 build_one "$here" "$dir/B"
 if [ "$#" = 0 ]; then "$dir/B"; exit; fi
