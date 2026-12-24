@@ -175,10 +175,12 @@ CORE_SRC := $(DAEMON_SRC) $(LIBSTEER_BASE_SRC)
 # Поэтому отдельной переменной (tests/buildmatch.sh сверяет каталоги ядра с base вместе с ней). Ключей сборки
 # у файлов нет: ускорение под процессор включается атрибутами функций и выбирается при запуске (cr_cpu.c).
 # Списка два — по цене такта: через CRYPTO_HOT_SRC идёт каждый байт (или рукопожатие, где -Os заметен:
-# P-256 и ML-KEM на aarch64 — в полтора раза), остальному -Os ничего не стоит.
+# P-256 и ML-KEM на aarch64 — в полтора раза; X25519 и проверка Ed25519 на 32-битных — в 1,2–1,3 раза по числу
+# команд: -Os оставляет fe_add/fe_sub циклами и зовёт memcpy), остальному -Os ничего не стоит.
 CRYPTO_HOT_SRC := src/lib/scrypto.c src/crypt/cr_cpu.c src/crypt/cr_mp.c src/crypt/cr_aes.c src/crypt/cr_ghash.c \
-                  src/crypt/cr_chacha.c src/crypt/cr_sha2.c src/crypt/cr_keccak.c src/crypt/cr_ecdsa.c src/crypt/cr_mlkem.c
-CRYPTO_COLD_SRC := src/crypt/cr_sha1.c src/crypt/cr_25519.c src/crypt/cr_rsa.c src/crypt/cr_mldsa.c src/crypt/cr_x509.c
+                  src/crypt/cr_chacha.c src/crypt/cr_sha2.c src/crypt/cr_keccak.c src/crypt/cr_ecdsa.c src/crypt/cr_mlkem.c \
+                  src/crypt/cr_25519.c
+CRYPTO_COLD_SRC := src/crypt/cr_sha1.c src/crypt/cr_rsa.c src/crypt/cr_mldsa.c src/crypt/cr_x509.c
 CRYPTO_SRC := $(CRYPTO_HOT_SRC) $(CRYPTO_COLD_SRC)
 
 # Общее для обеих ролей: формат кадра, конфигурация, маршрутизация, рукопожатие, соединение
