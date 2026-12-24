@@ -279,7 +279,7 @@ static int link_try(struct tr_link *l, const struct tr_node *n, const char *alpn
     int dbg = log_debug_on();
     if (dbg) clock_gettime(CLOCK_MONOTONIC, &a);
     int rc = tr_security(n->security)->handshake(l, n, alpn);
-    if (dbg) {
+    if (dbg && strcmp(n->security, "none")) {
         clock_gettime(CLOCK_MONOTONIC, &b);
         log_debug("%s:%u: %s handshake %s%s in %lld ms%s", n->host, (unsigned)n->port, n->security,
                   rc ? "failed: " : "done", rc ? why_en(transport_strerror(rc)) : "",
