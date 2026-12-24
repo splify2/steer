@@ -180,6 +180,7 @@ while True:
     hdr = data[:2] + b'\x81\x80' + data[4:6] + b'\x00\x01\x00\x00\x00\x00'
     ip = sys.argv[2] if len(sys.argv) > 2 else "203.0.113.99"
     ans = b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + bytes(int(x) for x in ip.split("."))
+    if data[12:18] == b'\x05short': ans = ans[:6] + (15).to_bytes(4, 'big') + ans[10:]
     s.sendto(hdr + data[12:qend] + ans, addr)
 PY
 cat > "$tmp/client.py" <<'PY'
@@ -269,6 +270,22 @@ sleep 0.3
 check "real-ip: клиенту — настоящий адрес" 100.64.0.7 "$rv"
 check "real-ip: элемент «адрес . udp . 50000-65535» со сроком" yes \
     "$(rels | grep -q '100.64.0.7 . udp . 50000-65535 timeout' && echo yes || echo "no: $(rels)")"
+# Срок: повтор ответа с тем же TTL (60 с) сдвигает его в ядре, короткий ответ (15 с) другого имени на тот
+# же адрес — не сокращает, а ответ в ту же секунду элемент не переписывает (timed_element, nftnl.c).
+rleft() { rels | sed -n 's/.*100\.64\.0\.7 \. udp \. 50000-65535 timeout [0-9a-z]* expires \([0-9a-z]*\).*/\1/p' |
+          awk '{ print ($1 ~ /^1m/ ? 60 : int($1)) }'; }
+sleep 3
+ask a.voice.example >/dev/null
+check "real-ip: повтор ответа продлевает срок в составном наборе" yes \
+    "$(l="$(rleft)"; [ "$l" -ge 58 ] && echo yes || echo "остаток $l")"
+check "real-ip: другое имя, короткий TTL — тот же адрес" 100.64.0.7 "$(ask short.voice.example)"
+check "real-ip: короткий ответ другого имени срок не сокращает" yes \
+    "$(l="$(rleft)"; [ "$l" -gt 30 ] && echo yes || echo "остаток $l")"
+gen() { nft monitor >"$tmp/mon" 2>/dev/null & MPID=$!; sleep 0.3
+        ask a.voice.example >/dev/null; ask a.voice.example >/dev/null; sleep 0.3
+        kill "$MPID"; wait "$MPID" 2>/dev/null; grep -c "add element" "$tmp/mon"; }
+ask a.voice.example >/dev/null
+check "real-ip: частый повтор не переписывает элемент" 0 "$(gen)"
 nft flush set inet steer "$RS"
 check "real-ip: набор правил заменён — элемента нет" no \
     "$(rels | grep -q '100.64.0.7 ' && echo yes || echo no)"

@@ -433,12 +433,13 @@ uint32_t set_ttl_clamp(uint32_t ttl) {
 /* Общее тело nft_add_element и nft_add_element6: ключ в порядке сети, alen — 4 или 16. */
 int nft_last_add_rc;
 
-static int timed_element(const char *set, const uint8_t *key, size_t alen, uint64_t timeout_ms);
+static int timed_element(const char *set, const uint8_t *key, const uint8_t *key_end, size_t klen,
+                         uint64_t timeout_ms);
 
 static int add_element(const char *set_name, const void *key_net, size_t alen, uint32_t ttl) {
     /* 0 — постоянный элемент: без NFTA_SET_ELEM_TIMEOUT. */
     uint64_t timeout_ms = ttl ? (uint64_t)set_ttl_clamp(ttl) * 1000 : 0;
-    int rc = timeout_ms ? timed_element(set_name, key_net, alen, timeout_ms)
+    int rc = timeout_ms ? timed_element(set_name, key_net, NULL, alen, timeout_ms)
                         : elem_msg(NFT_MSG_NEWSETELEM, g_nft_table, set_name,
                                    key_net, alen, 1, NULL, 0);
     if (rc == -EINVAL)
@@ -535,16 +536,18 @@ static void concat_key6(uint8_t out[24], const uint8_t addr[16], uint8_t proto, 
 static int concat_element(int add, const char *set_name, const uint8_t *key,
                           const uint8_t *key_end, size_t klen, uint32_t ttl) {
     if (g_nlk_fd < 0) return -1;
-    uint8_t buf[NFTLK_MSG_CAP];
-    uint64_t timeout_ms = 0;
-    if (add && ttl) timeout_ms = (uint64_t)(ttl > 86400 ? 86400 : ttl) * 1000;
-    uint32_t seq = nftlk_seq_reserve(1);
-    size_t len = nftlk_concat_build(buf, sizeof(buf), seq,
-                                    add ? NFT_MSG_NEWSETELEM : NFT_MSG_DELSETELEM,
-                                    g_nft_table, set_name, key, key_end, klen, timeout_ms);
-    uint8_t *msgs[1] = { buf };
     int err = 0;
-    if (nftlk_txn(msgs, &len, 1, seq, &err) != 0) return -1;
+    if (add && ttl) {
+        err = timed_element(set_name, key, key_end, klen, (uint64_t)set_ttl_clamp(ttl) * 1000);
+    } else {
+        uint8_t buf[NFTLK_MSG_CAP];
+        uint32_t seq = nftlk_seq_reserve(1);
+        size_t len = nftlk_concat_build(buf, sizeof(buf), seq,
+                                        add ? NFT_MSG_NEWSETELEM : NFT_MSG_DELSETELEM,
+                                        g_nft_table, set_name, key, key_end, klen, 0);
+        uint8_t *msgs[1] = { buf };
+        if (nftlk_txn(msgs, &len, 1, seq, &err) != 0) return -1;
+    }
     if (err != 0 && dbg())
         fprintf(stderr, "nftlk: concat element %s %s: error=%d (%s)\n", add ? "add" : "del",
                 set_name, err, strerror(-err));
@@ -602,19 +605,30 @@ int nft_concat_element6(int add, const char *set_name, const uint8_t addr[16],
  * common case — same backend as last time — costs one add that the kernel
  * answers EEXIST to, and the uncommon case costs a delete plus an add.
  * Both addrs are HOST order here. */
+/* Сообщение об элементе любого вида: с key_end — составной ключ (nftlk_concat_build), без него —
+ * адрес обычного набора или элемент карты. */
+static size_t any_build(uint8_t *buf, size_t cap, uint32_t seq, uint16_t type, const char *table,
+                        const char *name, const void *k, const void *key_end, const void *d,
+                        size_t klen, int interval, uint64_t timeout_ms) {
+    if (key_end) return nftlk_concat_build(buf, cap, seq, type, table, name, k, key_end, klen, timeout_ms);
+    return nftlk_elem_build(buf, cap, seq, type, table, name, k, klen, interval, d, timeout_ms);
+}
+
 /* Общая транзакция для замены значения карты fake-IP и срока адреса real-IP.
- * k, d — ключ и значение в порядке сети, alen — 4 или 16. У набора d == NULL. */
-static int put_element(const char *table, const char *name, const void *k, const void *d,
-                       size_t alen, int interval, uint64_t timeout_ms, int replace) {
+ * k, d — ключ и значение в порядке сети, klen — длина ключа. У набора d == NULL; key_end — конец
+ * составного ключа (или NULL). */
+static int put_element(const char *table, const char *name, const void *k, const void *key_end,
+                       const void *d, size_t klen, int interval, uint64_t timeout_ms, int replace) {
+    if (g_nlk_fd < 0) return -ENOTCONN;
+    uint8_t add[NFTLK_MSG_CAP];
     if (replace) {
-        if (g_nlk_fd < 0) return -ENOTCONN;
-        uint8_t del[NFTLK_MSG_CAP], add[NFTLK_MSG_CAP];
+        uint8_t del[NFTLK_MSG_CAP];
         uint32_t seq = nftlk_seq_reserve(2);
         size_t lens[2];
-        lens[0] = nftlk_elem_build(del, sizeof(del), seq, NFT_MSG_DELSETELEM, table,
-                                   name, k, alen, interval, NULL, 0);
-        lens[1] = nftlk_elem_build(add, sizeof(add), seq + 1, NFT_MSG_NEWSETELEM,
-                                   table, name, k, alen, interval, d, timeout_ms);
+        lens[0] = any_build(del, sizeof(del), seq, NFT_MSG_DELSETELEM, table, name, k, key_end, NULL,
+                            klen, interval, 0);
+        lens[1] = any_build(add, sizeof(add), seq + 1, NFT_MSG_NEWSETELEM, table, name, k, key_end, d,
+                            klen, interval, timeout_ms);
         uint8_t *msgs[2] = { del, add };
         int errs[2] = { 0, 0 };
         if (nftlk_txn(msgs, lens, 2, seq, errs) != 0) return -ETIMEDOUT;
@@ -626,7 +640,12 @@ static int put_element(const char *table, const char *name, const void *k, const
          * anything else leaves the old mapping in place and fails the update. */
         if (errs[0] != -ENOENT) return errs[0] ? errs[0] : errs[1];
     }
-    int rc = elem_msg(NFT_MSG_NEWSETELEM, table, name, k, alen, interval, d, timeout_ms);
+    uint32_t seq = nftlk_seq_reserve(1);
+    size_t len = any_build(add, sizeof(add), seq, NFT_MSG_NEWSETELEM, table, name, k, key_end, d, klen,
+                           interval, timeout_ms);
+    uint8_t *msgs[1] = { add };
+    int rc = 0;
+    if (nftlk_txn(msgs, &len, 1, seq, &rc) != 0) return -ETIMEDOUT;
     if (d && rc == -EEXIST) {
         /* Present with the value we wanted (known_real told us so, or a restart
          * lost our bookkeeping and the kernel kept the mapping) — desired state. */
@@ -637,7 +656,7 @@ static int put_element(const char *table, const char *name, const void *k, const
 
 static int map_set(const char *table, const char *map_name, const void *k, const void *d,
                    size_t alen, int changed) {
-    return put_element(table, map_name, k, d, alen, 0, 0, changed);
+    return put_element(table, map_name, k, NULL, d, alen, 0, 0, changed);
 }
 
 int nft_map_set_element(const char *map_name, uint32_t fake_host,
@@ -696,11 +715,12 @@ static const struct nlattr *nla_find(const uint8_t *p, size_t len, uint16_t type
  * начало, 1 — его маркер конца, исключающий), у карты без интервалов — сам элемент. 0 — найдено,
  * ключ в out, *timed — у элемента есть срок, и если data не NULL — значение элемента карты в data
  * (alen байт), *has_data — оно было в ответе; -ENOENT — такого ключа нет; иное — отказ ядра или ответа нет
- * (-ETIMEDOUT). left_ms — остаток срока в миллисекундах, если нужен.
+ * (-ETIMEDOUT). data_attr — что класть в data: значение карты (NFTA_SET_ELEM_DATA) или конец
+ * составного ключа (NFTA_SET_ELEM_KEY_END). left_ms — остаток срока в миллисекундах, если нужен.
  * Обычный запрос, не транзакция: GET в пакет не входит. */
 static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key, size_t alen,
-                          int end, uint8_t *out, int *timed, uint8_t *data, int *has_data,
-                          uint64_t *left_ms) {
+                          int end, uint8_t *out, int *timed, uint16_t data_attr, uint8_t *data,
+                          int *has_data, uint64_t *left_ms) {
     if (has_data) *has_data = 0;
     if (g_nlk_fd < 0) return -ENOTCONN;
     const char *fam_str, *tbl_str;
@@ -778,7 +798,7 @@ static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key
             }
             if (((f & NFT_SET_ELEM_INTERVAL_END) != 0) != (end != 0)) return -ENOENT;
             if (data && has_data) {
-                const struct nlattr *da = nla_find(NLA_PAY(e1), NLA_PLEN(e1), NFTA_SET_ELEM_DATA);
+                const struct nlattr *da = nla_find(NLA_PAY(e1), NLA_PLEN(e1), data_attr);
                 const struct nlattr *dv = da ? nla_find(NLA_PAY(da), NLA_PLEN(da), NFTA_DATA_VALUE)
                                              : NULL;
                 if (dv && NLA_PLEN(dv) == alen) {
@@ -793,7 +813,7 @@ static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key
 
 static int nftlk_get_bound(const char *table, const char *set, const uint8_t *key, size_t alen,
                            int end, uint8_t *out, int *timed) {
-    return nftlk_get_elem(table, set, key, alen, end, out, timed, NULL, NULL, NULL);
+    return nftlk_get_elem(table, set, key, alen, end, out, timed, 0, NULL, NULL, NULL);
 }
 
 /* ---- элемент карты подмены — по тому, что стоит в ядре ------------------------------------------
@@ -821,7 +841,7 @@ static int map_ensure(const char *table, const char *map_name, const void *k, co
                       size_t alen) {
     uint8_t got_k[16], cur[16];
     int timed = 0, has = 0;
-    int rc = nftlk_get_elem(table, map_name, k, alen, 0, got_k, &timed, cur, &has, NULL);
+    int rc = nftlk_get_elem(table, map_name, k, alen, 0, got_k, &timed, NFTA_SET_ELEM_DATA, cur, &has, NULL);
     if (rc == 0 && has) {
         if (!memcmp(cur, d, alen)) return 0;
         rc = map_set(table, map_name, k, d, alen, 1);
@@ -841,19 +861,39 @@ int nft_set_has(const char *set_name, const void *key_net, size_t alen) {
     return nftlk_get_bound(g_nft_table, set_name, key_net, alen, 0, got, &timed) == 0;
 }
 
-/* В real-ip несколько имён делят один ключ набора. Повторный NEW с тем же timeout
- * на Linux 6.12 не сдвигает expiration, а с меньшим — сокращает срок для всех имён.
- * Сверяем остаток в ядре, в том числе при восстановлении после смены таблицы.
- * Постоянные префиксы не трогаем. Удаление запрашивает обе границы [key, key+1)
- * одной транзакцией с добавлением: нет точной пары — ядро откатит удаление. */
-static int timed_element(const char *set, const uint8_t *key, size_t alen, uint64_t timeout_ms) {
-    uint8_t start[16];
+/* СРОК АДРЕСА REAL-IP. Несколько имён делят один ключ набора, а повторный NEW с тем же ключом срока
+ * не продлевает: до Linux 6.12 ядро отвечает EEXIST и оставляет прежний, 6.12 с меньшим сроком его
+ * сокращает — для всех имён сразу. Поэтому сверяем остаток в самом ядре (в памяти его не узнать
+ * после смены таблицы) и заменяем элемент, только если остаток меньше нужного. Замена — удаление и
+ * вставка одной транзакцией: набор ни на миг не остаётся без адреса.
+ *
+ * key_end — конец составного ключа «адрес . протокол . порты» у канала с портами; NULL — адрес
+ * обычного набора. Покрытое постоянным префиксом не трогаем. У составного ключа найденный элемент
+ * может быть чужим ящиком портов, лежащим поверх: заменять нечего, вставку решает ядро.
+ *
+ * Не прочиталось (кроме «нет такого») — вставляем как есть: лишний EEXIST безвреден, а адрес, не
+ * попавший в набор, ушёл бы мимо выхода.
+ *
+ * TIMED_SLACK_MS. Память dnsd считает срок целыми секундами, ядро — миллисекундами, и остаток почти
+ * всегда меньше нужного на доли секунды: без запаса каждый ответ из кэша переписывал бы элемент. */
+#define TIMED_SLACK_MS 1000
+
+static int timed_element(const char *set, const uint8_t *key, const uint8_t *key_end, size_t klen,
+                         uint64_t timeout_ms) {
+    uint8_t start[24], end[24];
     uint64_t left = 0;
-    int timed = 0;
-    int rc = nftlk_get_elem(g_nft_table, set, key, alen, 0, start, &timed, NULL, NULL, &left);
-    if (rc && rc != -ENOENT) return rc;
-    if (!rc && (!timed || left >= timeout_ms || memcmp(start, key, alen))) return 0;
-    return put_element(g_nft_table, set, key, NULL, alen, 1, timeout_ms, rc == 0);
+    int timed = 0, has_end = 0;
+    int found = nftlk_get_elem(g_nft_table, set, key, klen, 0, start, &timed, NFTA_SET_ELEM_KEY_END,
+                               end, &has_end, &left) == 0;
+    if (found) {
+        int same = !memcmp(start, key, klen) &&
+                   (!key_end || !memcmp(has_end ? end : start, key_end, klen));
+        if (same && timed && left >= timeout_ms) return 0;
+        if (!key_end && (!timed || !same)) return 0;
+        found = same && timed;
+    }
+    return put_element(g_nft_table, set, key, key_end, NULL, klen, !key_end,
+                       timeout_ms + TIMED_SLACK_MS, found);
 }
 
 int nft_map_ensure_element(const char *map_name, uint32_t fake_host, uint32_t real_host) {

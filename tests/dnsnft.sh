@@ -396,6 +396,13 @@ check "g. повтор A с тем же TTL продлевает срок в я�
     "$([ "$(remaining "$set_r6" "$r4")" -ge 58 ] && echo yes || echo no)"
 check "g. повтор AAAA с тем же TTL продлевает срок в ядре" yes \
     "$([ "$(remaining "${set_r6}6" "$r6")" -ge 58 ] && echo yes || echo no)"
+# Ответы, идущие подряд, элемент не переписывают: у срока запас в секунду (timed_element, nftnl.c).
+nft monitor > "$tmp/mon" 2>/dev/null & NMPID=$!
+sleep 0.3
+for i in 1 2 3 4 5; do python3 "$tmp/client.py" "$LPORT6" r6.io >/dev/null; done
+sleep 0.2
+kill "$NMPID"; wait "$NMPID" 2>/dev/null
+check "g. частый повтор ответа не переписывает элемент" 0 "$(grep -c 'add element' "$tmp/mon")"
 check "g. другое имя с коротким TTL — тот же IPv4" "$r4" "$(python3 "$tmp/client.py" "$LPORT6" short.r6.io)"
 check "g. другое имя с коротким TTL — тот же IPv6" "$r6" "$(ask6 short.r6.io)"
 check "g. второе имя не сокращает срок общего IPv4" yes \
