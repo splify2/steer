@@ -1,7 +1,8 @@
 /* Замер слоя примитивов (src/lib/scrypto.h): один и тот же текст линкуется со своей криптографией и с прежней
  * wolfSSL (tests/crypt/bench.sh), поэтому «до» и «после» отличаются только реализацией.
  *
- *     crbench [мс на замер]        SC_BENCH_SOFT=1 — без расширений процессора (только своя сборка) */
+ *     crbench [мс на замер]        SC_BENCH_SOFT=1 — без расширений процессора (только своя сборка);
+ *                                  SC_BENCH_OFF=0x10 — без названных битов CR_CPU_* (например, без VAES на Zen 3) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,7 @@ int main(int argc, char **argv) {
     if (argc > 1) g_t = atof(argv[1]) / 1000;
 #ifdef CRBENCH_OWN
     if (getenv("SC_BENCH_SOFT")) cr_cpu_disable(0x7fffffff);
+    else if (getenv("SC_BENCH_OFF")) cr_cpu_disable((unsigned)strtoul(getenv("SC_BENCH_OFF"), NULL, 0));
 #endif
     for (int i = 0; i < 64; i++) key[i] = (unsigned char)(i * 7 + 1);
     for (int a = 0; a < 3; a++) {

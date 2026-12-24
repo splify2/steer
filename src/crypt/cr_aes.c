@@ -256,6 +256,12 @@ typedef __m128i hv;
 #define HV_ADD32(a, b) _mm_add_epi32(a, b)
 #define HV_CTR(v) _mm_set_epi32(0, 0, 0, (int)(v))          /* в развёрнутом блоке счётчик — младшее слово */
 #define HV_POLY _mm_set_epi64x(0, (long long)0xc200000000000000ull)
+#define HV_AND(a, b) _mm_and_si128(a, b)
+#define HV_SET64(hi, lo) _mm_set_epi64x((long long)(hi), (long long)(lo))
+#define HV_GET_LO(v) ((uint64_t)_mm_cvtsi128_si64(v))
+#define HV_GET_HI(v) ((uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)))
+#define HV_DUP32(w) _mm_shuffle_epi32(_mm_cvtsi32_si128((int)(w)), 0)
+#define HV_GET32(v) ((uint32_t)_mm_cvtsi128_si32(v))
 #elif defined(__aarch64__) && !defined(CR_BE)
 #define CR_HW 1
 #if defined(__clang__)
@@ -282,6 +288,12 @@ typedef uint8x16_t hv;
 #define HV_ADD32(a, b) vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b)))
 #define HV_CTR(v) vreinterpretq_u8_u32(vsetq_lane_u32((uint32_t)(v), vdupq_n_u32(0), 0))
 #define HV_POLY vreinterpretq_u8_u64(vsetq_lane_u64(0xc200000000000000ull, vdupq_n_u64(0), 0))
+#define HV_AND(a, b) vandq_u8(a, b)
+#define HV_SET64(hi, lo) vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)))
+#define HV_GET_LO(v) vgetq_lane_u64(vreinterpretq_u64_u8(v), 0)
+#define HV_GET_HI(v) vgetq_lane_u64(vreinterpretq_u64_u8(v), 1)
+#define HV_DUP32(w) vreinterpretq_u8_u32(vdupq_n_u32(w))
+#define HV_GET32(v) vgetq_lane_u32(vreinterpretq_u32_u8(v), 0)
 #endif
 
 #ifdef CR_HW
@@ -295,21 +307,23 @@ static unsigned expand(unsigned char raw[15 * 16], const unsigned char *key, siz
     const unsigned nk = (unsigned)key_n / 4, nr = nk + 6;
     memcpy(raw, key, key_n);
     uint32_t w = cr_ld32(raw + key_n - 4), rcon = 1;
-    for (unsigned i = nk; i < 4u * (nr + 1); i++) {
-        if (i % nk == 0 || (nk == 8 && i % nk == 4)) {
+    /* j = i % nk ведётся счётчиком: деление в цикле — это сорок команд div на MIPS и столько же idiv на x86. */
+    for (unsigned i = nk, j = 0; i < 4u * (nr + 1); i++) {
+        if (j == 0 || (nk == 8 && j == 4)) {
 #ifdef CR_HW
             w = hw ? hw_subword(w) : soft_subword(w);
 #else
             (void)hw;
             w = soft_subword(w);
 #endif
-            if (i % nk == 0) {
+            if (j == 0) {
                 w = cr_ror32(w, 8) ^ rcon;
                 rcon = (rcon << 1) ^ (0x11bu & (0u - (rcon >> 7)));
             }
         }
         w ^= cr_ld32(raw + 4 * (i - nk));
         cr_st32(raw + 4 * i, w);
+        if (++j == nk) j = 0;
     }
     return nr;
 }
