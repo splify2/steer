@@ -33,6 +33,7 @@
 #include <netinet/in.h>
 #include <netinet/udp.h>   /* SOL_UDP, UDP_SEGMENT, UDP_GRO */
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -62,9 +63,21 @@
 /* С UDP_GRO сообщение — до 64 КиБ склеенных датаграмм, и слот нужен на целых 64 КиБ. Слотов 16: если
  * ядро ничего не склеило (loopback, veth, сетевая карта без GRO), recvmmsg всё равно берёт по 16
  * датаграмм за вызов, а если склеило — до 16 склеек. Буфер приёма — 1 МиБ виртуальной памяти: ядро
- * пишет ровно столько, сколько пришло, остальное страниц не занимает (RSS не растёт). */
+ * пишет ровно столько, сколько пришло.
+ *
+ * ЗАНЯТАЯ ПАМЯТЬ ПРИ ЭТОМ РАСТЁТ, и растёт от отставания приёмника: пока он успевает за сетью, вызов
+ * возвращает одну склейку и занят один слот (60 КБ); отстал — recvmmsg отдаёт несколько склеек подряд, и
+ * страницы под ними остаются за процессом, пока жив буфер. Замер на петле (приёмник с паузой между
+ * вызовами, 16 слотов): 60 КБ без паузы, 240 КБ при 200 мкс, 960 КБ при 2 мс; сервер стенда после двух
+ * секунд загрузки по петле — все 1024 КБ. То есть соединение, однажды отставшее на пару миллисекунд, держало
+ * бы мегабайт до конца жизни. Поэтому хвост (слоты после первого) возвращается ядру, когда отставание
+ * кончилось: вызов вернул не больше одного сообщения, а последняя склейка в хвосте была больше
+ * QC_RX_CALM_NS назад. Цена — один madvise и нулевые страницы при следующем всплеске, не чаще раза в
+ * QC_RX_CALM_NS; пока приёмник отстаёт непрерывно, буфер занят целиком, как и раньше. Мелкие сообщения в
+ * хвосте (не склейки) занимают по странице на слот и поводом не считаются. */
 #define QC_RX_GRO_BATCH 16
 #define QC_RXBUF_GRO    (QC_RX_GRO_BATCH * 65536)
+#define QC_RX_CALM_NS   NGTCP2_SECONDS
 /* Длина нашего идентификатора соединения. Была 17; против сервера эталона (quic-go) это стоило
  * потери датаграмм: он режет фрагменты UDP по предельному размеру датаграммы, посчитанному
  * без учёта длинного CID адресата, и первый (самый большой) фрагмент не влезал в пакет и молча
@@ -175,6 +188,7 @@ struct qc {
     int       gso_ok;           /* отправка пачкой через UDP_SEGMENT ещё не отказывала */
     int       gro_batch;        /* число выделенных слотов по 64 КиБ */
     int       gro_on;           /* приём склеенных датаграмм (UDP_GRO) включён на сокете */
+    uint64_t  rx_tail_ns;       /* когда в слоты после первого последний раз легла склейка; 0 — хвост чист */
     /* Прыжки по портам сервера (quic.h): диапазоны, интервал, текущий порт и срок смены.
      * С hop_rebind цикл ждёт epfd, в нём текущий и предыдущий сокеты. Сокет тогда не connect()-нут: адрес назначения выбирает каждая отправка. */
     uint16_t  hop[QC_HOP_RANGES * 2];
@@ -1212,10 +1226,31 @@ static void delivered(struct qc *q,uint64_t now,const ngtcp2_conn_info *before) 
     if (!q->pacing.limit) q->paced=q->pace_due=0;
 }
 
+/* Хвост буфера приёма после всплеска — обратно ядру (см. QC_RXBUF_GRO). Зовётся там, где от прошлых пачек
+ * ничего не осталось: по таймеру и сразу после recvmmsg, вернувшего не больше одного сообщения (нынешняя
+ * пачка тогда целиком в первом слоте). Всё, что в хвосте, принято не меньше QC_RX_CALM_NS назад и давно
+ * разобрано. Границы — по страницам внутрь блока: заголовок malloc и первый слот не задеты. Отказ madvise
+ * ничего не меняет: память просто остаётся занятой. */
+static void rx_tail_calm(struct qc *q, uint64_t now) {
+    if (!q->rx_tail_ns || now - q->rx_tail_ns < QC_RX_CALM_NS || q->in_cb) return;
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t a = ((uintptr_t)q->rxbuf + 65536 + pg - 1) & ~(pg - 1);
+    const uintptr_t e = ((uintptr_t)q->rxbuf + (size_t)q->gro_batch * 65536) & ~(pg - 1);
+    if (e > a) (void)madvise((void *)a, e - a, MADV_DONTNEED);
+    q->rx_tail_ns = 0;
+}
+static void rx_tail_note(struct qc *q, int got) {
+    if (q->gro_batch < 2) return;
+    if (got <= 1) { if (q->rx_tail_ns) rx_tail_calm(q, now_ns()); return; }
+    for (int i = 1; i < got; i++)
+        if (q->rx->mm[i].msg_len > 4096) { q->rx_tail_ns = now_ns() | 1; break; }
+}
+
 int qc_on_timer(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
     if (!q->conn) return 0;         /* сервер стенда до первого пакета */
     uint64_t now = now_ns();
+    rx_tail_calm(q, now);
     if (q->pace_due<=now) q->pace_due=0;
     if (q->hop_rebind && now >= q->hop_due) hop_rebind(q, now);
     ngtcp2_conn_info before;
@@ -1315,7 +1350,7 @@ static int rx_recv(struct qc *q, int fd) {
     for (;;) {
         q->rx_calls++;
         int got = recvmmsg(fd, r->mm, (unsigned)cnt, MSG_DONTWAIT, NULL);
-        if (got >= 0) return got;
+        if (got >= 0) { rx_tail_note(q, got); return got; }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
         return errno == ECONNREFUSED ? -1 : -2;
