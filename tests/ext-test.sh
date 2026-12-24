@@ -420,7 +420,7 @@ if [ -n "$NSRC" ]; then
 	NGC=$(cat "$NGLIB.cflags")
 	# Обёртка и сервер стенда: quic.c — с ключом QC_WITH_SERVER (в libsteer его нет), qcssl.c — то же и
 	# с ключами wolfSSL; стенды собираются одной строкой, без промежуточных объектов.
-	QCSRC="src/proto/quic/quic.c src/proto/quic/qcssl.c"
+	QCSRC="src/proto/quic/quic.c src/proto/quic/qcssl.c src/lib/log.c"
 	# shellcheck disable=SC2086
 	QCF="-O2 -g -w -DQC_WITH_SERVER $STEER_INC $NGC $WCFLAGS -Itests"
 

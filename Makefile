@@ -1178,7 +1178,7 @@ qc-close-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
 	@mkdir -p "$(BUILD)/ngtcp2-host"
 	$(CC) $(CFLAGS) -UNDEBUG -Itests -DSTEER_QUIC_CLOSE_TEST \
 	    $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o "$(BUILD)/ngtcp2-host/qcclosematch" \
-	    tests/qcclosematch.c src/proto/quic/quic.c src/proto/quic/qcssl.c \
+	    tests/qcclosematch.c $(LOG_SRC) src/proto/quic/quic.c src/proto/quic/qcssl.c \
 	    "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
 	"$(BUILD)/ngtcp2-host/qcclosematch"
 hy2-audit-test:
@@ -1194,7 +1194,7 @@ qcbench-drain-test: $(BUILD)/qcserver $(BUILD)/qcbench
 qcbench-netns-test: $(BUILD)/qcserver $(BUILD)/qcbench
 	PM_STRICT=1 BUILD="$(BUILD)" python3 -B tests/qcbench-process-test.py sh tests/qcbench.sh check
 # Standalone test peers, not compiled into libsteer or net1.
-$(BUILD)/qcserver $(BUILD)/qcbench: $(BUILD)/%: tests/%.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/quic.h $(WOLFSSL_LIBRARY) $(NGTCP2_LIBRARY)
+$(BUILD)/qcserver $(BUILD)/qcbench: $(BUILD)/%: tests/%.c src/proto/quic/quic.c src/proto/quic/qcssl.c $(LOG_SRC) src/proto/quic/quic.h $(WOLFSSL_LIBRARY) $(NGTCP2_LIBRARY)
 	$(CC) $(CFLAGS) -Itests -DQC_WITH_SERVER $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o $@ $(filter %.c,$^) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
 hy2-interop-netns-test:
 	STEER_TUN_TCP_HALFCLOSE=1 HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh bulk
@@ -1287,7 +1287,7 @@ hy2-interop-local-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
 	$(CC) $(CFLAGS) $$(cat "$(NGTCP2_LIBRARY).cflags" "$(WOLFSSL_LIBRARY).cflags") \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections -o "$(BUILD)/hy2-audit/hy2local" \
 	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) src/proto/quic/quic.c src/proto/quic/qcssl.c \
-	    src/lib/scrypto.c $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
+	    src/lib/scrypto.c $(LOG_SRC) src/proto/whyen.c $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
 	python3 -B tests/hy2local.py "$(BUILD)/hy2-audit/hy2local" "$(HY2_SERVER)" "$(SING_BOX)"
 
 .PHONY: dns-pending-test
