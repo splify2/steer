@@ -120,6 +120,60 @@ static const uint8_t rot8_i[16] = { 3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12
 #include "cr_chacha_vec.inc"
 #endif
 
+#if defined(__x86_64__) || defined(__ARM_NEON)
+/* Два блока по строкам состояния (четыре 128-битных регистра на блок): блоки st[12] и st[12]+1. Короткой записи
+ * AEAD нужны ровно они — ключ Poly1305 и до 64 байт данных, — а четыре блока по столбцам (chacha_v4) стоят вдвое
+ * больше команд. Записи до 64 байт — это подтверждения QUIC и TCP внутри туннеля, каждая вторая запись потока. */
+#if defined(__x86_64__)
+typedef __m128i crow;
+#define RW_LD(p) _mm_loadu_si128((const __m128i *)(p))
+#define RW_ST(p, v) _mm_storeu_si128((__m128i *)(p), v)
+#define RW_ADD(a, b) _mm_add_epi32(a, b)
+#define RW_XOR(a, b) _mm_xor_si128(a, b)
+#define RW_ROT(v, n) _mm_or_si128(_mm_slli_epi32(v, n), _mm_srli_epi32(v, 32 - (n)))
+#define RW_ROT16(v) _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, 0xb1), 0xb1)
+#define RW_ROT8(v) RW_ROT(v, 8)
+#define RW_SH1(v) _mm_shuffle_epi32(v, 0x39)
+#define RW_SH2(v) _mm_shuffle_epi32(v, 0x4e)
+#define RW_SH3(v) _mm_shuffle_epi32(v, 0x93)
+#define RW_ONE _mm_set_epi32(0, 0, 0, 1)
+#else
+typedef uint32x4_t crow;
+#define RW_LD(p) vld1q_u32(p)
+#define RW_ST(p, v) vst1q_u8(p, vreinterpretq_u8_u32(v))
+#define RW_ADD(a, b) vaddq_u32(a, b)
+#define RW_XOR(a, b) veorq_u32(a, b)
+#define RW_ROT(v, n) vsriq_n_u32(vshlq_n_u32(v, n), v, 32 - (n))
+#define RW_ROT16(v) vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+#if defined(__aarch64__)
+#define RW_ROT8(v) vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), vld1q_u8(rot8_i)))
+#else
+#define RW_ROT8(v) RW_ROT(v, 8)
+#endif
+#define RW_SH1(v) vextq_u32(v, v, 1)
+#define RW_SH2(v) vextq_u32(v, v, 2)
+#define RW_SH3(v) vextq_u32(v, v, 3)
+static const uint32_t rw_one[4] = { 1, 0, 0, 0 };
+#define RW_ONE vld1q_u32(rw_one)
+#endif
+static void chacha_head2(const uint32_t st[16], unsigned char out[128]) {
+    const crow sa = RW_LD(st), sb = RW_LD(st + 4), sc = RW_LD(st + 8), sd = RW_LD(st + 12), se = RW_ADD(sd, RW_ONE);
+    crow a0 = sa, b0 = sb, c0 = sc, d0 = sd, a1 = sa, b1 = sb, c1 = sc, d1 = se;
+#define RW_HALF(a, b, c, d) \
+        a = RW_ADD(a, b); d = RW_XOR(d, a); d = RW_ROT16(d); c = RW_ADD(c, d); b = RW_XOR(b, c); b = RW_ROT(b, 12); \
+        a = RW_ADD(a, b); d = RW_XOR(d, a); d = RW_ROT8(d);  c = RW_ADD(c, d); b = RW_XOR(b, c); b = RW_ROT(b, 7);
+    for (int i = 0; i < 10; i++) {
+        RW_HALF(a0, b0, c0, d0) RW_HALF(a1, b1, c1, d1)
+        b0 = RW_SH1(b0); c0 = RW_SH2(c0); d0 = RW_SH3(d0); b1 = RW_SH1(b1); c1 = RW_SH2(c1); d1 = RW_SH3(d1);
+        RW_HALF(a0, b0, c0, d0) RW_HALF(a1, b1, c1, d1)
+        b0 = RW_SH3(b0); c0 = RW_SH2(c0); d0 = RW_SH1(d0); b1 = RW_SH3(b1); c1 = RW_SH2(c1); d1 = RW_SH1(d1);
+    }
+#undef RW_HALF
+    RW_ST(out, RW_ADD(a0, sa)); RW_ST(out + 16, RW_ADD(b0, sb)); RW_ST(out + 32, RW_ADD(c0, sc)); RW_ST(out + 48, RW_ADD(d0, sd));
+    RW_ST(out + 64, RW_ADD(a1, sa)); RW_ST(out + 80, RW_ADD(b1, sb)); RW_ST(out + 96, RW_ADD(c1, sc)); RW_ST(out + 112, RW_ADD(d1, se));
+}
+#endif
+
 /* n байт поверх гаммы; st[12] — счётчик, продвигается. */
 static void chacha_xor(uint32_t st[16], const unsigned char *in, unsigned char *out, size_t n) {
 #if defined(__x86_64__)
@@ -279,16 +333,28 @@ static void poly_pad(struct poly *p, const unsigned char *m, size_t n) {
 #define CP_HEAD 64
 #endif
 
-static void cp_begin(uint32_t st[16], struct poly *p, const unsigned char key[32], const unsigned char nonce[12],
-                     const void *aad, size_t aad_n, unsigned char *head) {
+/* first — сколько байт данных должна покрыть гамма head + 64. Возвращает, сколько она покрывает. */
+static size_t cp_begin(uint32_t st[16], struct poly *p, const unsigned char key[32], const unsigned char nonce[12],
+                       const void *aad, size_t aad_n, unsigned char *head, size_t first) {
+    size_t got = CP_HEAD - 64;
     init_state(st, key);
     st[12] = 0;
     for (int i = 0; i < 3; i++) st[13 + i] = cr_ld32(nonce + 4 * i);
-    memset(head, 0, CP_HEAD);
-    chacha_xor(st, head, head, CP_HEAD);
-    st[12] = CP_HEAD / 64;
+#if defined(__x86_64__) || defined(__ARM_NEON)
+    if (first <= 64) {
+        chacha_head2(st, head);
+        got = 64;
+    } else
+#endif
+    {
+        (void)first;
+        memset(head, 0, CP_HEAD);
+        chacha_xor(st, head, head, CP_HEAD);
+    }
+    st[12] = (uint32_t)(got / 64 + 1);
     poly_init(p, head);
     if (aad_n) poly_pad(p, aad, aad_n);
+    return got;
 }
 
 static void cp_end(uint32_t st[16], struct poly *p, size_t aad_n, size_t n, unsigned char tag[16]) {
@@ -301,6 +367,12 @@ static void cp_end(uint32_t st[16], struct poly *p, size_t aad_n, size_t n, unsi
 }
 
 static void xor_head(unsigned char *out, const unsigned char *in, const unsigned char *g, size_t n) {
+    for (; n >= 8; n -= 8, out += 8, in += 8, g += 8) {     /* словами: побайтный цикл gcc -O2 не векторизует */
+        uint64_t a, b;
+        memcpy(&a, in, 8); memcpy(&b, g, 8);
+        a ^= b;
+        memcpy(out, &a, 8);
+    }
     for (size_t i = 0; i < n; i++) out[i] = (unsigned char)(in[i] ^ g[i]);
 }
 
@@ -309,8 +381,8 @@ void cr_chapoly_seal(const unsigned char key[32], const unsigned char nonce[12],
     uint32_t st[16];
     struct poly p;
     unsigned char head[CP_HEAD] __attribute__((aligned(16)));
-    size_t h = n < CP_HEAD - 64 ? n : CP_HEAD - 64;
-    cp_begin(st, &p, key, nonce, aad, aad_n, head);
+    size_t h = cp_begin(st, &p, key, nonce, aad, aad_n, head, n);
+    if (h > n) h = n;
     if (h) { xor_head(out, in, head + 64, h); poly_pad(&p, out, h); }
     for (size_t off = h; off < n;) {
         size_t m = n - off < CP_CHUNK ? n - off : CP_CHUNK;
@@ -327,8 +399,8 @@ int cr_chapoly_open(const unsigned char key[32], const unsigned char nonce[12], 
     uint32_t st[16];
     struct poly p;
     unsigned char head[CP_HEAD] __attribute__((aligned(16))), calc[16];
-    size_t h = n < CP_HEAD - 64 ? n : CP_HEAD - 64;
-    cp_begin(st, &p, key, nonce, aad, aad_n, head);
+    size_t h = cp_begin(st, &p, key, nonce, aad, aad_n, head, n);
+    if (h > n) h = n;
     if (h) { poly_pad(&p, in, h); xor_head(out, in, head + 64, h); }
     for (size_t off = h; off < n;) {
         size_t m = n - off < CP_CHUNK ? n - off : CP_CHUNK;
