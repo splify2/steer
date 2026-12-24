@@ -3,5 +3,5 @@
  * requires.plugins.net1 удовлетворяет ядро этой версией (src/pluginmgr/pminst.c, pm_core_lib_version). */
 #ifndef STEER_S2PVER_H
 #define STEER_S2PVER_H
-#define S2P_NET_VERSION "1.19.2"
+#define S2P_NET_VERSION "1.19.3"
 #endif

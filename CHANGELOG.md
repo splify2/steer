@@ -25,6 +25,7 @@
 
 - Пакеты и плагины для `aarch64_cortex-a76` — Raspberry Pi 5 (#53).
 - Пакеты и плагины для `mips64_octeonplus` — Ubiquiti EdgeRouter Lite, 4, 6P и UniFi USG (#48).
+- net1 1.19.3 — пересборка к этому выпуску.
 
 ## 2.8.1
 
