@@ -482,8 +482,8 @@ check "замена при живом хозяине: отказ, прежний
 : > "$tmp/st5/restart"
 kill -TERM "$D"; wait "$D"; D=""
 check "restart пакета: старый dnsd отвечает до запуска нового демона" "0" "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
-D5_BIN="$tmp/pkg/steerd"; d5 newpkg.err; D=$!; unset D5_BIN
-wait_for '[ -n "$(dn5 newpkg.err "dnsd started")" ] && grep -q "dnsd table result seq=1 accepted" "$tmp/newpkg.err"' 8
+export STEER_LOG_LEVEL=debug:supervise; D5_BIN="$tmp/pkg/steerd"; d5 newpkg.err; D=$!; unset D5_BIN STEER_LOG_LEVEL
+wait_for '[ -n "$(dn5 newpkg.err "dnsd started")" ] && grep -q "DEBUG supervise: dnsd: table #1 accepted" "$tmp/newpkg.err"' 8
 check "замена inode: старый не забран, новый принял таблицу и отвечает" "1 0" \
     "$(grep -c "pid $DN5) is from another build" "$tmp/newpkg.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
 # Снова restart без смены inode; смерть уже подхваченного процесса приходит по EOF, не SIGCHLD.

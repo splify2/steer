@@ -161,7 +161,7 @@ int main(void) {
     check("остальные команды выполнены", 1, cmd_seen("link set dev " DEV " up") && cmd_seen("txqueuelen"));
 
     log = bring_up_with(" up");
-    check("отказ подъёма — предупреждение", 1, lines_with(log, "WARN ") > 0);
+    check("отказ подъёма — ошибка", 1, lines_with(log, "ERROR ") > 0);
     check("в нём названо устройство", 1, strstr(log, DEV) != NULL);
     check("отказал именно `link set up`, адрес прошёл", 0, lines_with(log, "198.51.100.101"));
 

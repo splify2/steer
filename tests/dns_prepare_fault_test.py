@@ -79,7 +79,7 @@ rules:
                 assert process.poll() is None and time.monotonic()<until,message
                 time.sleep(.01)
         configure(2)
-        env=dict(os.environ,STEER_TEST_DNS_PREPARE_ARM=str(arm),STEER_SYSLOG_SOCK=str(root/"unused-syslog.sock"))
+        env=dict(os.environ,STEER_TEST_DNS_PREPARE_ARM=str(arm),STEER_LOG_LEVEL="debug:supervise",STEER_SYSLOG_SOCK=str(root/"unused-syslog.sock"))
         with log.open("w") as out:
             process=subprocess.Popen([binary,"daemon","--supervise","--allow-uid",str(os.geteuid()),
                 "--socket",str(ctl),"--state-dir",str(state),"--spec",str(spec),
@@ -99,7 +99,7 @@ rules:
                 os.kill(int(pids[0]),0)
                 return int(pids[0])
             pid=resolver_pid()
-            wait_for(lambda:"dnsd table result seq=1 accepted" in log.read_text(),"startup result missing")
+            wait_for(lambda:"DEBUG supervise: dnsd: table #1 accepted" in log.read_text(),"startup result missing")
             assert ask("warm.switch.test")=="192.0.2.2"
             assert ask("warm.switch.test")=="192.0.2.2"
             assert count("192.0.2.2","warm.switch.test")==1
@@ -110,7 +110,7 @@ rules:
             assert ack1["changed"]["dnsd"] is True,ack1
             print("first B daemon ack:",ack1,flush=True)
             wait_for(lambda: "table rejected, the previous one stays" in log.read_text(),"resolver rejection missing")
-            wait_for(lambda:"dnsd table result seq=2 rejected" in log.read_text(),"rejection receipt missing")
+            wait_for(lambda:"DEBUG supervise: dnsd: table #2 rejected" in log.read_text(),"rejection receipt missing")
             data=log.read_text()
             matches=re.findall(r"DNS_TEST_PREPARE_ENOMEM pid=(\d+)",data)
             assert matches==[str(pid)] and not arm.exists(),(matches,arm.exists())
@@ -130,7 +130,7 @@ rules:
             print("identical B retry daemon ack:",ack2,flush=True)
             wait_for(lambda:log.read_text().count("table from the daemon:")>before,
                      "identical B was not accepted")
-            wait_for(lambda:"dnsd table result seq=3 accepted" in log.read_text(),"B acceptance receipt missing")
+            wait_for(lambda:"DEBUG supervise: dnsd: table #3 accepted" in log.read_text(),"B acceptance receipt missing")
             assert resolver_pid()==pid
             assert ask("new-b.switch.test")=="192.0.2.3"
             assert ask("warm.switch.test")=="192.0.2.3"
@@ -163,15 +163,15 @@ rules:
                     "--socket",str(ctl),"--state-dir",str(state),"--spec",str(spec),
                     "--dnsd-flag","--listen-port","--dnsd-flag","15311"],stdout=out,stderr=out,env=env)
             wait_for(lambda:"supervise: took over running dnsd (pid "+str(pid) in log.read_text(),"resolver adoption missing")
-            wait_for(lambda:log.read_text().count("dnsd table result seq=1 accepted")>=2,
+            wait_for(lambda:log.read_text().count("DEBUG supervise: dnsd: table #1 accepted")>=2,
                      "new session did not confirm its own first frame")
             assert resolver_pid()==pid
             # A newly started daemon reconciles the ruleset. Even when the
             # table is already confirmed, replacement must force a new frame.
-            prior_forced=log.read_text().count("dnsd table result seq=2 accepted")
+            prior_forced=log.read_text().count("DEBUG supervise: dnsd: table #2 accepted")
             forced=json.loads(subprocess.check_output([binary,"ctl","--socket",str(ctl),"reload"],timeout=5))
             assert forced["changed"]["ruleset"] is True and forced["changed"]["dnsd"] is False,forced
-            wait_for(lambda:log.read_text().count("dnsd table result seq=2 accepted")>prior_forced,
+            wait_for(lambda:log.read_text().count("DEBUG supervise: dnsd: table #2 accepted")>prior_forced,
                      "forced table reassert was not confirmed")
             assert ask("after-adopt.switch.test")=="192.0.2.3"
             assert ask("after-adopt.switch.test")=="192.0.2.3"
