@@ -51,7 +51,7 @@ void qcssl_ctx_free(void *ctx) {
 #ifdef QC_WITH_SERVER
     if (c->server) { c->server->ctx_free(ctx); return; }
 #endif
-    cr_roots_free(c->roots);
+    tls_roots_release(c->roots);
     free(c->cert);
     cr_wipe(c, sizeof *c);
     free(c);

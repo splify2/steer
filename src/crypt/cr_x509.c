@@ -557,6 +557,16 @@ struct cr_roots *cr_roots_der(const unsigned char *der, size_t n) {
     if (r) { r->n = root_put(r->d, &c); r->count = 1; }
     return r;
 }
+struct cr_roots *cr_roots_join(struct cr_roots *a, struct cr_roots *b) {
+    if (!a || !b) return a ? a : b;
+    struct cr_roots *q = realloc(a, sizeof *q + a->n + b->n);
+    if (!q) { free(a); free(b); return NULL; }
+    memcpy(q->d + q->n, b->d, b->n);                        /* записи выровнены на 8 и лежат подряд: порядок сохраняется */
+    q->n += b->n;
+    q->count += b->count;
+    free(b);
+    return q;
+}
 void cr_roots_free(struct cr_roots *r) { free(r); }
 size_t cr_roots_mem(const struct cr_roots *r, size_t *count) { if (count) *count = r->count; return sizeof *r + r->n; }
 

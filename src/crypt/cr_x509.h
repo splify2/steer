@@ -36,6 +36,9 @@ struct cr_roots;
  * срок всё равно сверяет каждая проверка цепочки. NULL — ни одного корня. */
 struct cr_roots *cr_roots_pem(const unsigned char *pem, size_t n);
 struct cr_roots *cr_roots_der(const unsigned char *der, size_t n);
+/* Слить b в конец a; b освобождается. NULL с одной стороны — другая как есть. Не хватило памяти — освобождаются обе
+ * и возвращается NULL: набор без части корней хуже, чем отказ. Нужно тому, кто читает файл корней частями. */
+struct cr_roots *cr_roots_join(struct cr_roots *a, struct cr_roots *b);
 void   cr_roots_free(struct cr_roots *r);
 size_t cr_roots_mem(const struct cr_roots *r, size_t *count);
 

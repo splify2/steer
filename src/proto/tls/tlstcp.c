@@ -178,7 +178,7 @@ static int pull(struct stream *s) {
 
 static void done(struct stream *s) {
     tlsc_free(s->t);
-    cr_roots_free(s->roots);
+    tls_roots_release(s->roots);
     close(s->net);
     if (s->app >= 0) close(s->app);
     cr_wipe(s, sizeof *s);
@@ -256,7 +256,7 @@ int qcssl_tcp(int fd, const char *name, const char *alpn, const char *pem, const
         if (ready <= 0) goto fail;
         if (!tlsc_done(s->t) && f.revents & ~POLLOUT && pull(s) < 0) goto fail;
     }
-    cr_roots_free(s->roots);                    /* цепочка проверена, а соединение живёт часами: незачем держать корни */
+    tls_roots_release(s->roots);                    /* цепочка проверена, а соединение живёт часами: незачем держать корни */
     s->roots = NULL;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) goto fail;
