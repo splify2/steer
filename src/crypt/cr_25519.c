@@ -74,85 +74,122 @@ CR_SMALL static void fe_to(unsigned char s[32], const fe f) {
 #define FE_N 10
 typedef int32_t fe[10];
 /* Слово i весит 2^ceil(25.5*i): чётные — 26 бит, нечётные — 25. Перенос с округлением держит слова вокруг нуля,
- * поэтому сумма и разность двух приведённых значений — законный вход умножения. */
-CR_NOINLINE static void fe_carry(fe r, int64_t h[10]) {
-#define C(i, j, b, k) do { const int64_t c_ = (h[i] + ((int64_t)1 << ((b) - 1))) >> (b); h[j] += c_ * (k); h[i] -= c_ * ((int64_t)1 << (b)); } while (0)
-    C(0, 1, 26, 1); C(4, 5, 26, 1); C(1, 2, 25, 1); C(5, 6, 25, 1); C(2, 3, 26, 1); C(6, 7, 26, 1);
-    C(3, 4, 25, 1); C(7, 8, 25, 1); C(4, 5, 26, 1); C(8, 9, 26, 1); C(9, 0, 25, 19); C(0, 1, 26, 1);
-#undef C
-    CR_UNROLL
-    for (int i = 0; i < 10; i++) r[i] = (int32_t)h[i];
-}
-/* Сумма f[i]*g[-i], i = 0..9. */
-CR_INLINE int64_t dot10(const int32_t *f, const int32_t *g) {
-#if defined(__mips__) && !defined(__mips16)
-    /* Пара HI:LO одна, и компилятор, перемешивая столбцы, гоняет её через память чаще, чем складывает:
-     * цепочка madd записана руками. */
-    int32_t lo, hi, a, b;
-#define D(op, i) "lw %2," #i "*4(%4)\n\tlw %3,-" #i "*4(%5)\n\t" op " %2,%3\n\t"
+ * поэтому сумма и разность двух приведённых значений — законный вход умножения.
+ *
+ * Столбцы произведения — суммы 64-битных произведений со знаком; перенос идёт цепочкой 0 -> 1 -> ... -> 9 -> 0 -> 1
+ * и встроен в умножение: слово результата после переноса — 32 бита, и держать его в 64 незачем (на MIPS без флага
+ * переноса каждое 64-битное сложение — четыре команды). На выходе |r0| <= 2^25, |r1| <= 2^24 + 2^17, прочие — в
+ * своих 26 и 25 битах. */
+#define FE_C(i, h) do { \
+        const int b_ = 26 - ((i) & 1); \
+        const int64_t t_ = (h) + c; \
+        c = (t_ + ((int64_t)1 << (b_ - 1))) >> b_; \
+        r[i] = (int32_t)((uint32_t)t_ - ((uint32_t)c << b_)); \
+    } while (0)
+#define FE_WRAP() do { \
+        const int64_t t_ = (int64_t)r[0] + c * 19; \
+        const int32_t k_ = (int32_t)((t_ + (1 << 25)) >> 26); \
+        r[0] = (int32_t)((uint32_t)t_ - ((uint32_t)k_ << 26)); \
+        r[1] += k_; \
+    } while (0)
+
+#if defined(__mips__) && !defined(__mips16) && !defined(CR_FE_PORTABLE)
+/* Пара HI:LO одна, и компилятор, перемешивая столбцы, гоняет её через память чаще, чем складывает: цепочки madd
+ * записаны руками. Операнды читаются за две команды до умножения: у 24K данные загрузки готовы через такт. */
+#define FE_HL(lo, hi) ((int64_t)((uint64_t)(uint32_t)(hi) << 32 | (uint32_t)(lo)))
+CR_INLINE int64_t dot10(const int32_t *f, const int32_t *g) {       /* сумма f[i]*g[-i], i = 0..9 */
+    int32_t lo, hi, a, b, c, d;
+#define LA(i) "lw %2," #i "*4(%6)\n\tlw %3,-" #i "*4(%7)\n\t"
+#define LB(i) "lw %4," #i "*4(%6)\n\tlw %5,-" #i "*4(%7)\n\t"
     __asm__(".set push\n\t.set reorder\n\t"
-            D("mult", 0) D("madd", 1) D("madd", 2) D("madd", 3) D("madd", 4)
-            D("madd", 5) D("madd", 6) D("madd", 7) D("madd", 8) D("madd", 9)
-            "mflo %0\n\tmfhi %1\n\t.set pop"
-            : "=&r"(lo), "=&r"(hi), "=&r"(a), "=&r"(b)
+            LA(0) LB(1) "mult %2,%3\n\t" LA(2) "madd %4,%5\n\t" LB(3) "madd %2,%3\n\t" LA(4) "madd %4,%5\n\t"
+            LB(5) "madd %2,%3\n\t" LA(6) "madd %4,%5\n\t" LB(7) "madd %2,%3\n\t" LA(8) "madd %4,%5\n\t"
+            LB(9) "madd %2,%3\n\tmadd %4,%5\n\tmflo %0\n\tmfhi %1\n\t.set pop"
+            : "=&r"(lo), "=&r"(hi), "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(d)
             : "r"(f), "r"(g), "m"(*(const int32_t (*)[10])f), "m"(*(const int32_t (*)[10])(g - 9)) : "hi", "lo");
-#undef D
-    return (int64_t)((uint64_t)(uint32_t)hi << 32 | (uint32_t)lo);
+#undef LA
+#undef LB
+    return FE_HL(lo, hi);
+}
+#define FE_DOT5(h, a0, b0, a1, b1, a2, b2, a3, b3, a4, b4) do { int32_t lo_, hi_; \
+        __asm__("mult %2,%3\n\tmadd %4,%5\n\tmadd %6,%7\n\tmadd %8,%9\n\tmadd %10,%11\n\tmflo %0\n\tmfhi %1" \
+                : "=&r"(lo_), "=&r"(hi_) : "r"(a0), "r"(b0), "r"(a1), "r"(b1), "r"(a2), "r"(b2), "r"(a3), "r"(b3), "r"(a4), "r"(b4) \
+                : "hi", "lo"); \
+        h = FE_HL(lo_, hi_); } while (0)
+#define FE_DOT6(h, a0, b0, a1, b1, a2, b2, a3, b3, a4, b4, a5, b5) do { int32_t lo_, hi_; \
+        __asm__("mult %2,%3\n\tmadd %4,%5\n\tmadd %6,%7\n\tmadd %8,%9\n\tmadd %10,%11\n\tmadd %12,%13\n\tmflo %0\n\tmfhi %1" \
+                : "=&r"(lo_), "=&r"(hi_) : "r"(a0), "r"(b0), "r"(a1), "r"(b1), "r"(a2), "r"(b2), "r"(a3), "r"(b3), "r"(a4), "r"(b4), \
+                  "r"(a5), "r"(b5) : "hi", "lo"); \
+        h = FE_HL(lo_, hi_); } while (0)
 #else
+CR_INLINE int64_t dot10(const int32_t *f, const int32_t *g) {
     int64_t s = 0;
     CR_UNROLL
     for (int i = 0; i < 10; i++) s += (int64_t)f[i] * g[-i];
     return s;
-#endif
 }
+#define P_(a, b) ((int64_t)(a) * (b))
+#define FE_DOT5(h, a0, b0, a1, b1, a2, b2, a3, b3, a4, b4) (h = P_(a0, b0) + P_(a1, b1) + P_(a2, b2) + P_(a3, b3) + P_(a4, b4))
+#define FE_DOT6(h, a0, b0, a1, b1, a2, b2, a3, b3, a4, b4, a5, b5) \
+        (h = P_(a0, b0) + P_(a1, b1) + P_(a2, b2) + P_(a3, b3) + P_(a4, b4) + P_(a5, b5))
+#endif
+
 CR_NOINLINE static void fe_mul(fe r, const fe f, const fe g) {
-    int32_t x[20], f2[10];                  /* x: 19*g, затем g — столбец читается подряд */
-    int64_t h[10];
-    for (int i = 0; i < 10; i++) { x[i] = 19 * g[i]; x[i + 10] = g[i]; f2[i] = f[i] * (1 + (i & 1)); }
-    /* Чётный столбец: два нечётных слова (2^25.5, дважды округлённое вверх) дают двойное произведение. */
-    for (int k = 0; k < 10; k += 2) { h[k] = dot10(f2, x + 10 + k); h[k + 1] = dot10(f, x + 11 + k); }
-    fe_carry(r, h);
+    int32_t x[20], f1[10], f2[10];          /* x: 19*g, затем g — столбец читается подряд; f1, f2 — копии: r вправе быть f или g */
+    int64_t c = 0, ha, hb;
+    for (int i = 0; i < 10; i++) { x[i] = 19 * g[i]; x[i + 10] = g[i]; f1[i] = f[i]; f2[i] = f[i] * (1 + (i & 1)); }
+    /* Чётный столбец: два нечётных слова (2^25.5, дважды округлённое вверх) дают двойное произведение. Столбец k + 1
+     * считается раньше переноса столбца k: его результат (mflo, mfhi) к тому времени уже готов. */
+    ha = dot10(f2, x + 10);
+    hb = dot10(f1, x + 11);
+    FE_C(0, ha); ha = dot10(f2, x + 12);
+    FE_C(1, hb); hb = dot10(f1, x + 13);
+    FE_C(2, ha); ha = dot10(f2, x + 14);
+    FE_C(3, hb); hb = dot10(f1, x + 15);
+    FE_C(4, ha); ha = dot10(f2, x + 16);
+    FE_C(5, hb); hb = dot10(f1, x + 17);
+    FE_C(6, ha); ha = dot10(f2, x + 18);
+    FE_C(7, hb); hb = dot10(f1, x + 19);
+    FE_C(8, ha);
+    FE_C(9, hb);
+    FE_WRAP();
 }
-#ifdef __mips__
-CR_INLINE void fe_sq1(fe r, const fe f) { fe_mul(r, f, f); }
-#else
+/* Квадрат: 55 произведений вместо ста (удвоенные и умноженные на 19 и 38 слова — заранее). */
 CR_NOINLINE static void fe_sq1(fe r, const fe f) {
-    int32_t d[10], n[10];
-    int64_t h[10];
-    CR_UNROLL
-    for (int i = 0; i < 10; i++) { d[i] = 2 * f[i]; n[i] = 19 * f[i]; }
-    CR_UNROLL
-    for (int k = 0; k < 10; k++) {
-        int64_t s = 0;
-        CR_UNROLL
-        for (int i = 0; i < 10; i++) {
-            const int j = i <= k ? k - i : k + 10 - i;
-            if (j < i) continue;
-            /* i < j — пара встречается дважды; оба нечётные — ещё вдвое. */
-            const int32_t a = i < j ? d[i] : f[i];
-            const int32_t b = i <= k ? ((i & j & 1) ? d[j] : f[j]) : n[j];
-            s += (int64_t)((i > k && (i & j & 1)) ? 2 * a : a) * b;
-        }
-        h[k] = s;
-    }
-    fe_carry(r, h);
+    const int32_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4], f5 = f[5], f6 = f[6], f7 = f[7], f8 = f[8], f9 = f[9];
+    const int32_t d0 = 2 * f0, d1 = 2 * f1, d2 = 2 * f2, d3 = 2 * f3, d4 = 2 * f4, d5 = 2 * f5, d6 = 2 * f6, d7 = 2 * f7;
+    const int32_t n5 = 38 * f5, n6 = 19 * f6, n7 = 38 * f7, n8 = 19 * f8, n9 = 38 * f9;
+    int64_t c = 0, ha, hb;
+    FE_DOT6(ha, f0, f0, d1, n9, d2, n8, d3, n7, d4, n6, f5, n5);
+    FE_DOT5(hb, d0, f1, f2, n9, d3, n8, f4, n7, d5, n6);
+    FE_C(0, ha); FE_DOT6(ha, d0, f2, d1, f1, d3, n9, d4, n8, d5, n7, f6, n6);
+    FE_C(1, hb); FE_DOT5(hb, d0, f3, d1, f2, f4, n9, d5, n8, f6, n7);
+    FE_C(2, ha); FE_DOT6(ha, d0, f4, d1, d3, f2, f2, d5, n9, d6, n8, f7, n7);
+    FE_C(3, hb); FE_DOT5(hb, d0, f5, d1, f4, d2, f3, f6, n9, d7, n8);
+    FE_C(4, ha); FE_DOT6(ha, d0, f6, d1, d5, d2, f4, d3, f3, d7, n9, f8, n8);
+    FE_C(5, hb); FE_DOT5(hb, d0, f7, d1, f6, d2, f5, d3, f4, f8, n9);
+    FE_C(6, ha); FE_DOT6(ha, d0, f8, d1, d7, d2, f6, d3, d5, f4, f4, f9, n9);
+    FE_C(7, hb); FE_DOT5(hb, d0, f9, d1, f8, d2, f7, d3, f6, d4, f5);
+    FE_C(8, ha);
+    FE_C(9, hb);
+    FE_WRAP();
 }
-#endif
 CR_NOINLINE static void fe_sub(fe r, const fe f, const fe g) { for (int i = 0; i < 10; i++) r[i] = f[i] - g[i]; }
 CR_NOINLINE static void fe_mul_small(fe r, const fe f, uint32_t k) {
-    int64_t h[10];
-    for (int i = 0; i < 10; i++) h[i] = (int64_t)f[i] * (int32_t)k;
-    fe_carry(r, h);
+    int64_t c = 0;
+    for (int i = 0; i < 10; i++) { const int64_t h = (int64_t)f[i] * (int32_t)k; FE_C(i, h); }
+    FE_WRAP();
 }
 CR_SMALL static void fe_from(fe r, const unsigned char s[32]) {
     /* Смещения слов: 0, 26, 51, 77, 102, 128, 153, 179, 204, 230. Перенос приводит слова к границам fe_mul:
      * без него удвоенная константа (ge_cache) переполняла бы 19*g. */
-    int64_t h[10];
+    int64_t c = 0;
     for (int i = 0; i < 10; i++) {
         const unsigned at = (51u * (unsigned)i + 1) / 2, by = at / 8 < 28 ? at / 8 : 28;
-        h[i] = cr_ld32(s + by) >> (at - 8 * by) & ((1u << (26 - (i & 1))) - 1);
+        const int64_t h = cr_ld32(s + by) >> (at - 8 * by) & ((1u << (26 - (i & 1))) - 1);
+        FE_C(i, h);
     }
-    fe_carry(r, h);
+    FE_WRAP();
 }
 CR_SMALL static void fe_to(unsigned char s[32], const fe f) {
     int32_t h[10], q = (19 * f[9] + (1 << 24)) >> 25;
