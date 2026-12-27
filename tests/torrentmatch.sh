@@ -132,6 +132,53 @@ check "spec convert печатает ключ и неподвижен" "1 1 1" \
 check "  и без копий списка" "1" "$(grep -c '^  a:' "$tmp/c1.yaml")"
 check "spec-schema знает ключ" "1" "$("$BIN" spec-schema --json 2>/dev/null | grep -o '"torrent"' | head -n 1 | grep -c torrent)"
 
+# Наборы .srs: plain (telegram.srs), uniform (udp 50000-65535), composite (mixed.srs / discord.srs).
+cat > "$tmp/srs.yaml" <<EOF
+version: 2
+lan: { devices: [br-lan] }
+lists:
+  tg: { srs: [$HERE/srs/telegram.srs] }
+  uf: { srs: [$HERE/srs/uniform.srs] }
+  mx: { srs: [$HERE/srs/mixed.srs] }
+  dc: { srs: [$HERE/srs/discord.srs] }
+outputs:
+  wg0: { kind: interface, device: wg0 }
+rules:
+  - { name: mx_allow, to: [mx], out: wg0 }
+  - { name: dc_dir, to: [dc], out: wg0, torrent: direct }
+  - { name: tg_blk, to: [tg], out: wg0, torrent: block }
+  - { name: uf_dir, to: [uf], out: wg0, torrent: direct }
+EOF
+srs_out="$(STEER_NFT_CONCAT=1 "$BIN" apply --dry-run --spec "$tmp/srs.yaml" --state-dir "$tmp/st_srs" 2>/dev/null)"
+check "srs: composite allow и direct — разные наборы" "1 1" \
+    "$(printf '%s\n' "$srs_out" | grep -c '^    set wg0_dom_c0_m {') $(printf '%s\n' "$srs_out" | grep -c '^    set wg0_dom_c0_md {')"
+check "srs: allow без jump, direct и block с jump" "0 2 2" \
+    "$(printf '%s\n' "$srs_out" | grep -c 'steer-torrent:wg0_dom_c0_m"') $(printf '%s\n' "$srs_out" | grep -c 'jump torrent_direct comment "steer-torrent:wg0_dom_c0_md"') $(printf '%s\n' "$srs_out" | grep -c 'jump torrent_block comment "steer-torrent:wg0_dom_c0_p2_s2"')"
+check "srs: uniform udp с jump torrent_direct" "1" \
+    "$(printf '%s\n' "$srs_out" | grep -c 'meta l4proto udp th dport 50000-65535.*jump torrent_direct')"
+srs_dns="$(STEER_NFT_CONCAT=1 "$BIN" dnsd-table --spec "$tmp/srs.yaml" 2>/dev/null)"
+check "srs: dnsd-table совпадает с именами наборов (m и md)" "1 1" \
+    "$(printf '%s\n' "$srs_dns" | grep -c '^wg0_dom_c0_m|') $(printf '%s\n' "$srs_dns" | grep -c '^wg0_dom_c0_md|')"
+cat > "$tmp/srs_mx.yaml" <<EOF
+version: 2
+lan: { devices: [br-lan] }
+lists:
+  mx: { srs: [$HERE/srs/mixed.srs] }
+outputs:
+  wg0: { kind: interface, device: wg0 }
+rules:
+  - { name: mx_dir, to: [mx], out: wg0, torrent: direct }
+EOF
+srs_mx="$(STEER_NFT_CONCAT=1 "$BIN" apply --dry-run --spec "$tmp/srs_mx.yaml" --state-dir "$tmp/st_mx" 2>/dev/null)"
+check "srs: не суженная подсеть в составном наборе с torrent — 0-255 . 0-65535" "1" \
+    "$(printf '%s\n' "$srs_mx" | grep -c '198\.51\.100\.128/25 \. 0-255 \. 0-65535')"
+srs_split="$(STEER_NFT_CONCAT=0 "$BIN" apply --dry-run --spec "$tmp/srs_mx.yaml" --state-dir "$tmp/st_mxs" 2>/dev/null)"
+check "srs: без составных наборов все части с torrent имеют jump" "4" \
+    "$(printf '%s\n' "$srs_split" | grep -c 'jump torrent_direct comment "steer-torrent:')"
+"$BIN" spec convert --spec "$tmp/srs.yaml" > "$tmp/sc1.yaml" 2>&1
+"$BIN" spec convert --spec "$tmp/sc1.yaml" > "$tmp/sc2.yaml" 2>&1
+check "srs: spec convert с torrent неподвижен" "1" "$(cmp -s "$tmp/sc1.yaml" "$tmp/sc2.yaml" && echo 1)"
+
 # ---- 2. ядро ------------------------------------------------------------------------------------
 skip2() {
     echo "torrentmatch: часть 2 пропущена — $1"

@@ -1225,6 +1225,14 @@ int l4match_same(const struct l4match *a, const struct l4match *b);
 void group_set_name_mixed(const struct spec *sp, char *dst, size_t n, const char *out,
                           const char *kind, const char (*from)[64], size_t from_n, int realip,
                           int seg);
+/* Суффикс имени составного набора с политикой торрентов (b — block, d — direct). Без
+ * политики имя остаётся прежним до байта. */
+static inline void set_name_torrent_tag(char *name, size_t n, int torrent) {
+    if (!torrent) return;
+    char tag = torrent == TORRENT_DIRECT ? 'd' : 'b';
+    size_t l = strlen(name);
+    if (l + 1 < n) { name[l] = tag; name[l + 1] = '\0'; }
+}
 void group_set_name_extra(const struct spec *sp, char *dst, size_t n, const char *out,
                           const char *kind, const char (*from)[64], size_t from_n, int realip,
                           unsigned id, int seg);
