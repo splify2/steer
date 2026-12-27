@@ -1994,7 +1994,7 @@ int l4_intersect(const struct l4match *a, const struct l4match *b, struct l4matc
 }
 
 size_t l4_boxes(const struct l4match *m, struct l4box *out) {
-    if (l4match_empty(m)) {
+    if (l4match_plain(m)) {
         out[0].plo = 0; out[0].phi = 255; out[0].lo = 0; out[0].hi = 65535;
         return 1;
     }
@@ -2048,7 +2048,7 @@ struct l4box *l4_union_alloc(const struct l4match *const *ms, size_t n, size_t *
     size_t tn = 0, un = 0;
     for (size_t i = 0; i < n; i++) {
         const struct l4match *m = ms[i];
-        if (l4match_empty(m)) {
+        if (l4match_plain(m)) {
             free(t);
             struct l4box *o = malloc(sizeof(*o));
             if (o) *nb = l4_boxes(m, o);
@@ -2090,7 +2090,7 @@ void l4_box_text(const struct l4box *b, char *dst, size_t n) {
 
 void l4_to_text(const struct l4match *m, char *dst, size_t n) {
     if (!n) return;
-    if (l4match_empty(m)) { snprintf(dst, n, "-"); return; }
+    if (l4match_plain(m)) { snprintf(dst, n, "-"); return; }
     size_t k = 0;
     int w = snprintf(dst, n, "%s", m->proto == CH_PROTO_TCP ? "tcp" :
                                    m->proto == CH_PROTO_UDP ? "udp" : "any");

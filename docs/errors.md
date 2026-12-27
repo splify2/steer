@@ -216,7 +216,6 @@
 | `spec.unsup_mixed_clients` | `1` | ещё не поддерживается в этой версии ядра steer: правило {1}: клиенты разных видов (адреса, MAC, телефон) в одном for — разнесите их по правилам |
 | `spec.unsup_mixed_lists` | `1` | ещё не поддерживается в этой версии ядра steer: правило {1}: списки с разными proto/ports или с all в одном to — разнесите их по правилам |
 | `spec.unsup_quic_srs` | `1` | ещё не поддерживается в этой версии ядра steer: правило {1}: quic: block со списком srs — пока со списками prefixes_file и domains_file или с to: all |
-| `spec.unsup_torrent_srs` | `1` | ещё не поддерживается в этой версии ядра steer: правило {1}: torrent со списком srs — пока со списками prefixes_file и domains_file или с to: all |
 | `spec.upstream_group_nested` | `1`, `2` | {1}: «{2}» — группа; группа в группе не поддерживается — перечислите её серверы |
 | `spec.upstream_missing` | `1`, `2` | {1}: сервера «{2}» нет в dns.upstreams |
 | `spec.upstream_name_twice` | `1` | dns.upstreams: имя «{1}» повторяется |

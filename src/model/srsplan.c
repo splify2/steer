@@ -341,6 +341,7 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
                 err_set(e, "%s", msg);
                 goto out;
             }
+            tmp.eff.torrent = E->torrent;
             if (cl->pkg_n) {
                 if (!local) { pkg_far = 1; continue; }
                 char (*ub)[64] = calloc(cl->pkg_n, sizeof(*ub));
@@ -547,6 +548,7 @@ void srs_list_l4_each(const struct spec_list *c, void (*cb)(void *ctx, const str
             struct l4match m;
             if (!l4_intersect(&c->l4, &srs_clause(s, ci)->l4, &m)) continue;
             if (l4_same_set(&m, &c->l4)) m = c->l4;
+            m.torrent = c->l4.torrent;
             if (!l4match_empty(&m)) cb(ctx, &m);
         }
         srs_release(s);
