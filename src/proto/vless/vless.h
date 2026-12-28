@@ -93,6 +93,7 @@ struct vless_node {
      * заголовок HTTP-маскировки tcp (headerType=http); xh_extra — обфускация запросов xhttp
      * (xPaddingObfsMode, размещения sessionID/seq/данных). */
     uint8_t tcp_http, xh_extra;
+    uint8_t fm_hello, fm_unknown;  /* поддержанный профиль или предупреждение импорта */
     const struct xh_config *xh;
     const char *packet_headers;
     /* Клиентская проверка сертификата узла security=tls (Xray-core: pinnedPeerCertSha256 / `pcs`,

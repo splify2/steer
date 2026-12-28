@@ -305,6 +305,7 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->security = n->security;
     t->sni = n->sni;
     t->fp = n->fp;
+    t->fm_hello = n->fm_hello;
     if (!strcmp(n->security, "tls")) t->alpn = n->alpn;
     else t->pbk = n->pbk;
     t->sid = n->sid;

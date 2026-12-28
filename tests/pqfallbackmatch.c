@@ -21,6 +21,7 @@ extern long tr_nopq_ttl_s;      /* шов trsec.c */
 
 /* ---- заглушки -------------------------------------------------------------------- */
 static char g_cur[64];
+static int peer = -1;
 static int g_dials, g_hs, g_last_pq, g_short_hello_profile;
 
 const char *transport_strerror(int rc) { (void)rc; return ""; }
@@ -29,9 +30,10 @@ int tr_dial(const char *host, uint16_t port, int timeout_s) {
     g_dials++;
     snprintf(g_cur, sizeof g_cur, "%s", host);
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return TR_ECONNECT;
+    /* SEQPACKET сохраняет границы вызовов send даже без сети. */
+    int kind = !strcmp(host, "fm.invalid") ? SOCK_SEQPACKET | SOCK_NONBLOCK : SOCK_STREAM;
+    if (socketpair(AF_UNIX, kind, 0, sv) != 0) return TR_ECONNECT;
     /* Второй конец держим открытым: на закрытый send() Hello вернул бы EPIPE, а не дошёл до заглушки. */
-    static int peer = -1;
     if (peer >= 0) close(peer);
     peer = sv[1];
     return sv[0];
@@ -45,8 +47,12 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
     g_last_pq = cfg->pq;
     g_short_hello_profile = cfg->plain ? cfg->alpn && !strcmp(cfg->alpn, "h2") :
                             !strcmp(cfg->sni, "www.example.com") && !cfg->alpn;
-    *out_len = cfg->pq ? 1760 : 537;
+    *out_len = !strcmp(g_cur, "fm.invalid") ? 237 : cfg->pq ? 1760 : 537;
     memset(out, 0x16, *out_len);
+    if (!strcmp(g_cur, "fm.invalid")) {
+        out[1] = 3; out[2] = 1; out[3] = 0; out[4] = 226;
+        for (size_t i = 5; i < *out_len; i++) out[i] = (unsigned char)i;
+    }
     return 0;
 }
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,
@@ -56,6 +62,22 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
 /* dpi.invalid роняет длинный Hello; dead.invalid молчит на любой; прочие отвечают. */
 int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_t n,
                          const unsigned char *ss, const struct tls13_auth *auth) {
+    if (!strcmp(g_cur, "fm.invalid")) {
+        unsigned char packet[512];
+        ssize_t len = recv(peer, packet, sizeof packet, 0);
+        if (len <= 0 || n != 237) return TLS13_EIO;
+        size_t i = 0;
+        for (size_t off = 5; off < 231;) {
+            if (i + 5 > (size_t)len || memcmp(ch, packet + i, 3) || packet[i + 3]) return TLS13_EIO;
+            size_t k = packet[i + 4];
+            i += 5;
+            if (!k || k > 20 || (k < 10 && off + k != 231) || off + k > 231 ||
+                i + k > (size_t)len || memcmp(ch + off, packet + i, k)) return TLS13_EIO;
+            off += k;
+            i += k;
+        }
+        if (i + 6 != (size_t)len || memcmp(ch + 231, packet + i, 6)) return TLS13_EIO;
+    }
     (void)t; (void)fd; (void)ch; (void)ss; (void)auth;
     g_hs++;
     if (!strcmp(g_cur, "dead.invalid")) return TLS13_ETIMEOUT;
@@ -88,6 +110,7 @@ static int open_profile(const char *host, const char *sec, const char *sni, cons
     struct tr_node n = { .host = host, .port = 443, .type = "tcp", .security = sec,
                          .sni = sni, .fp = "chrome",
                          .pbk = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", .sid = "0123456789abcdef" };
+    n.fm_hello = !strcmp(host, "fm.invalid");
     if (!strcmp(sec, "tls")) n.alpn = alpn;
     struct tr_link l;
     g_dials = g_hs = 0;
@@ -104,6 +127,8 @@ static int open_to(const char *host, const char *sec, int *dials, int *hs, int *
 int main(void) {
     unsetenv("STEER_NOPQ");
     int d, h, pq;
+    check("fm: тот же ClientHello частями по 10–20 байт", 0,
+          open_to("fm.invalid", "tls", &d, &h, &pq));
 
     /* Срок памяти: 0 — не помнить, каждый раз гибрид и запасной путь (два соединения). */
     tr_nopq_ttl_s = 0;

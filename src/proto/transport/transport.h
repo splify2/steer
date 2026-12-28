@@ -98,6 +98,7 @@ struct tr_node {
      * не объявлено, тогда умолчание Xray. */
     uint16_t pad_from, pad_to;
     uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
+    uint8_t fm_hello;           /* ClientHello в записях TLS с данными по 10–20 байт */
     /* Предел тела POST packet-up у узла (см. vless_node.post_from). 0 в post_to — не объявлено. */
     uint32_t post_from, post_to;
     /* Reality: открытый ключ ML-DSA-65 для проверки подписи сертификата, base64url (1952 байта в

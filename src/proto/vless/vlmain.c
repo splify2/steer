@@ -123,6 +123,8 @@ static void node_json(const struct vless_node *n, int index, const struct node_e
      * security=none он ни на что не влияет и не печатается). insecure — узел в подписке несёт
      * allowInsecure (только у security=tls: у reality он ничего не значит); в перечне такой узел
      * есть лишь при insecure выхода или `--insecure` по файлу, и сертификат его не проверяется. */
+    if (n->fm_hello && strcmp(n->security, "none")) printf(",\"fm\":\"tlshello\"");
+    else if (n->fm_unknown || n->fm_hello) printf(",\"fm_unsupported\":true");
     if (n->fp[0] && strcmp(n->security, "none") != 0) { printf(",\"fp\":"); jsonw_str(stdout, n->fp); }
     if (n->allow_insecure && !strcmp(n->security, "tls")) printf(",\"insecure\":true");
     /* cc — страна по флагу в имени (src/model/nodesel.h): по ней интерфейс строит список стран

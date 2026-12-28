@@ -89,6 +89,8 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     /* Узлы разбирает net1, память для них выделяет плагин. */
     S2P_FP_MIX(h, sizeof(struct vless_node));
     S2P_FP_MIX(h, sizeof(struct vless_sub_stats));
+    S2P_FP_MIX(h, offsetof(struct vless_node, fm_hello));
+    S2P_FP_MIX(h, offsetof(struct tr_node, fm_hello));
     S2P_FP_MIX(h, offsetof(struct vless_node, xh));
     S2P_FP_MIX(h, offsetof(struct vless_node, packet_headers));
     S2P_FP_MIX(h, offsetof(struct tr_node, xh));
