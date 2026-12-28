@@ -49,8 +49,8 @@ const char *px_strerror(int rc) {
 /* ---- проба --------------------------------------------------------------------------------- */
 
 static int probe_emit(void *arg, const unsigned char *p, size_t n) {
-    (void)p; (void)n;
-    *(int *)arg = 1;
+    (void)p;
+    if (n) *(int *)arg = 1;
     return 0;
 }
 
@@ -60,7 +60,8 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms) {
+int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms, int *ttfb_ms) {
+    if (ttfb_ms) *ttfb_ms = -1;
     if (hs_ms) *hs_ms = -1;
     const struct dialer_ops *ops = px_dialer_for(n->proto);
     if (!ops) { snprintf(why, why_n, "протокол не поддержан"); return PX_EPROTO; }
@@ -87,6 +88,7 @@ int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, in
 
     static const char req[] = "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n";
     int sr = SEND_AGAIN;
+    int64_t sent = -1;
 
     static __thread unsigned char buf[TUNNEL_BUF];
     int64_t deadline = now_ms() + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
@@ -96,6 +98,7 @@ int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, in
          * SEND_AGAIN оставляет весь запрос у нас, повторить его обязаны мы. */
         if (sr == SEND_AGAIN) {
             sr = ops->send(n, sess, &k, 0, (const unsigned char *)req, sizeof(req) - 1);
+            if (sr == SEND_OK) sent = now_ms();
             if (sr == SEND_FATAL) { snprintf(why, why_n, "запрос не ушёл"); rc = TR_EIO; goto out; }
         }
         const unsigned char *data = NULL;
@@ -105,7 +108,11 @@ int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, in
         if (got && ops->deliver(n, sess, 0, data, got, probe_emit, &ok) != 0) {
             snprintf(why, why_n, "ответ не по протоколу"); rc = PX_EPROTO; goto out;
         }
-        if (ok) break;
+        if (ok) {
+            /* WINDOW_UPDATE и служебные байты протокола не являются ответом цели. */
+            if (ttfb_ms && sent >= 0) *ttfb_ms = (int)(now_ms() - sent);
+            break;
+        }
         int64_t left = deadline - now_ms();
         if (left <= 0) break;
         if (got || ops->has_data(sess)) continue;
