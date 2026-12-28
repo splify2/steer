@@ -944,6 +944,45 @@ static int upg_node_bad(struct vless_node *n, int ws) {
 }
 
 
+/* Узкая форма Xray finalmask. Значения из подписки не управляют числом
+ * записей, паузами или памятью. Неизвестный набор оставляем без изменений. */
+static int fm_settings(struct sj *j) {
+    int first = 1, rc, seen = 0;
+    char key[24], val[24];
+    while ((rc = sj_obj_key_raw(j, &first, key, sizeof key)) == 0) {
+        if (j->cut || sj_str(j, val, sizeof val) || j->cut) return 0;
+        int bit = !strcmp(key, "packets") && !strcmp(val, "tlshello") ? 1 :
+                  !strcmp(key, "length") && !strcmp(val, "10-20") ? 2 :
+                  !strcmp(key, "delay") && !strcmp(val, "0") ? 4 : 0;
+        if (!bit || (seen & bit)) return 0;
+        seen |= bit;
+    }
+    return rc == 1 && seen == 7;
+}
+
+static int fm_hello(const char *v, size_t len) {
+    char raw[512], key[24], type[24];
+    if (sl_pct_copy(raw, sizeof raw, v, len) >= sizeof raw) return 0;
+    struct sj j = {.p = raw};
+    int outer = 1, array = 1, first = 1, seen = 0, rc;
+    if (sj_obj_key_raw(&j, &outer, key, sizeof key) || j.cut || strcmp(key, "tcp") ||
+        sj_arr_next(&j, &array)) return 0;
+    while ((rc = sj_obj_key_raw(&j, &first, key, sizeof key)) == 0) {
+        if (j.cut) return 0;
+        if (!strcmp(key, "type") && !(seen & 1)) {
+            if (sj_str(&j, type, sizeof type) || j.cut || strcmp(type, "fragment")) return 0;
+            seen |= 1;
+        } else if (!strcmp(key, "settings") && !(seen & 2)) {
+            if (!fm_settings(&j)) return 0;
+            seen |= 2;
+        } else return 0;
+    }
+    if (rc != 1 || seen != 3 || sj_arr_next(&j, &array) != 1 ||
+        sj_obj_key_raw(&j, &outer, key, sizeof key) != 1) return 0;
+    sj_ws(&j);
+    return !*j.p;
+}
+
 /* Поле транспорта или безопасности ссылки (sublink.h). Ключи и их разбор — прежние, из цикла
  * параметров vless:// в sub.c; VLESS-своё (flow, encryption) разбирает own вызывающего. */
 int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
@@ -956,6 +995,10 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
         sl_lower(n->security);
     }
     else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET_PCT(n, sni, v, vlen);
+    else if (klen == 2 && !strncmp(k, "fm", 2)) {
+        n->fm_hello = !n->fm_hello && !n->fm_unknown && fm_hello(v, vlen);
+        n->fm_unknown = !n->fm_hello;
+    }
     else if (klen == 2 && !strncmp(k, "fp", 2)) {
         char fp[48];
         sl_pct_copy(fp, sizeof fp, v, vlen);

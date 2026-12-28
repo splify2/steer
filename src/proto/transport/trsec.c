@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -38,6 +39,40 @@
 static int sec_none(struct tr_link *l, const struct tr_node *n, const char *alpn) {
     (void)n; (void)alpn;
     l->plain = 1;
+    return 0;
+}
+
+/* Разбиваем полезную нагрузку первой TLS-записи, сохраняя сообщение
+ * ClientHello для проверки рукопожатия. Возможный хвост идёт как был.
+ * В режиме delay=0 все записи уходят одним буфером. */
+static int hello_records(const unsigned char *src, size_t n, unsigned char **out, size_t *len) {
+    if (n <= 5 || src[0] != 22) return TR_EIO;
+    size_t body = (size_t)src[3] * 256 + src[4];
+    if (!body || body > n - 5) return TR_EIO;
+    size_t count = (body + 9) / 10;
+    unsigned char *wire = malloc(n + 5 * (count - 1));
+    if (!wire) return TR_EIO;
+    unsigned char lengths[64];
+    size_t pos = 5, used = 0, pick = sizeof lengths;
+    while (pos < 5 + body) {
+        if (pick == sizeof lengths) {
+            ssize_t got;
+            do got = getrandom(lengths, sizeof lengths, 0); while (got < 0 && errno == EINTR);
+            if (got != (ssize_t)sizeof lengths) { free(wire); return TR_EIO; }
+            pick = 0;
+        }
+        size_t take = 10 + lengths[pick++] % 11;
+        if (take > 5 + body - pos) take = 5 + body - pos;
+        memcpy(wire + used, src, 3);
+        wire[used + 3] = 0;
+        wire[used + 4] = (unsigned char)take;
+        memcpy(wire + used + 5, src + pos, take);
+        used += 5 + take;
+        pos += take;
+    }
+    memcpy(wire + used, src + pos, n - pos);
+    *out = wire;
+    *len = used + n - pos;
     return 0;
 }
 
@@ -126,17 +161,26 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
         te.random = eh->st.random;
     }
 
+    unsigned char *records = NULL;
+    size_t wire_n = send_n;
+    if (n->fm_hello) {
+        hrc = hello_records(send_hello, send_n, &records, &wire_n);
+        if (hrc) goto out;
+    }
+    const unsigned char *wire = records ? records : send_hello;
     size_t sent = 0;
-    while (sent < send_n) {
+    while (sent < wire_n) {
         /* MSG_NOSIGNAL: узел, закрывший соединение до ClientHello, — отказ записи, а не сигнал. */
-        ssize_t w = send(l->fd, send_hello + sent, send_n - sent, MSG_NOSIGNAL);
+        ssize_t w = send(l->fd, wire + sent, wire_n - sent, MSG_NOSIGNAL);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
             hrc = w < 0 && (errno == ECONNRESET || errno == EPIPE) ? TLS13_ECLOSED : TR_EIO;
+            free(records);
             goto out;
         }
         sent += (size_t)w;
     }
+    free(records);
 
     /* Передаётся наш ПРИВАТНЫЙ ключ, а не готовый секрет: TLS-расписание строится на
      * обмене с эфемерным ключом сервера, который приедет только в ServerHello. */

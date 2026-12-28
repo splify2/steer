@@ -238,6 +238,19 @@ static void sub_input_errors(void) {
 int main(void) {
     sub_input_errors();
     {
+        struct vless_node n;
+        const char *url = "vless://u@node.example:443?type=tcp&security=tls&fm="
+            "%7B%22tcp%22:[{\"settings\":{\"delay\":\"0\",\"length\":\"10-20\","
+            "\"packets\":\"tlshello\"},\"type\":\"fragment\"}]}";
+        check_n("fm: TLS hello", 0, vless_parse_url(url, &n));
+        check_n("fm: применён", 1, n.fm_hello && !n.fm_unknown);
+        check_n("fm: неизвестный профиль сохраняет узел", 0,
+                vless_parse_url("vless://u@node.example:443?security=tls&fm=%7B%7D", &n));
+        check_n("fm: без частичного применения", 1, !n.fm_hello && n.fm_unknown);
+        check_n("fm: сброс", 0, vless_parse_url("vless://u@node.example:443?security=tls", &n));
+        check_n("fm: чистый узел", 0, n.fm_hello || n.fm_unknown);
+    }
+    {
         const char *prefix = "vless://u@up.example:443?type=xhttp&mode=packet-up&extra=";
         const char *settings = "{\"xmux\":{\"maxConcurrency\":\"2-4\",\"cMaxReuseTimes\":7,"
             "\"hMaxRequestTimes\":\"20-40\",\"hMaxReusableSecs\":60,\"hKeepAlivePeriod\":-1},"
