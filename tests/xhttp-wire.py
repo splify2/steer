@@ -1,5 +1,7 @@
 """Clash YAML → реальные HEADERS/DATA без сокетов, TLS и сторонних модулей."""
 from xhttp_headers import headers
+import json
+from urllib.parse import quote
 import subprocess
 import sys
 
@@ -166,3 +168,19 @@ for profile in (opts, issue):
             assert h['x-data-0'] == ['APv_', 'AA'][i-1]
         if i and profile == issue:
             assert payload and 'x_seq=' in h[':path']
+
+
+# Сессия и номер в query. GET с телом не заканчивается на HEADERS.
+session_query = dict(sessionIDPlacement='query', sessionIDKey='sid',
+                     seqPlacement='query', seqKey='offset', xPaddingPlacement='query',
+                     xPaddingKey='z', xPaddingMethod='tokenish', xPaddingObfsMode=True,
+                     uplinkHTTPMethod='GET', uplinkDataPlacement='body',
+                     sessionIDLength=16, sessionIDTable='alphabet', xPaddingBytes='1-4')
+source = ('vless://00112233-4455-6677-8899-aabbccddeeff@node.example:443?type=xhttp'
+          '&mode=packet-up&security=tls&path=%2Fexample&extra=' + quote(json.dumps(session_query)))
+for i, (_, h, body, _) in enumerate(requests('', source=source)):
+    prefix = f'offset={i-1}&' if i else ''
+    assert h[':path'] == '/example?' + prefix + 'sid=' + 'a'*16 + '&z=' + '0'*(1 << i), h
+    assert h[':method'] == 'GET' and h.get('content-length') == [None, '3', '1'][i], h
+    assert body == [b'', b'\x00\xfb\xff', b'\x00'][i]
+print('xhttp-wire: query session + GET с телом совпали')

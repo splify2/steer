@@ -19,6 +19,17 @@ outputs:
 
 Подписку скачивает `steer sub-fetch`, узлы показывает `steer vless-nodes <выход>`, проверяет `steer vless-probe <выход>`. Все ключи выхода — в [спеке v2](spec-v2.md).
 
+### XHTTP packet-up с сеансом в query
+
+В ссылках VLESS можно поместить sessionID, seq и набивку в строку запроса.
+Для этого в extra задайте sessionIDPlacement, seqPlacement и xPaddingPlacement
+равными query, а xPaddingObfsMode равным true. Ключи sessionIDKey, seqKey и
+xPaddingKey должны различаться. Путь указывается без собственной строки запроса.
+Поддержаны методы GET и POST с данными в теле. При GET сервер должен принимать
+тело запроса. Для идентификатора сеанса по умолчанию используется UUID.
+Вместо него можно задать фиксированную длину sessionIDLength от 1 до 39 и
+таблицу sessionIDTable со значением alphabet, ALPHABET или Alphabet.
+
 ### Дробление ClientHello
 
 Импорт ссылок VLESS понимает URL-кодированное поле fm со следующим значением:

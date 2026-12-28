@@ -1379,6 +1379,13 @@ int main(void) {
         check_n("extra: packet-up с tokenish в query", 0, vless_parse_url(url, &n));
         check_n("extra: нижняя граница POST", 131072, n.post_from);
         check_n("extra: верхняя граница POST", 262144, n.post_to);
+        snprintf(url, sizeof url, "%s,\"sessionIDPlacement\":\"query\",\"sessionIDKey\":\"x_seq\"}", profile);
+        check_n("extra: ключ сессии совпал с номером", 1, vless_parse_url(url, &n));
+        snprintf(url, sizeof url, "%s,\"sessionIDPlacement\":\"query\",\"sessionPlacement\":\"path\"}", profile);
+        check_n("extra: противоречивые размещения сессии", 1, vless_parse_url(url, &n));
+        snprintf(url, sizeof url, "%s,\"sessionIDPlacement\":\"query\",\"sessionIDLength\":40,"
+                 "\"sessionIDTable\":\"Alphabet\"}", profile);
+        check_n("extra: слишком длинная сессия", 1, vless_parse_url(url, &n));
         snprintf(url, sizeof url, "%s,\"seqKey\":\"x_padding\"}", profile);
         check_n("extra: номер пакета не должен затирать набивку", 1, vless_parse_url(url, &n));
         snprintf(url, sizeof url, "%s,\"uplinkDataPlacement\":\"cookie\"}", profile);
