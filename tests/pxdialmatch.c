@@ -1353,13 +1353,18 @@ static void test_probe(void) {
     g_tx_n = g_win_base = g_rx_off = 0;
     g_rx = (const unsigned char *)"HTTP";
     g_rx_n = 4;
+    int hs = -1, ttfb = -1;
     check("проба: после открытия окна запрос повторён", 0,
-          px_probe(&node, 1, why, sizeof why, NULL));
+          px_probe(&node, 1, why, sizeof why, &hs, &ttfb));
+    check("проба: измерены рукопожатие и ответ после SEND_AGAIN", 1, hs >= 0 && ttfb >= 0);
     check("проба: запрос ушёл один раз с адресом", 1,
           g_tx_n == 7 + strlen("GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n") &&
           !memcmp(g_tx + 7, "GET /", 5));
     probe_window = 0;
     g_rx_n = g_rx_off = g_tx_n = 0;
+    check("проба: EOF без ответа", 1, px_probe(&node, 1, why, sizeof why, NULL, &ttfb) != 0);
+    check("проба: нет данных — нет TTFB", -1, ttfb);
+    g_tx_n = 0;
 }
 
 /* Освобождение после pthread_join проверяет также LeakSanitizer. */

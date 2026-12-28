@@ -116,7 +116,7 @@ static struct pool_start_checks startup;
 static int px_race_probe(void *arg, int id, char *why, size_t n) {
     pool_start_check(&startup);
     int hs = 0;
-    int rc = px_probe(&((const struct px_node *)arg)[id], 8, why, n, &hs);
+    int rc = px_probe(&((const struct px_node *)arg)[id], 8, why, n, &hs, NULL);
     if (rc == 0) snprintf(why, n, "рукопожатие %d мс", hs);
     return rc;
 }
@@ -223,14 +223,14 @@ int cmd_proxy_probe(const struct pk_out *po, const char *out_name, int node, int
     for (size_t k = 0; k < sel_n; k++) {
         size_t i = (size_t)sel[k];
         char why[256] = "";
-        int hs = -1;
-        int pr = px_probe(&g_nodes[i], timeout_s > 0 ? timeout_s : 8, why, sizeof(why), &hs);
+        int hs = -1, ttfb = -1;
+        int pr = px_probe(&g_nodes[i], timeout_s > 0 ? timeout_s : 8, why, sizeof(why), &hs, &ttfb);
         if (k) putchar(',');
         printf("{\"index\":%zu,\"name\":", i);
         jsonw_str(stdout, g_nodes[i].name);
         printf(",\"type\":");
         jsonw_str(stdout, px_proto_name(g_nodes[i].proto));
-        printf(",\"ok\":%s,\"handshake_ms\":%d,\"ttfb_ms\":-1,\"why\":", pr == 0 ? "true" : "false", hs);
+        printf(",\"ok\":%s,\"handshake_ms\":%d,\"ttfb_ms\":%d,\"why\":", pr == 0 ? "true" : "false", hs, ttfb);
         jsonw_str(stdout, why);
         printf("}");
         if (pr == 0) { found = (int)i; if (node < 0) break; }
@@ -264,7 +264,7 @@ static void px_ready(void *arg, const char *dev) {
 /* Узел глазами пула: проверка — та же px_probe, что при подъёме и у `proxy-probe`. */
 static int px_pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
     int hs;
-    return px_probe(node, timeout_s, why, why_n, &hs);
+    return px_probe(node, timeout_s, why, why_n, &hs, NULL);
 }
 static const char *px_pool_name(const void *node) { return ((const struct px_node *)node)->name; }
 
