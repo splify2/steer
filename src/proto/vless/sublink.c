@@ -280,6 +280,7 @@ int sl_xh_setting_bad(const char *key, const char *val) {
 /* Сохраняем позиции только известных ключей верхнего уровня. В неизвестном
  * объекте, например настройках панели, могут встретиться те же имена. */
 static const char *const xh_names[] = {
+    "sessionKey", "sessionIDLength", "sessionIDTable",
     "sessionPlacement", "sessionIDPlacement", "seqPlacement",
     "uplinkDataPlacement", "xPaddingMethod", "xPaddingObfsMode", "uplinkHTTPMethod",
     "seqKey", "xPaddingKey", "xPaddingPlacement", "sessionIDKey", "uplinkDataKey",
@@ -381,6 +382,32 @@ static int xh_padding_settings(struct vless_node *n, const struct xh_opts *json,
     return 0;
 }
 
+/* Сеанс, порядковый номер и набивка идут в query. Тело остаётся
+ * в DATA и при GET. Длина ограничена существующим буфером сеанса. */
+static int xh_session_query(struct vless_node *n, const struct xh_opts *opts, struct sl_xh_headers *h) {
+    char v[32], table[32], legacy[32], alpha = 'u';
+    unsigned len = 0;
+    if (xh_value(opts, "sessionPlacement", v, sizeof v) < 0 || (*v && strcmp(v, "query")) ||
+        xh_key(opts, "sessionKey", "", legacy, 0) ||
+        xh_key(opts, "sessionIDKey", *legacy ? legacy : "x_session", h->session, 0) ||
+        (*legacy && strcmp(legacy, h->session)) ||
+        !strcmp(h->session, h->seq) || !strcmp(h->session, h->padding) ||
+        xh_value(opts, "sessionIDLength", v, sizeof v) < 0 ||
+        xh_value(opts, "sessionIDTable", table, sizeof table) < 0) return -1;
+    if (*v || *table) {
+        if (!*v || strlen(v) > 2 || strspn(v, "0123456789") != strlen(v)) return -1;
+        len = (unsigned)atoi(v);
+        if (len < 1 || len > 39) return -1;
+        if (!strcmp(table, "ALPHABET")) alpha = 'A';
+        else if (!strcmp(table, "alphabet")) alpha = 'a';
+        else if (!strcmp(table, "Alphabet")) alpha = 'm';
+        else return -1;
+    }
+    int k = snprintf(n->headers, sizeof n->headers, SL_XH_SESSION_PREFIX "%c%c%c %u %s %s %s",
+                     h->method, h->pad_method, alpha, len, h->session, h->seq, h->padding);
+    return k < 0 || (size_t)k >= sizeof n->headers ? -1 : 0;
+}
+
 static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) {
     if (!xh_is_value(json, "xPaddingObfsMode", "true")) return -1;
     char v[32];
@@ -397,12 +424,13 @@ static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) 
         xh_key(json, "xPaddingKey", "x_padding", h.padding, 0)) return -1;
     if (!xh_is_value(json, "seqPlacement", "query")) return xh_padding_settings(n, json, &h);
     if (xh_is_value(json, "xPaddingPlacement", "query")) {
+        if (xh_value(json, "uplinkDataPlacement", v, sizeof v) < 0 ||
+            (*v && strcmp(v, "body") && strcmp(v, "auto")) || !strcmp(h.seq, h.padding)) return -1;
+        if (xh_is_value(json, "sessionIDPlacement", "query")) return xh_session_query(n, json, &h);
+        if (h.method != 'p') return -1;
         const char *path_keys[] = { "sessionIDPlacement", "sessionPlacement" };
         for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
             if (xh_value(json, path_keys[i], v, sizeof v) < 0 || (*v && strcmp(v, "path"))) return -1;
-        if (xh_value(json, "uplinkDataPlacement", v, sizeof v) < 0 ||
-            (*v && strcmp(v, "body") && strcmp(v, "auto")) || h.method != 'p' ||
-            !strcmp(h.seq, h.padding)) return -1;
         snprintf(n->headers, sizeof n->headers, SL_XH_QUERY_PREFIX "%c %s %s", h.pad_method, h.seq, h.padding);
         return 0;
     }

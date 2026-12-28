@@ -173,10 +173,12 @@ int sl_xh_setting_bad(const char *key, const char *val);
  * Структуры на границе с net1 остаются прежними. */
 #define SL_XH_NO_GRPC "#xhttp-no-grpc1\n"
 #define SL_XH_PAD_PREFIX "#xhttp-pad1 "
+#define SL_XH_SESSION_PREFIX "#xhttp-session1 "
 #define SL_XH_QUERY_PREFIX "#xhttp-query1 "
 #define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
 enum sl_xh_layout { SL_XH_DEFAULT, SL_XH_HEADER, SL_XH_QUERY };
 static inline enum sl_xh_layout sl_xh_layout_of(const char *stored) {
+    if (stored && !strncmp(stored, SL_XH_SESSION_PREFIX, sizeof(SL_XH_SESSION_PREFIX) - 1)) return SL_XH_QUERY;
     if (stored && !strncmp(stored, SL_XH_QUERY_PREFIX, sizeof(SL_XH_QUERY_PREFIX) - 1)) return SL_XH_QUERY;
     if (stored && !strncmp(stored, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1)) return SL_XH_HEADER;
     return SL_XH_DEFAULT;
@@ -233,12 +235,25 @@ static inline int sl_xh_add_header(struct vless_node *n, const char *name, const
 
 struct sl_xh_headers {
     char session[32], seq[32], uplink[32], padding[32], padding_header[32];
+    char alphabet;         /* A, a, m — верхний, нижний, оба регистра, u — UUID */
+    unsigned id_len;
     char method, pad_method;  /* g/p — GET/POST, t/x — tokenish/repeat-x */
 };
 static inline int sl_xh_headers_decode(const char *stored, struct sl_xh_headers *out) {
     char tail;
     enum sl_xh_layout layout = sl_xh_layout_of(stored);
+    memset(out, 0, sizeof *out);
     if (layout == SL_XH_DEFAULT) return layout;
+    if (layout == SL_XH_QUERY && !strncmp(stored, SL_XH_SESSION_PREFIX, sizeof(SL_XH_SESSION_PREFIX) - 1)) {
+        if (sscanf(stored + sizeof(SL_XH_SESSION_PREFIX) - 1, "%c%c%c %2u %31s %31s %31s %c",
+                   &out->method, &out->pad_method, &out->alphabet, &out->id_len,
+                   out->session, out->seq, out->padding, &tail) != 7 ||
+            (out->method != 'g' && out->method != 'p') ||
+            (out->pad_method != 't' && out->pad_method != 'x') ||
+            !strchr("Aamu", out->alphabet) || out->id_len > 39 ||
+            (out->alphabet == 'u') != (out->id_len == 0)) return -1;
+        return layout;
+    }
     if (layout == SL_XH_QUERY)
         return sscanf(stored + sizeof(SL_XH_QUERY_PREFIX) - 1, "%c %31s %31s %c",
                       &out->pad_method, out->seq, out->padding, &tail) == 3 &&
