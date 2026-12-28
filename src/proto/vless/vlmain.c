@@ -314,13 +314,14 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
     for (size_t k = 0; k < sel_n; k++) {
         size_t i = (size_t)sel[k];
         char why[256] = "";
-        int hs = -1, ttfb = -1;
-        int pr = vless_probe_timed(&g_nodes[i], timeout_s, why, sizeof(why), &hs, &ttfb);
+        int hs = -1, ttfb = -1, miss = 0;
+        int pr = vless_probe_timed(&g_nodes[i], timeout_s, why, sizeof(why), &hs, &ttfb, &miss);
         if (k) putchar(',');
         printf("{\"index\":%zu,\"name\":", i);
         jsonw_str(stdout, g_nodes[i].name);
         printf(",\"type\":");
         jsonw_str(stdout, g_nodes[i].type);
+        if (miss) printf(",\"target_miss\":true");
         printf(",\"ok\":%s,\"handshake_ms\":%d,\"ttfb_ms\":%d,\"why\":",
                pr == 0 ? "true" : "false", hs, ttfb);
         jsonw_str(stdout, why);

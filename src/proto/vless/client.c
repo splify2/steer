@@ -72,10 +72,46 @@ static int64_t now_ms(void) {
  * сервером состоялось, а данных в ответ не пришло. Отказ рукопожатия и отказ Reality
  * (маскировочный сайт вместо туннеля) — свойства узла, повторять их со второй целью
  * значило бы удваивать время подбора на всех мёртвых узлах подписки. */
-struct probe_target { unsigned char ip[4]; const char *host; };
+/* Только оператор задаёт резервный домен. Запрос уходит через VLESS, без
+ * резолвинга на роутере. Число соединений и бюджет остаются прежними. */
+static int probe_domain(const char *s) {
+    size_t label = 0, i = 0;
+    int dot = 0, alpha = 0;
+    for (; s[i]; i++) {
+        unsigned char c = s[i];
+        if (i >= 253) return 0;
+        if (c == '.') {
+            if (!label || s[i - 1] == '-') return 0;
+            label = 0;
+            dot = 1;
+            continue;
+        }
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) alpha = 1;
+        else if (!(c >= '0' && c <= '9') && !(label && c == '-')) return 0;
+        if (++label > 63) return 0;
+    }
+    return dot && alpha && label && s[i - 1] != '-';
+}
+
+/* Строка статуса может пересекать границы чтений и кадров Vision.
+ * Храним только префикс и ждём CRLF в пределах 512 байт. */
+struct probe_status { size_t n; char prefix[13]; int cr; };
+static int status_feed(struct probe_status *st, const unsigned char *p, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (st->cr) return p[i] == '\n' && st->n >= sizeof st->prefix &&
+            (!memcmp(st->prefix, "HTTP/1.1 204 ", 13) || !memcmp(st->prefix, "HTTP/1.0 204 ", 13)) ? 1 : -1;
+        if (p[i] == '\r') { st->cr = 1; continue; }
+        if (st->n == 512 || p[i] < 32 || p[i] == 127) return -1;
+        if (st->n < sizeof st->prefix) st->prefix[st->n] = (char)p[i];
+        st->n++;
+    }
+    return 0;
+}
+
+struct probe_target { unsigned char ip[4]; const char *host; int domain; };
 static const struct probe_target PROBE_TARGETS[] = {
-    { { 1, 1, 1, 1 }, "1.1.1.1" },
-    { { 8, 8, 8, 8 }, "8.8.8.8" },
+    { { 1, 1, 1, 1 }, "1.1.1.1", 0 },
+    { { 8, 8, 8, 8 }, "8.8.8.8", 0 },
 };
 
 static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
@@ -83,7 +119,7 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
                       const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg);
 
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
-    return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL);
+    return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL, NULL);
 }
 
 static int probe_targets(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
@@ -96,9 +132,21 @@ static int probe_targets(const struct vless_node *node, int timeout_s, int conne
             snprintf(why, why_n, "путь к узлу изменился");
             return TR_EIO;
         }
+        struct probe_target tg = PROBE_TARGETS[i];
+        if (i == 1) {
+            const char *host = getenv("STEER_VLESS_PROBE_204");
+            if (host && *host) {
+                if (!probe_domain(host)) {
+                    snprintf(why, why_n, "STEER_VLESS_PROBE_204: invalid host");
+                    return TR_EIO;
+                }
+                tg.host = host;
+                tg.domain = 1;
+            }
+        }
         int connected = 0;
         rc = probe_once(node, timeout_s, connect_s, why, why_n, handshake_ms, ttfb_ms,
-                        &PROBE_TARGETS[i], &connected, cancel, cancel_arg);
+                        &tg, &connected, cancel, cancel_arg);
         if (rc == 0 || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID || rc == TR_EVENCAUTH) {
             *target_miss = 0;
             return rc;
@@ -113,9 +161,10 @@ static int probe_targets(const struct vless_node *node, int timeout_s, int conne
 }
 
 int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
-                      int *handshake_ms, int *ttfb_ms) {
+                      int *handshake_ms, int *ttfb_ms, int *target_miss) {
     int miss;
-    return probe_targets(node, timeout_s, timeout_s, why, why_n, handshake_ms, ttfb_ms, &miss, NULL, NULL);
+    return probe_targets(node, timeout_s, timeout_s, why, why_n, handshake_ms, ttfb_ms,
+                         target_miss ? target_miss : &miss, NULL, NULL);
 }
 
 int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
@@ -170,15 +219,16 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
     /* Сначала собираем запрос, после отправки используем тот же буфер
      * для ответа. Размер задаёт транспорт: HTTP/2 отдаёт целую запись TLS. */
     static __thread unsigned char buf[VLESS_MIN_RECV_CAP];
-    size_t req_n = vless_build_request(uuid, VLESS_CMD_TCP, NULL, tg->ip, 80,
+    size_t req_n = vless_build_request(uuid, VLESS_CMD_TCP, tg->domain ? tg->host : NULL, tg->ip, 80,
                                        node->flow, buf, sizeof buf);
     if (!req_n) { transport_close(&c); snprintf(why, why_n, "заголовок не собрался"); return TR_EIO; }
 
     /* Минимальный HTTP-запрос вместе с заголовком: сервер не отвечает, пока не получит
      * данные для пересылки, и без них проверка ждала бы до таймаута. */
-    char http[128];
+    char http[384];
     int http_n = snprintf(http, sizeof(http),
-                          "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tg->host);
+                          "GET /%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                          tg->domain ? "generate_204" : "", tg->host);
     if (http_n <= 0 || (size_t)http_n >= sizeof http || (size_t)http_n > sizeof buf - req_n) {
         transport_close(&c);
         snprintf(why, why_n, "запрос HTTP не собрался");
@@ -230,6 +280,8 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
      *
      * Ждём на сокете, а не в холостом цикле: иначе это те же микросекунды, только дороже. */
     int64_t rx_deadline = t_sent + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
+    struct probe_status status = {0};
+    int verdict = 0;
     int pr = VLESS_EAGAIN;
     while (now_ms() < rx_deadline && !(cancel && cancel(cancel_arg))) {
         size_t got;
@@ -246,17 +298,20 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
             /* Заголовок подтверждает только VLESS-сервер, но не соединение с целью.
              * У Vision и служебный кадр без полезных байтов ещё не ответ цели. */
             if (pr == 0 && skip < got) {
-                if (!node->flow[0]) break;
-                size_t payload_n = 0;
                 while (skip < got) {
-                    const unsigned char *payload;
-                    size_t used;
-                    int vr = vision_unwrap(&vis, buf + skip, got - skip, &used, &payload, &payload_n);
-                    if (vr < 0) { rc = TR_EIO; break; }
-                    if (payload_n || !used) break;
+                    const unsigned char *payload = buf + skip;
+                    size_t used = got - skip, payload_n = used;
+                    if (node->flow[0] &&
+                        vision_unwrap(&vis, buf + skip, got - skip, &used, &payload, &payload_n) < 0) {
+                        rc = TR_EIO;
+                        break;
+                    }
+                    if (payload_n)
+                        verdict = tg->domain ? status_feed(&status, payload, payload_n) : 1;
+                    if (verdict || !used) break;
                     skip += used;
                 }
-                if (rc || payload_n) break;
+                if (rc || verdict) break;
             }
             pr = VLESS_EAGAIN;
             continue;
@@ -277,6 +332,11 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
                  "сервер не признал ключ — отвечает маскировочный сайт, а не туннель "
                  "(проверьте pbk, sid и sni)");
         return VLESS_CONN_EREJECTED;
+    }
+    if (tg->domain) {
+        if (verdict != 1) { snprintf(why, why_n, "VLESS: expected HTTP 204"); return TR_EIO; }
+        snprintf(why, why_n, "ok, VLESS HTTP 204");
+        return 0;
     }
     if (pr == VLESS_EAGAIN) {
         if (response.done) snprintf(why, why_n, "заголовок VLESS получен, данных от цели нет");

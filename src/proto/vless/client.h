@@ -35,11 +35,13 @@ int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, 
  *   ttfb_ms      — от отправки запроса до первого байта ответа VLESS. Дочитывание
  *                  заголовка расходует тот же срок ожидания, но в TTFB не входит.
  *
+ *   target_miss — транспорт состоялся, ответ цели не подтверждён (можно NULL).
+ *
  * Именно ttfb, а не ICMP: пинг через наш TUN не ходит вовсе (ICMP мы не пересылаем), и
  * «пинг» через туннель был бы не тем, что измеряют. Здесь измеряется ровно тот путь, по
  * которому пойдёт трафик. */
 int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
-                      int *handshake_ms, int *ttfb_ms);
+                      int *handshake_ms, int *ttfb_ms, int *target_miss);
 
 /* Текст причины для кода VLESS или транспорта. */
 const char *vless_strerror(int rc);

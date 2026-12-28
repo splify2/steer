@@ -271,7 +271,8 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
 void vless_set_insecure(int on) { (void)on; }
 void transport_set_sock_mark(uint32_t mark, int required) { (void)mark; (void)required; }
 int vless_probe_timed(const struct vless_node *node, int timeout, char *why, size_t size,
-                      int *hs, int *ttfb) {
+                      int *hs, int *ttfb, int *target_miss) {
+    *target_miss = 0;
     (void)node; (void)timeout; (void)why; (void)size;
     *hs = *ttfb = 1;
     return 0;

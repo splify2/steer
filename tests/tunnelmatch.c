@@ -299,7 +299,8 @@ int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t 
     (void)node; (void)timeout_s; (void)why; (void)why_n; return -1;
 }
 int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
-                      int *handshake_ms, int *ttfb_ms) {
+                      int *handshake_ms, int *ttfb_ms, int *target_miss) {
+    (void)target_miss;
     (void)node; (void)timeout_s; (void)why; (void)why_n; (void)handshake_ms; (void)ttfb_ms;
     return -1;
 }
