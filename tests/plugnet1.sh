@@ -123,6 +123,29 @@ check "  и это перечень узлов выхода" "1" "$(printf '%s' 
 o="$(env LD_LIBRARY_PATH="$W/core" "$P/vless/bin/vless" vless-nodes vl --conf "$W/nope.json" 2>&1)"; r=$?
 check "--conf без файла — код 2 со словами" "2 1" "$r $(printf '%s' "$o" | grep -c 'не читается')"
 
+# Правила fm принадлежат выходу. Заменяем подписку, сохраняя спеку.
+cat > "$W/etc/fm.yaml" <<SPEC
+version: 2
+outputs:
+  demo: { kind: tunnel, protocol: vless, subscription: $W/fm.txt, fm_on: [Alpha], fm_off: Beta }
+SPEC
+fm_list() {
+    run_core "$P" vless-nodes "$1" --spec "$W/etc/fm.yaml" --state-dir "$W/st2" 2>/dev/null
+}
+printf 'vless://%s@a.example:443?security=tls#Alpha\n' "$U" > "$W/fm.txt"
+check "fm: включён для Alpha" 1 \
+    "$(fm_list demo | grep -c '"name":"Alpha"[^}]*"fm_override":"on"[^}]*"fm":"tlshello"')"
+printf 'vless://%s@b.example:443?security=tls#Beta\nvless://%s@c.example:443?security=tls#Alpha\n' \
+    "$U" "$U" > "$W/fm.new"
+mv "$W/fm.new" "$W/fm.txt"
+o="$(fm_list demo)"
+check "fm: узел переехал на другой номер и адрес" 1 \
+    "$(printf '%s' "$o" | grep -c '"index":1,"name":"Alpha"[^}]*"fm_override":"on"[^}]*"fm":"tlshello"')"
+check "fm: появившийся Beta получил своё правило" 1 \
+    "$(printf '%s' "$o" | grep -c '"name":"Beta"[^}]*"fm_override":"off"')"
+check "fm: сам файл остался без разбиения" 1 \
+    "$(fm_list "$W/fm.txt" | grep '"name":"Alpha"' | grep -Evc '"fm_override"|"fm":"tlshello"')"
+
 # hysteria2 по {conf}: ключи пула (silence) и снятый IPv6 доходят до разбора, узел честно не отвечает.
 cat > "$W/pst/hy.json" <<CONF
 {"api":"1.1","plugin":{"id":"hysteria2","version":"x"},

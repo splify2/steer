@@ -2,7 +2,15 @@
 #ifndef STEER_VLCMD_H
 #define STEER_VLCMD_H
 
+#include <stddef.h>
+
 struct pk_out;
+struct vless_node;
+
+/* Без nodes — проверка ключей выхода. report для списка узлов: +1 on,
+ * -1 off, 0 по подписке. Массив (либо NULL) освобождает вызывающий. */
+int vless_fm_apply(const struct pk_out *o, struct vless_node *nodes, size_t count,
+                   signed char **report, char *err, size_t errn);
 
 /* Помощник выхода: туннель по {conf}. */
 int cmd_vless(const struct pk_out *o);
