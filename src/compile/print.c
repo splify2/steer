@@ -742,6 +742,61 @@ static void emit_fakeip_elements(FILE *f, const char *path, int fam) {
  * выходов); карты групп в отпечатке — по спеке, в транзакции загрузки — по подхвату. Адресные списки и наборы .srs — выбор человека, и их смена —
  * законная причина заменить набор. */
 int g_print_state_seed = 1;
+
+/* Входит ли адрес (хостовый порядок) в запись «адрес», «подсеть» или «диапазон» IPv4. */
+static int neigh_match(uint32_t a, const char *w) {
+    char t[64];
+    struct in_addr lo, hi;
+    snprintf(t, sizeof(t), "%s", w);
+    char *sep = strpbrk(t, "/-");
+    char kind = sep ? *sep : 0;
+    if (sep) *sep++ = 0;
+    if (inet_pton(AF_INET, t, &lo) != 1) return 0;
+    uint32_t l = ntohl(lo.s_addr);
+    if (!kind) return a == l;
+    if (kind == '-') return inet_pton(AF_INET, sep, &hi) == 1 && a >= l && a <= ntohl(hi.s_addr);
+    int len = atoi(sep);
+    if (len < 0 || len > 32) return 0;
+    uint32_t m = len ? ~0u << (32 - len) : 0;
+    return (a & m) == (l & m);
+}
+
+/* Засев памяти MAC (generate.c, build_v4who_sets) из таблицы соседей ядра. Как и прочий засев — только
+ * в тексте загрузки. Таблицы нет или в ней нет клиента — набор наполнит первое соединение. */
+static void emit_neigh(FILE *f, const char *who) {
+    FILE *a = fopen("/proc/net/arp", "re");
+    if (!a) return;
+    char line[256];
+    char (*seen)[18] = NULL;
+    size_t n = 0;
+    while (n < 1024 && fgets(line, sizeof(line), a)) {
+        char ip[32], mac[18];
+        unsigned hw, fl, x[6];
+        struct in_addr in;
+        if (sscanf(line, "%31s 0x%x 0x%x %17s", ip, &hw, &fl, mac) != 4 || hw != 1 || !(fl & 2) ||
+            inet_pton(AF_INET, ip, &in) != 1 ||
+            sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x", x, x + 1, x + 2, x + 3, x + 4, x + 5) != 6) continue;
+        int hit = 0;
+        char one[64];
+        for (const char *w = who; !hit && *w; ) {
+            size_t k = strcspn(w, " ");
+            snprintf(one, sizeof(one), "%.*s", (int)k, w);
+            hit = neigh_match(ntohl(in.s_addr), one);
+            w += k;
+            if (*w) w++;
+        }
+        for (size_t i = 0; hit && i < n; i++) if (!strcmp(seen[i], mac)) hit = 0;
+        if (!hit) continue;
+        char (*g)[18] = realloc(seen, (n + 1) * sizeof(*seen));
+        if (!g) break;
+        seen = g;
+        snprintf(seen[n], sizeof(seen[n]), "%s", mac);
+        fprintf(f, n++ ? ", %s" : "        elements = { %s", mac);
+    }
+    if (n) fprintf(f, " }\n");
+    free(seen);
+    fclose(a);
+}
 size_t (*g_print_seed)(const char *set, int fam, const struct ir_seed **out);
 
 static void print_elements(FILE *f, const struct nft_set *s) {
@@ -761,6 +816,9 @@ static void print_elements(FILE *f, const struct nft_set *s) {
     for (const struct nft_elsrc *e = s->els; e; e = e->next) {
         if (e->k == NFT_EL_FAKEIP_STATE) {
             if (g_print_state_seed) emit_fakeip_elements(f, e->s, fam);
+        }
+        else if (e->k == NFT_EL_NEIGH) {
+            if (g_print_state_seed) emit_neigh(f, e->s);
         }
         else if (e->k == NFT_EL_MIXED) mix = e->p;
         else list = 1;

@@ -226,7 +226,7 @@ table inet steer {
         iifname "br-lan" meta nfproto ipv4 ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } meta l4proto { tcp, udp } jump torrent_block comment "steer-torrent:vpn_all_c0_p1v"
         iifname "br-lan" meta nfproto ipv4 ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } meta l4proto udp th dport 443 counter reject with icmpx admin-prohibited comment "steer-quic:vpn_all_c0_p1v"
         iifname "br-lan" meta nfproto ipv4 meta mark set mark and 0xf00fffff or 0x40100000 counter goto torrent_ctmark comment "steer:vpn_all_c0_p1v"
-        iifname "br-lan" meta nfproto ipv6 ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 } counter reject with icmpx type admin-prohibited comment "steer-v6fam:vpn_all_c0_p1v"
+        iifname "br-lan" meta nfproto ipv6 ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 } fib daddr type != local counter reject with icmpx type admin-prohibited comment "steer-v6fam:vpn_all_c0_p1v"
     }
 
     chain postrouting_down {

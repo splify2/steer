@@ -1383,3 +1383,9 @@ awg-userspace-memory: awg-wolf amnezia-import-test
 	@BUILD="$(BUILD)" AWG_SRCS="$(AWG_WIRE_SRC)" STEER_INC="$(addprefix -I,$(INC_DIRS))" sh tests/awg-cross.sh
 awg-userspace-interop: awg-userspace-memory
 	@$(BUILD)/awg-cross/cross udp
+
+# IPv6 клиента, заданного одними адресами IPv4: живой стенд в своих сетевых пространствах.
+.PHONY: v4who-test
+v4who-test: all
+	@sh tests/v4whons.sh
+test: v4who-test

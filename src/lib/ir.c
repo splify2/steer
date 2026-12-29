@@ -155,6 +155,10 @@ void ir_set_fakeip_state(struct nft_set *s, const char *path) {
     ir_set_src(s, NFT_EL_FAKEIP_STATE, path);
 }
 
+void ir_set_neigh(struct nft_set *s, const char *who) {
+    ir_set_src(s, NFT_EL_NEIGH, who);
+}
+
 struct nft_chain *ir_chain_add(struct nft_table *t, const char *name) {
     if (!t) return NULL;
     struct nft_chain *c = ir_alloc(t->rs, sizeof(*c));

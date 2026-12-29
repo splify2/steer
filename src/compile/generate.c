@@ -222,6 +222,31 @@ static int group_v6_guard(const struct spec *sp, const struct group *g, const st
            who6_ok(sp, g);
 }
 
+/* IPv6 клиента, заданного одними адресами IPv4. Адреса IPv6 такого клиента спека не знает, и раньше
+ * его IPv6 уходил напрямую мимо правила, которое ведёт в выход (или в block) весь его трафик либо
+ * подсети IPv6 из списка. Узнаётся он по MAC: ядро запоминает MAC отправителя, когда видит его
+ * собственный IPv4 (v4who_learn), и IPv6 с этим MAC к назначениям правила отвергается — клиент сразу
+ * переходит на IPv4, как у `family: 4`. Именно отказ, а не путь в выход: AAAA имён такого правила и
+ * так пуст (dom6_ok), и IPv6 к литералу вёл бы себя иначе, чем к имени. Нужен IPv6 в выходе — клиенту
+ * дают MAC или адрес IPv6. Выходу без метки (direct) охранять нечего. */
+static int group_v4who_guard(const struct spec *sp, const struct group *g, const struct output *o) {
+    return g->from_n && !group_is_local(g) && !g->xsrc_n && !g->extra && out_needs_mark(o) &&
+           !who6_ok(sp, g) && (g->all || group_has_set6(g));
+}
+
+/* Набор MAC — один на перечень клиентов, а не на группу: у правил одного клиента он общий. Имя — по
+ * номеру первой группы с тем же «кому». */
+static size_t v4who_id(const struct groups *gr, size_t i) {
+    for (size_t k = 0; k < i; k++) {
+        const struct group *a = &gr->g[k], *b = &gr->g[i];
+        if (a->from_n != b->from_n) continue;
+        size_t j = 0;
+        while (j < a->from_n && !strcmp(a->from[j], b->from[j])) j++;
+        if (j == a->from_n) return k;
+    }
+    return i;
+}
+
 /* Нужен ли группе v6-двойник: есть набор IPv6 или это «весь трафик» (не доп. группа с «ip saddr»
  * из набора — ограничение по клиенту у неё только IPv4), и правило IPv4 IPv6 не ловит. */
 static int group_needs6(const struct spec *sp, const struct group *g) {
@@ -870,9 +895,59 @@ static void torrent_jump(struct nft_chain *c, const struct spec *sp, const struc
     }
 }
 
+/* Срок и потолок памяти MAC. Срок продлевает каждое новое соединение IPv4, а отвергнутый IPv6 сам
+ * возвращает клиента на IPv4, поэтому запись живёт, пока клиент в сети. */
+#define V4WHO_TTL  "1h"
+#define V4WHO_SIZE 4096ul
+
+/* Первая ли группа с этим набором MAC среди тех, кому он нужен. */
+static int v4who_first(const struct spec *sp, const struct groups *gr, size_t i) {
+    const struct output *o = out_by_name(sp, gr->g[i].out);
+    if (!o || !group_v4who_guard(sp, &gr->g[i], o)) return 0;
+    size_t id = v4who_id(gr, i);
+    for (size_t k = id; k < i; k++) {
+        const struct output *ko = out_by_name(sp, gr->g[k].out);
+        if (ko && v4who_id(gr, k) == id && group_v4who_guard(sp, &gr->g[k], ko)) return 0;
+    }
+    return 1;
+}
+
+static void build_v4who_sets(struct nft_table *t, const struct spec *sp, const struct groups *gr) {
+    for (size_t i = 0; i < gr->n; i++) {
+        if (!v4who_first(sp, gr, i)) continue;
+        struct nft_set *s = ir_set_add(t, ir_printf(t->rs, "v4who%zu", v4who_id(gr, i)), "ether_addr");
+        if (!s) return;
+        s->flags = NFT_SET_DYNAMIC | NFT_SET_TIMEOUT;
+        s->size = V4WHO_SIZE;
+        s->timeout = V4WHO_TTL;
+        /* Без засева каждый apply открывал бы окно до первого соединения клиента по IPv4. */
+        struct sbuf b = { .n = 0 };
+        for (size_t k = 0; k < gr->g[i].from_n; k++) sb_add(&b, "%s%s", k ? " " : "", gr->g[i].from[k]);
+        if (b.oom) t->rs->oom = 1;
+        else ir_set_neigh(s, sb_str(&b));
+        sb_free(&b);
+    }
+}
+
+/* MAC отправителя — клиента, только если он в одном сегменте с роутером: за другим маршрутизатором
+ * источник кадра — этот маршрутизатор, и отказ получили бы все за ним. Отличает TTL: у пакета,
+ * который ещё никто не пересылал, он начальный (64, 128, 255). Клиент с иным начальным TTL не
+ * запоминается этим правилом, но попадает в набор из таблицы соседей при apply. */
+static void v4who_learn(struct nft_chain *c, const struct spec *sp, const struct groups *gr) {
+    for (size_t i = 0; i < gr->n; i++) {
+        if (!v4who_first(sp, gr, i)) continue;
+        struct nft_rule *r = ir_rule(c);
+        ir_rule_fam(r, 4);
+        x_who(r, &gr->g[i], 0);
+        ir_x(r, "ip ttl { 64, 128, 255 } ct state new");
+        ir_x(r, "update @v4who%zu { ether saddr }", v4who_id(gr, i));
+    }
+}
+
 static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const struct groups *gr,
                             enum mark_hook mh, struct err *e) {
     int torrent = torrent_used(gr, 0);
+    if (mh != MH_INGRESS) v4who_learn(c, sp, gr);
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         struct output *o = out_by_name(sp, g->out);
@@ -894,10 +969,24 @@ static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const st
             ir_rule_fam(rg, 6);
             x_from6(rg, sp, g, 0, 1);
             x_l4(rg, g->l4, 0);
-            ir_x(rg, "ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 }");
+            ir_x(rg, "ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 } fib daddr type != local");
             ir_counter(rg, 0, 0);
             ir_x(rg, "reject with icmpx type admin-prohibited");
             ir_comment(rg, "steer-v6fam:%s", g->name);
+        }
+        if (mh != MH_INGRESS && group_v4who_guard(sp, g, o)) {
+            struct nft_rule *rg = ir_rule(c);
+            char set[32];
+            snprintf(set, sizeof(set), "v4who%zu", v4who_id(gr, i));
+            ir_rule_fam(rg, 6);
+            ir_family(rg, 6);
+            ir_setref(rg, "ether saddr", set);
+            /* Глобальный адрес самого роутера (DNS, LuCI) — не интернет. */
+            if (g->all) ir_x(rg, "ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 } fib daddr type != local");
+            x_dest6(rg, g, 0);
+            ir_counter(rg, 0, 0);
+            ir_x(rg, "reject with icmpx type admin-prohibited");
+            ir_comment(rg, "steer-v4who:%s", g->name);
         }
         if (group_needs6(sp, g)) {
             struct nft_rule *r6 = ir_rule(c);
@@ -1091,7 +1180,8 @@ static int ingress_enabled(const struct spec *sp, const struct groups *gr) {
     /* То же у отказа IPv6 «весь трафик» по политике семейства (group_v6_guard). */
     for (size_t i = 0; i < gr->n; i++) {
         const struct output *go = out_by_name(sp, gr->g[i].out);
-        if (go && !group_is_local(&gr->g[i]) && group_v6_guard(sp, &gr->g[i], go)) return 0;
+        if (go && !group_is_local(&gr->g[i]) &&
+            (group_v6_guard(sp, &gr->g[i], go) || group_v4who_guard(sp, &gr->g[i], go))) return 0;
     }
     return 1;
 }
@@ -2271,10 +2361,14 @@ void v6_notes(const struct spec *sp, const struct groups *gr, v6_note_fn fn, voi
     for (size_t k = 0; k < gr->n; k++) {
         const struct group *g = &gr->g[k];
         if (group_is_local(g) || who6_ok(sp, g)) continue;
-        snprintf(what, sizeof(what), "канал %.48s: IPv6 клиентов не маршрутизируется",
-                 g->members_n ? g->members[0] : g->name);
-        snprintf(why, sizeof(why), "клиенты заданы адресами IPv4 — добавьте их адрес IPv6 или MAC");
-        fn(ctx, "ipv6_clients", "warn", what, why);
+        const struct output *o = out_by_name(sp, g->out);
+        int guarded = o && group_v4who_guard(sp, g, o);
+        snprintf(what, sizeof(what), guarded ? "канал %.48s: IPv6 клиентов отвергается" :
+                 "канал %.48s: IPv6 клиентов не маршрутизируется", g->members_n ? g->members[0] : g->name);
+        snprintf(why, sizeof(why), guarded ? "клиенты заданы адресами IPv4 и работают по IPv4; нужен "
+                 "IPv6 в выходе — добавьте их MAC или адрес IPv6" :
+                 "клиенты заданы адресами IPv4 — добавьте их адрес IPv6 или MAC");
+        fn(ctx, "ipv6_clients", guarded ? "note" : "warn", what, why);
     }
 }
 
@@ -2450,6 +2544,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     if (!t) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     build_group_sets(t, gr);
     build_v6donor_set(t, sp);
+    build_v4who_sets(t, sp, gr);
     torrent_emit(t, gr, spec_mark_write_mask(sp));
     if (build_mark(t, sp, gr, e) != 0) return -1;
     /* Группы balance: цепочки, карты и цепочки меток (compile/balance.c). Без таких групп — ничего,

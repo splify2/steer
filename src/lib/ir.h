@@ -104,6 +104,7 @@ enum nft_elk {
     NFT_EL_SRS,                 /* s — путь к набору .srs, p — struct ir_srs: его подсети v4 */
     NFT_EL_MIXED,               /* p — struct ir_mixed: элементы составного набора (адрес . протокол
                                  * . порты) из списков и наборов со своим сужением у каждого */
+    NFT_EL_NEIGH,               /* s — адреса IPv4 через пробел: MAC этих соседей из таблицы ARP */
 };
 
 /* Источники элементов из наборов sing-box (src/model/srs.h). Дерево держит только указатели:
@@ -187,6 +188,7 @@ struct nft_set *ir_set_add(struct nft_table *t, const char *name, const char *ke
 struct nft_set *ir_map_add(struct nft_table *t, const char *name, const char *key, const char *data);
 void ir_set_value(struct nft_set *s, const char *v);
 void ir_set_file(struct nft_set *s, const char *path);
+void ir_set_neigh(struct nft_set *s, const char *who);
 void ir_set_fakeip_state(struct nft_set *s, const char *path);
 /* Подсети набора .srs (NFT_EL_SRS) и элементы составного набора (NFT_EL_MIXED). Указатели
  * живут дольше дерева (разбор набора и группы каналов) — дерево их не копирует. */
