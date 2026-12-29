@@ -44,7 +44,7 @@
  * net1 спал бы в тысячу раз дольше. */
 /* 1.18: операция raw_fd у dialer_ops и биты DC_RAW_FD (splice после Vision direct) и DC_UDP_CONE (одна
  * UDP-сессия на источник); на старом net1 плагин с ними шёл бы по раскладке без raw_fd. */
-#define S2P_NET_ABI_MINOR 18
+#define S2P_NET_ABI_MINOR 19
 /* Версия net1 (major = номер в id) — в s2pver.h: её читает и менеджер плагинов. */
 #include "s2pver.h"
 
