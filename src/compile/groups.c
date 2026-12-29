@@ -125,8 +125,14 @@ static int same_from(const struct spec *sp, const struct spec_rule *c, const str
  *
  * Внутри каждой из двух групп порядок спеки сохраняется: два правила на разные устройства
  * или два глобальных по-прежнему читаются сверху вниз, как и раньше. */
-/* Сужения нет — для составной группы: у её элементов оно своё, у правила — никакого. */
-static const struct l4match L4_NONE;
+/* Сужения нет — для составной группы: у её элементов оно своё, у правила — только политика
+ * торрентов (allow/block/direct), чтобы группы с разной политикой не сливались. */
+static const struct l4match *l4_composite(int torrent) {
+    static const struct l4match none;
+    static const struct l4match block = { .torrent = TORRENT_BLOCK };
+    static const struct l4match direct = { .torrent = TORRENT_DIRECT };
+    return torrent == TORRENT_DIRECT ? &direct : torrent == TORRENT_BLOCK ? &block : &none;
+}
 
 static void member_add(struct group *g, const char *name) {
     for (size_t i = 0; i < g->members_n; i++) if (g->members[i] == name) return;
@@ -166,7 +172,7 @@ static int add_srs_channel(const struct spec *sp, struct groups *gr, const struc
         int composite = p->kind == SP_COMPOSITE;
         /* Сужение части, совпавшее с сужением канала, — указателем на сужение КАНАЛА: имя набора
          * тогда то же, что у канала с proto/ports (group_set_name нумерует сужения каналов). */
-        const struct l4match *l4 = composite ? &L4_NONE :
+        const struct l4match *l4 = composite ? l4_composite(l->l4.torrent) :
                                    l4match_same(&p->l4, &l->l4) ? &l->l4 : &p->l4;
         struct group *g = NULL;
         if (p->kind != SP_EXTRA)
@@ -178,7 +184,7 @@ static int add_srs_channel(const struct spec *sp, struct groups *gr, const struc
                 if (domains && h->domains && h->realip != c->realip) continue;
                 if (!same_from(sp, c, h)) continue;
                 if (h->famreq != c->family || h->famblk != c->fam_block) continue;
-                if (!composite && !l4match_same(h->l4, l4)) continue;
+                if (!l4match_same(h->l4, l4)) continue;
                 g = h;
             }
         if (!g) {
@@ -212,6 +218,7 @@ static int add_srs_channel(const struct spec *sp, struct groups *gr, const struc
             } else if (composite) {
                 group_set_name_mixed(sp, g->name, sizeof(g->name), g->out,
                                      domains ? "dom" : "ip", from, from_n, c->realip, seg);
+                set_name_torrent_tag(g->name, l->l4.torrent);
             } else {
                 group_set_name(sp, g->name, sizeof(g->name), g->out, domains ? "dom" : "ip",
                                from, from_n, c->realip, l4, seg);
@@ -349,10 +356,11 @@ int build_groups(const struct spec *sp, struct groups *gr, struct err *e) {
         /* Доп. группа названа при заведении — её «кому» бывает UID приложений, а имя считается
          * по «кому» канала; дописываться в неё некому. */
         if (g->extra) continue;
-        if (g->composite)
+        if (g->composite) {
             group_set_name_mixed(sp, g->name, sizeof(g->name), g->out, g->domains ? "dom" : "ip",
                                  g->from, g->from_n, g->realip, g->seg);
-        else
+            set_name_torrent_tag(g->name, g->l4 ? g->l4->torrent : 0);
+        } else
             group_set_name(sp, g->name, sizeof(g->name), g->out, g->domains ? "dom" : "ip",
                            g->from, g->from_n, g->realip, g->l4, g->seg);
         set_name_famtag(g->name, sizeof(g->name), fam_tag_of(g->famreq, g->famblk));

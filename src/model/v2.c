@@ -2051,7 +2051,6 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
                             "самого телефона (uid, self)", rn);
     }
     if (r->torrent) {
-        const struct spec_list *l = r->lists_n ? &s->list[r->lists[0]] : NULL;
         const struct output *o = &s->out[r->out];
         /* Как и у quic: проверки применимости — и у выключенного правила. */
         if (out_is_block(o))
@@ -2060,9 +2059,6 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
         if (r->torrent == TORRENT_DIRECT && !out_needs_mark(o))
             return fail(x, trn, "spec.torrent_direct_out", "правило %s: torrent: direct у выхода direct — его трафик и так идёт "
                         "напрямую", rn);
-        if (l && l->srs_n)
-            unsup(x, trn, "spec.unsup_torrent_srs", "правило %s: torrent со списком srs — пока со списками prefixes_file и "
-                  "domains_file или с to: all", rn);
         for (size_t i = 0; i < refs_n; i++)
             if (x->cl[refs[i]].local)
                 return fail(x, trn, "spec.torrent_phone", "правило %s: torrent действует на трафик клиентов раздачи, а не "
@@ -2071,7 +2067,7 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
     {
         const struct spec_list *l = r->lists_n ? &s->list[r->lists[0]] : NULL;
         int srs = l && l->srs_n;
-        if (!srs && (r->quic_block || r->torrent) && rule_list_clone(x, r, r->quic_block ? qn : trn, rn)) return -1;
+        if (((!srs && r->quic_block) || r->torrent) && rule_list_clone(x, r, (!srs && r->quic_block) ? qn : trn, rn)) return -1;
     }
 
     /* Выключенное правило не проверяем по смыслу: иначе сломанное правило нельзя выключить,
