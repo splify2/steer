@@ -151,14 +151,14 @@ rules:
 EOF
 srs_out="$(STEER_NFT_CONCAT=1 "$BIN" apply --dry-run --spec "$tmp/srs.yaml" --state-dir "$tmp/st_srs" 2>/dev/null)"
 check "srs: composite allow и direct — разные наборы" "1 1" \
-    "$(printf '%s\n' "$srs_out" | grep -c '^    set wg0_dom_c0_m {') $(printf '%s\n' "$srs_out" | grep -c '^    set wg0_dom_c0_md {')"
+    "$(printf '%s\n' "$srs_out" | grep -c '^    set wg0_dom_c0_m {') $(printf '%s\n' "$srs_out" | grep -c '^    set wg0_dom_c0_d {')"
 check "srs: allow без jump, direct и block с jump" "0 2 2" \
-    "$(printf '%s\n' "$srs_out" | grep -c 'steer-torrent:wg0_dom_c0_m"') $(printf '%s\n' "$srs_out" | grep -c 'jump torrent_direct comment "steer-torrent:wg0_dom_c0_md"') $(printf '%s\n' "$srs_out" | grep -c 'jump torrent_block comment "steer-torrent:wg0_dom_c0_p2_s2"')"
+    "$(printf '%s\n' "$srs_out" | grep -c 'steer-torrent:wg0_dom_c0_m"') $(printf '%s\n' "$srs_out" | grep -c 'jump torrent_direct comment "steer-torrent:wg0_dom_c0_d"') $(printf '%s\n' "$srs_out" | grep -c 'jump torrent_block comment "steer-torrent:wg0_dom_c0_p2_s2"')"
 check "srs: uniform udp с jump torrent_direct" "1" \
     "$(printf '%s\n' "$srs_out" | grep -c 'meta l4proto udp th dport 50000-65535.*jump torrent_direct')"
 srs_dns="$(STEER_NFT_CONCAT=1 "$BIN" dnsd-table --spec "$tmp/srs.yaml" 2>/dev/null)"
-check "srs: dnsd-table совпадает с именами наборов (m и md)" "1 1" \
-    "$(printf '%s\n' "$srs_dns" | grep -c '^wg0_dom_c0_m|') $(printf '%s\n' "$srs_dns" | grep -c '^wg0_dom_c0_md|')"
+check "srs: dnsd-table совпадает с именами наборов (m и d)" "1 1" \
+    "$(printf '%s\n' "$srs_dns" | grep -c '^wg0_dom_c0_m|') $(printf '%s\n' "$srs_dns" | grep -c '^wg0_dom_c0_d|')"
 cat > "$tmp/srs_mx.yaml" <<EOF
 version: 2
 lan: { devices: [br-lan] }
@@ -175,6 +175,21 @@ check "srs: не суженная подсеть в составном набо�
 srs_split="$(STEER_NFT_CONCAT=0 "$BIN" apply --dry-run --spec "$tmp/srs_mx.yaml" --state-dir "$tmp/st_mxs" 2>/dev/null)"
 check "srs: без составных наборов все части с torrent имеют jump" "4" \
     "$(printf '%s\n' "$srs_split" | grep -c 'jump torrent_direct comment "steer-torrent:')"
+# Самое длинное имя: длинный выход, вторая часть группы, сотня групп клиентов, набор IPv6.
+{
+    printf 'version: 2\nlan: { devices: [br-lan] }\nclients:\n'
+    i=0; while [ $i -lt 110 ]; do printf '  c%d: { mac: ["02:00:00:00:00:%02x"] }\n' $i $i; i=$((i + 1)); done
+    printf 'lists:\n  mx: { srs: [%s] }\n  tg: { srs: [%s] }\n' "$HERE/srs/mixed.srs" "$HERE/srs/telegram.srs"
+    printf 'outputs:\n  a_very_long_output_name_1: { kind: interface, device: wg0 }\n  w: { kind: interface, device: wg1 }\nrules:\n'
+    i=0; while [ $i -lt 110 ]; do
+        printf '  - { name: a%d, for: [c%d], to: [mx], out: a_very_long_output_name_1, torrent: direct }\n' $i $i
+        printf '  - { name: b%d, for: [c%d], to: [tg], out: w }\n' $i $i
+        printf '  - { name: d%d, for: [c%d], to: [mx], out: a_very_long_output_name_1, torrent: direct }\n' $i $i
+        i=$((i + 1)); done
+} > "$tmp/long.yaml"
+srs_long="$(STEER_NFT_CONCAT=1 "$BIN" apply --dry-run --spec "$tmp/long.yaml" --state-dir "$tmp/st_long" 2>&1)"
+check "srs: имена наборов уложились в 31 символ и не повторяются" "1 0 0" \
+    "$(printf '%s\n' "$srs_long" | awk '$1 == "set" && $3 == "{" { n++; if (length($2) > 31) l++; if (s[$2]++) d++ } END { print (n > 200), l + 0, d + 0 }')"
 "$BIN" spec convert --spec "$tmp/srs.yaml" > "$tmp/sc1.yaml" 2>&1
 "$BIN" spec convert --spec "$tmp/sc1.yaml" > "$tmp/sc2.yaml" 2>&1
 check "srs: spec convert с torrent неподвижен" "1" "$(cmp -s "$tmp/sc1.yaml" "$tmp/sc2.yaml" && echo 1)"

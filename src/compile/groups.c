@@ -218,7 +218,7 @@ static int add_srs_channel(const struct spec *sp, struct groups *gr, const struc
             } else if (composite) {
                 group_set_name_mixed(sp, g->name, sizeof(g->name), g->out,
                                      domains ? "dom" : "ip", from, from_n, c->realip, seg);
-                set_name_torrent_tag(g->name, sizeof(g->name), l->l4.torrent);
+                set_name_torrent_tag(g->name, l->l4.torrent);
             } else {
                 group_set_name(sp, g->name, sizeof(g->name), g->out, domains ? "dom" : "ip",
                                from, from_n, c->realip, l4, seg);
@@ -359,7 +359,7 @@ int build_groups(const struct spec *sp, struct groups *gr, struct err *e) {
         if (g->composite) {
             group_set_name_mixed(sp, g->name, sizeof(g->name), g->out, g->domains ? "dom" : "ip",
                                  g->from, g->from_n, g->realip, g->seg);
-            set_name_torrent_tag(g->name, sizeof(g->name), g->l4 ? g->l4->torrent : 0);
+            set_name_torrent_tag(g->name, g->l4 ? g->l4->torrent : 0);
         } else
             group_set_name(sp, g->name, sizeof(g->name), g->out, g->domains ? "dom" : "ip",
                            g->from, g->from_n, g->realip, g->l4, g->seg);

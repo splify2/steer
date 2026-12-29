@@ -436,7 +436,7 @@ static void unit_name(const struct spec *sp, const struct spec_rule *c, const st
     const char *out = rule_out(sp, c)->name;
     if (p->kind == SP_COMPOSITE) {
         group_set_name_mixed(sp, dst, n, out, "dom", w->from, w->from_n, realip, rule_seg(sp, c));
-        set_name_torrent_tag(dst, n, l->l4.torrent);
+        set_name_torrent_tag(dst, l->l4.torrent);
     } else if (p->kind == SP_EXTRA)
         group_set_name_extra(sp, dst, n, out, "dom", w->from, w->from_n, realip, p->id,
                              rule_seg(sp, c));
