@@ -54,9 +54,11 @@ static inline void outq_free(struct outq *q) {
     memset(q, 0, sizeof(*q));
 }
 
-static inline int outq_add(struct outq *q, const unsigned char *d, size_t n) {
+/* max — потолок очереди. OUTQ_MAX сторожит ответы узлу; у очереди ДАННЫХ к клиенту потолок — окно, которое мы
+ * сами объявили серверу (trxmux.c): прислать столько он вправе. */
+static inline int outq_add_max(struct outq *q, const unsigned char *d, size_t n, size_t max) {
     if (!n) return 0;
-    if (n > OUTQ_MAX - outq_pending(q)) {
+    if (outq_pending(q) > max || n > max - outq_pending(q)) {
         /* Строка — не чаще раза в десять секунд (на единицу трансляции: функция в заголовке). */
         static _Atomic uint32_t said;
         uint32_t last = atomic_load_explicit(&said, memory_order_relaxed);
@@ -66,9 +68,10 @@ static inline int outq_add(struct outq *q, const unsigned char *d, size_t n) {
         if ((!last || now - last >= 10) &&
             atomic_compare_exchange_strong_explicit(&said, &last, now, memory_order_relaxed,
                                                     memory_order_relaxed)) {
-            log_write(LOG_AT(LC_TUNNEL, LL_WARN), "peer connection closed: %zu bytes would be queued, limit %d; "
-                      "the peer asks for replies (PING, SETTINGS) without reading them",
-                      n > SIZE_MAX - outq_pending(q) ? SIZE_MAX : outq_pending(q) + n, (int)OUTQ_MAX);
+            log_write(LOG_AT(LC_TUNNEL, LL_WARN), "peer connection closed: %zu bytes would be queued, limit %zu; %s",
+                      n > SIZE_MAX - outq_pending(q) ? SIZE_MAX : outq_pending(q) + n, max,
+                      max == OUTQ_MAX ? "the peer asks for replies (PING, SETTINGS) without reading them"
+                                      : "the peer sent more than the window allows");
         }
         errno = ENOBUFS;
         return -1;
@@ -94,10 +97,14 @@ static inline int outq_add(struct outq *q, const unsigned char *d, size_t n) {
     return 0;
 }
 
+static inline int outq_add(struct outq *q, const unsigned char *d, size_t n) {
+    return outq_add_max(q, d, n, OUTQ_MAX);
+}
+
 /* Отправить d: сперва в сокет без ожидания, остаток — в очередь. 0 — принято целиком (часть могла остаться в
  * очереди), -1 — сокет отказал насовсем или нет памяти. Очередь не пуста — новые байты идут в её хвост: порядок
  * важнее скорости. */
-static inline int outq_send(int fd, struct outq *q, const unsigned char *d, size_t n) {
+static inline int outq_send_max(int fd, struct outq *q, const unsigned char *d, size_t n, size_t max) {
     size_t sent = 0;
     if (q->off == q->n) {
         while (sent < n) {
@@ -108,7 +115,10 @@ static inline int outq_send(int fd, struct outq *q, const unsigned char *d, size
             sent += (size_t)w;
         }
     }
-    return outq_add(q, d + sent, n - sent);
+    return outq_add_max(q, d + sent, n - sent, max);
+}
+static inline int outq_send(int fd, struct outq *q, const unsigned char *d, size_t n) {
+    return outq_send_max(fd, q, d, n, OUTQ_MAX);
 }
 
 /* Дослать очередь без ожидания: 0 — пусто, 1 — сокет снова занят, -1 — сокет отказал. Опустевшая очередь отдаёт

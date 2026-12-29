@@ -91,6 +91,7 @@ build/tunfloodmatch
 build/hsdlmatch
 build/httpcspinmatch
 build/xhupmatch
+build/xhupmatch-4m
 build/grpcmatch
 build/wsmatch
 build/tls13readmatch

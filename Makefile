@@ -628,17 +628,20 @@ $(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): \
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
 $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch: src/proto/transport/trxmux.h \
     src/proto/transport/trxhttp.c tests/trvenc-stub.c $(PLATFORM_SRC) src/platform/platform.h
-$(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
+# xhupmatch-4m — то же с окном 4 МиБ (устройства от 512 МБ памяти): окно больше потолка очереди OUTQ_MAX.
+$(BUILD)/xhupmatch-4m: private XHUP_WINDOW = 4194304
+$(BUILD)/xhupmatch $(BUILD)/xhupmatch-4m: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DH2_TEST_WINDOW=262144 -Wl,--wrap=calloc -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
+	$(CC) $(CFLAGS) -DH2_TEST_WINDOW=$(or $(XHUP_WINDOW),262144) -Wl,--wrap=calloc -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
 		$(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC) src/proto/whyen.c -lpthread
 
 .PHONY: xhttp-wire-test
 test: xhttp-wire-test
-xhttp-wire-test: $(BUILD)/xhupmatch
+xhttp-wire-test: $(BUILD)/xhupmatch $(BUILD)/xhupmatch-4m
 	python3 -B tests/xhttp-wire.py $<
 	python3 -B tests/xhttp-mux.py $<
+	python3 -B tests/xhttp-mux.py $(BUILD)/xhupmatch-4m --full-window
 
 # Конец потока grpc от сервера (issue 39): данные, отданные вместе с концевыми HEADERS и RST_STREAM одной
 # записью, не теряются, а конец виден через transport_has_data. Тот же приём, что у xhupmatch: транспорт

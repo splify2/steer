@@ -380,7 +380,11 @@ static int frame(struct conn *c) {
         s->error = rc;
         return 0;
     }
-    if (got && r->kind == XH_DOWN && outq_send(s->fd, &s->out, out, got)) s->error = TR_EIO;
+    /* Кредит потоку возвращается только при пустой очереди, поэтому в ней законно лежит до целого окна (и кадр
+     * сверху: лишнее отвергает credit_stream ниже). С общим OUTQ_MAX в 1 МиБ окно в 4 МиБ рвало загрузку у
+     * клиента, который читает медленнее сервера (#59). */
+    if (got && r->kind == XH_DOWN &&
+        outq_send_max(s->fd, &s->out, out, got, (size_t)h2_stream_window() + sizeof out)) s->error = TR_EIO;
     if (r->h.done) {
         if (r->kind == XH_DOWN) s->ended = 1;
         else if (r->kind == XH_UP && !s->eof) s->error = H2_ERESET;

@@ -436,6 +436,30 @@ def backpressure():
         assert take(a, 8, 1)[1] == struct.pack("!I", 32768)
 
 
+def full_window():
+    """Окно 4 МиБ, как на устройстве с 512 МБ памяти и больше: сервер вправе прислать его целиком, пока клиент
+    не читает. Связь остаётся, данные доходят все (#59)."""
+    window = 4 << 20
+    with Lab() as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        request(a, 1)
+        a.sendall(frame(1, 1, b"\x88", 4))
+        a.settimeout(10)
+        block = frame(0, 1, b"A" * 16384)
+        for _ in range(window // 16384):
+            a.sendall(block)
+        lab.cmd(f"r 0 {window}")
+        # После слива очереди поток получает кредит и продолжается.
+        while True:
+            kind, sid, _, data = read_frame(a)
+            assert kind == 8, (kind, sid, data)
+            if sid == 1:
+                break
+        a.sendall(block)
+        lab.cmd("r 0 16384")
+
+
 def peer_limit():
     with Lab() as lab:
         lab.cmd("o 0")
@@ -480,6 +504,8 @@ tests = {"настройки параллельных установщиков":
          "конец записи при нулевом окне": finish_full_window,
          "нулевое окно POST": zero_window, "медленный читатель": backpressure,
          "предел потоков сервера и повторное использование": peer_limit}
+if sys.argv[2:] == ["--full-window"]:
+    tests = {"полное окно 4 МиБ у медленного читателя": full_window}
 failed = 0
 for name, test in tests.items():
     try:
