@@ -42,6 +42,36 @@
       "uniqueItems": true,
       "x-one-or-list": true
     },
+    "fm_on": {
+      "description": "Включать разбиение ClientHello для перечисленных по точному имени узлов TLS и REALITY.",
+      "type": [
+        "string",
+        "array"
+      ],
+      "minLength": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-one-or-list": true
+    },
+    "fm_off": {
+      "description": "Отключать разбиение ClientHello для перечисленных по точному имени узлов TLS и REALITY.",
+      "type": [
+        "string",
+        "array"
+      ],
+      "minLength": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-one-or-list": true
+    },
     "insecure": {
       "type": "boolean"
     },

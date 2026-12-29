@@ -59,7 +59,12 @@ static int r_tls(const struct pk_args *a) {
     return cmd_tls_probe(hb, pk_opt(a, "out"), pt, lp > 0 ? (int)lp : 0, 0);
 }
 
-static int r_check(const struct pk_args *a) { (void)a; return pk_tun_check_hook(NULL); }
+static int check_fm(const struct pk_tun *t, const struct pk_out *o, char *err, size_t errn) {
+    (void)t;
+    return vless_fm_apply(o, NULL, 0, NULL, err, errn);
+}
+
+static int r_check(const struct pk_args *a) { (void)a; return pk_tun_check_hook(check_fm); }
 
 static const struct pk_cmd CMDS[] = {
     { "vless", "<выход>", 0, 1, "", "поднять TUN и клиент выхода tunnel:vless по его {conf}", 1, r_vless },

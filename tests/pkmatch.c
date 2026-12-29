@@ -260,27 +260,84 @@ void __wrap_free(void *p) {
     __real_free(p);
 }
 
+static void t_fm(void) {
+    char err[200];
+    struct pk_out o = { 0 };
+    struct vless_node a = { .name = "Alpha", .security = "tls" };
+    struct vless_node b = { .name = "Beta", .security = "reality", .fm_hello = 1 };
+    struct vless_node sub[] = { a, b, { .name = "alpha", .security = "tls" } };
+    signed char *report = NULL;
+
+    o.keys = J("{\"fm_on\":\"Alpha\",\"fm_off\":[\"Beta\",\"Missing\"]}");
+    check("fm: check без подписки", 0, vless_fm_apply(&o, NULL, 0, NULL, err, sizeof err));
+    check("fm: применить", 0, vless_fm_apply(&o, sub, 3, &report, err, sizeof err));
+    check("fm: TLS on, REALITY off, регистр важен", 1,
+          sub[0].fm_hello && !sub[1].fm_hello && !sub[2].fm_hello);
+    check("fm: пометки перечня", 1, report && report[0] == 1 && report[1] == -1 && report[2] == 0);
+    free(report);
+
+    struct vless_node updated[] = { b, { .name = "New", .security = "tls" }, a };
+    check("fm: новая подписка, те же ключи", 0, vless_fm_apply(&o, updated, 3, NULL, err, sizeof err));
+    check("fm: после перестановки имена важнее номеров", 1,
+          !updated[0].fm_hello && !updated[1].fm_hello && updated[2].fm_hello);
+
+    struct vless_node ambiguous[] = { a, a, { .name = "Beta", .security = "none", .fm_hello = 1 } };
+    ambiguous[1].fm_hello = 1;
+    check("fm: неоднозначное имя и plaintext", 0, vless_fm_apply(&o, ambiguous, 3, &report, err, sizeof err));
+    check("fm: исходные значения и ни одной пометки", 1,
+          !ambiguous[0].fm_hello && ambiguous[1].fm_hello && ambiguous[2].fm_hello &&
+          report && !report[0] && !report[1] && !report[2]);
+    free(report);
+    pkj_free((struct pkj *)o.keys);
+
+    struct vless_node original[] = { a, b };
+    o.keys = J("{}");
+    check("fm: авто", 0, vless_fm_apply(&o, original, 2, &report, err, sizeof err));
+    check("fm: без правил берём подписку", 1, !report && !original[0].fm_hello && original[1].fm_hello);
+    pkj_free((struct pkj *)o.keys);
+    const char *bad[] = {
+        "{\"fm_on\":\"Alpha\",\"fm_off\":\"Alpha\"}", "{\"fm_on\":[\"Alpha\",\"Alpha\"]}",
+        "{\"fm_off\":0}", "{\"fm_on\":\"\"}"
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        o.keys = J(bad[i]);
+        check("fm: неверные ключи отклонены до загрузки", -1, vless_fm_apply(&o, NULL, 0, NULL, err, sizeof err));
+        pkj_free((struct pkj *)o.keys);
+    }
+}
+
+static int probe_fm;
+
 /* Проба файла без реального подключения. Память узлов принадлежит
  * модулю, в счётчик включаем только временные списки самой команды. */
 struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_sub_stats *st) {
     (void)path;
     *cnt = 2;
     memset(st, 0, sizeof *st);
-    return __real_calloc(*cnt, sizeof(struct vless_node));
+    struct vless_node *nodes = __real_calloc(*cnt, sizeof(*nodes));
+    if (nodes) nodes[0] = (struct vless_node){ .name = "Alpha", .security = "tls" };
+    return nodes;
 }
 void vless_set_insecure(int on) { (void)on; }
 void transport_set_sock_mark(uint32_t mark, int required) { (void)mark; (void)required; }
 int vless_probe_timed(const struct vless_node *node, int timeout, char *why, size_t size,
                       int *hs, int *ttfb) {
-    (void)node; (void)timeout; (void)why; (void)size;
+    probe_fm = node->fm_hello;
+    (void)timeout; (void)why; (void)size;
     *hs = *ttfb = 1;
     return 0;
 }
 
 static void t_probe(void) {
+    struct pk_out o = { .kind = "tunnel:vless" };
+    o.keys = J("{\"subscription\":\"sub\",\"fm_on\":\"Alpha\"}");
+    check("vless-probe: выход", 0, cmd_vless_probe(&o, "demo", 0, 1, 0));
+    check("vless-probe: правило дошло до транспорта", 1, probe_fm);
+    pkj_free((struct pkj *)o.keys);
     tracking = 1;
     int rc = cmd_vless_probe(NULL, "/tmp/test-sub", -1, 1, 0);
     tracking = 0;
+    check("vless-probe: файл без выхода берёт подписку", 0, probe_fm);
     check("vless-probe: найден рабочий узел", 0, rc);
     check("vless-probe: после выхода из перебора список кандидатов освобождён", 0, held_n);
     held_n = 0;
@@ -368,6 +425,7 @@ int main(void) {
     t_names();
     t_conf(dir);
     t_main(dir);
+    t_fm();
     t_probe();
     rmdir(dir);
     printf("pkmatch: %d passed, %d failed\n", passes, fails);

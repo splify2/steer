@@ -43,6 +43,90 @@
  * 128», статикой на 157 КБ, а хвост подписки терялся. */
 static struct vless_node *g_nodes;
 
+/* В спеке хранятся имена, а не номера из текущего снимка подписки. Правило
+ * действует только при единственном совпадении среди пригодных узлов. */
+struct fm_rule {
+    const char *name;
+    size_t pos, index, matches;
+    signed char mode;
+};
+
+static int fm_cmp(const void *a, const void *b) {
+    return strcmp(((const struct fm_rule *)a)->name, ((const struct fm_rule *)b)->name);
+}
+
+int vless_fm_apply(const struct pk_out *o, struct vless_node *nodes, size_t count,
+                   signed char **report, char *err, size_t errn) {
+    const char **on = NULL, **off = NULL;
+    size_t n_on = 0, n_off = 0;
+    struct fm_rule *rules = NULL;
+    int rc = -1;
+    if (report) *report = NULL;
+    if (pk_key_strs(o, "fm_on", &on, &n_on) || pk_key_strs(o, "fm_off", &off, &n_off)) {
+        snprintf(err, errn, "fm_on, fm_off: нужны имена узлов");
+        goto out;
+    }
+    size_t n = n_on + n_off;
+    if (!n) { rc = 0; goto out; }
+    rules = calloc(n, sizeof(*rules));
+    if (!rules) goto nomem;
+    for (size_t i = 0; i < n; i++) {
+        const char *name = i < n_on ? on[i] : off[i - n_on];
+        if (!*name || strlen(name) >= sizeof(nodes->name)) {
+            snprintf(err, errn, "fm_on, fm_off: пустое или слишком длинное имя узла");
+            goto out;
+        }
+        rules[i].name = name;
+        rules[i].mode = i < n_on ? 1 : -1;
+        rules[i].pos = i < n_on ? i : i - n_on;
+    }
+    qsort(rules, n, sizeof(*rules), fm_cmp);
+    for (size_t i = 1; i < n; i++) {
+        if (!fm_cmp(&rules[i - 1], &rules[i])) {
+            snprintf(err, errn, "fm_on, fm_off: одно имя можно задать только один раз");
+            goto out;
+        }
+    }
+    rc = 0;
+    if (!nodes) goto out; /* хук check не требует скачанной подписки */
+
+    /* Для большого списка один проход по узлам. Массив пометок нужен
+     * только vless-nodes, структура узла и ABI net1 остаются прежними. */
+    if (report && count) {
+        *report = calloc(count, sizeof(**report));
+        if (!*report) goto nomem;
+    }
+    for (size_t i = 0; i < count; i++) {
+        struct fm_rule key = { .name = nodes[i].name };
+        struct fm_rule *r = bsearch(&key, rules, n, sizeof(*rules), fm_cmp);
+        if (r) { r->index = i; r->matches++; }
+    }
+    for (size_t i = 0; i < n; i++) {
+        const struct fm_rule *r = &rules[i];
+        if (r->matches != 1) {
+            log_warn("fm_%s[%zu]: %zu matching nodes, ignoring rule",
+                     r->mode > 0 ? "on" : "off", r->pos, r->matches);
+            continue;
+        }
+        struct vless_node *node = &nodes[r->index];
+        if (strcmp(node->security, "tls") && strcmp(node->security, "reality")) {
+            log_warn("fm: node %zu has no TLS ClientHello, ignoring rule", r->index);
+            continue;
+        }
+        node->fm_hello = r->mode > 0;
+        if (report) (*report)[r->index] = r->mode;
+    }
+    goto out;
+nomem:
+    snprintf(err, errn, "fm_on, fm_off: нет памяти");
+    rc = -1;
+out:
+    free(rules);
+    free(on);
+    free(off);
+    return rc;
+}
+
 /* Найти выход и разобрать его подписку. Одно место на все три команды: иначе «как
  * читается подписка» разошлось бы между подъёмом, списком и проверкой — а расхождение
  * здесь означало бы, что человек выбирает в интерфейсе не тот узел, который поднимется. */
@@ -63,7 +147,7 @@ static int load_nodes_file(const char *path, size_t *cnt, struct vless_sub_stats
 static struct pk_tun g_t;
 static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 
-static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stats *st) {
+static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stats *st, signed char **fm) {
     char err[400];
     if (strcmp(o->kind, "tunnel:vless") != 0) {
         log_error("output %s is not vless (kind %s)", o->tun.name, o->kind);
@@ -78,8 +162,13 @@ static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stat
     if (g_t.insecure)
         log_warn("output %s: insecure, certificates of nodes with security=tls are NOT checked", o->tun.name);
     int rc = load_nodes_file(g_t.sub_file, cnt, st);
-    if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
-    return rc;
+    if (rc) return rc;
+    if (vless_fm_apply(o, g_nodes, *cnt, fm, err, sizeof err)) {
+        log_error("outputs.%s: %s", o->tun.name, log_ascii(err, "bad fm settings"));
+        return 2;
+    }
+    pk_nodes_resolve(&g_t, *cnt, node_name_at);
+    return 0;
 }
 
 /* Метка сокетов к узлам — до первого соединения, то есть и до перебора узлов: проверка узла
@@ -96,7 +185,7 @@ static void underlay_setup(const struct pk_out *o) {
 }
 
 /* x — исключение выхода (exclude, exclude_name); NULL — перечень по файлу, без выхода. */
-static void node_json(const struct vless_node *n, int index, const struct node_exclude *x) {
+static void node_json(const struct vless_node *n, int index, const struct node_exclude *x, int fm) {
     printf("{\"index\":%d,", index);
     printf("\"name\":"); jsonw_str(stdout, n->name);
     printf(",\"host\":"); jsonw_str(stdout, n->host);
@@ -123,6 +212,7 @@ static void node_json(const struct vless_node *n, int index, const struct node_e
      * security=none он ни на что не влияет и не печатается). insecure — узел в подписке несёт
      * allowInsecure (только у security=tls: у reality он ничего не значит); в перечне такой узел
      * есть лишь при insecure выхода или `--insecure` по файлу, и сертификат его не проверяется. */
+    if (fm) printf(",\"fm_override\":\"%s\"", fm > 0 ? "on" : "off");
     if (n->fm_hello && strcmp(n->security, "none")) printf(",\"fm\":\"tlshello\"");
     else if (n->fm_unknown || n->fm_hello) printf(",\"fm_unsupported\":true");
     if (n->fp[0] && strcmp(n->security, "none") != 0) { printf(",\"fp\":"); jsonw_str(stdout, n->fp); }
@@ -205,7 +295,8 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
     if (by_file) vless_set_insecure(insecure);
     if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer vless-nodes зовёт ядро)\n",
                                    out_name); return 2; }
-    int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st);
+    signed char *fm = NULL;
+    int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st, &fm);
     if (rc) return rc;
     if (!by_file) o = &g_t;
 
@@ -223,8 +314,9 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
            cnt, st.skipped, st.foreign);
     for (size_t i = 0; i < cnt; i++) {
         if (i) putchar(',');
-        node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL);
+        node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL, fm ? fm[i] : 0);
     }
+    free(fm);
     printf("]");
     pk_missing_names(o, stdout, 1);
     skipped_json(&st);
@@ -254,7 +346,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
     if (by_file) vless_set_insecure(insecure);       /* как у vless-nodes: номера те же */
     if (!by_file && !po) { fprintf(stderr, "steer: выход %s: нужен --conf (steer vless-probe зовёт ядро)\n",
                                    out_name); return 2; }
-    int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st);
+    int rc = by_file ? load_nodes_file(out_name, &cnt, &st) : load_nodes(po, &cnt, &st, NULL);
     if (rc) return rc;
     if (!by_file) o = &g_t;
     /* Проба файла — «мимо каналов» (метка платформы); выхода — его метка сокетов из {conf}. */
@@ -418,7 +510,7 @@ int cmd_vless(const struct pk_out *po) {
     const char *out_name = po->tun.name;
     size_t cnt = 0;
     struct vless_sub_stats st;
-    int rc = load_nodes(po, &cnt, &st);
+    int rc = load_nodes(po, &cnt, &st, NULL);
     if (rc) return rc;
     const struct pk_tun *o = &g_t;
     underlay_setup(po);
