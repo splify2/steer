@@ -71,11 +71,16 @@ static int64_t now_ms(void) {
  * Вторая цель пробуется ТОЛЬКО тогда, когда виновата может быть цель: соединение с
  * сервером состоялось, а данных в ответ не пришло. Отказ рукопожатия и отказ Reality
  * (маскировочный сайт вместо туннеля) — свойства узла, повторять их со второй целью
- * значило бы удваивать время подбора на всех мёртвых узлах подписки. */
-struct probe_target { unsigned char ip[4]; const char *host; };
+ * значило бы удваивать время подбора на всех мёртвых узлах подписки.
+ *
+ * Вторая цель — ИМЯ, а не второй адрес. Публичные резолверы на 80-м порту закрывают вместе: были
+ * рабочие узлы, у которых молчали и 1.1.1.1, и 8.8.8.8, а сайты открывались (#57). Имя уходит в
+ * заголовке VLESS, разрешает его сам узел; роутер его не спрашивает и мимо туннеля не ходит. Ответом
+ * считаются любые байты цели, как и у адреса: проверяется, что узел несёт данные, а не что ответил сайт. */
+struct probe_target { unsigned char ip[4]; const char *host; int by_name; };
 static const struct probe_target PROBE_TARGETS[] = {
-    { { 1, 1, 1, 1 }, "1.1.1.1" },
-    { { 8, 8, 8, 8 }, "8.8.8.8" },
+    { { 1, 1, 1, 1 }, "1.1.1.1", 0 },
+    { { 0 }, "connectivitycheck.gstatic.com", 1 },
 };
 
 static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
@@ -170,7 +175,7 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
     /* Сначала собираем запрос, после отправки используем тот же буфер
      * для ответа. Размер задаёт транспорт: HTTP/2 отдаёт целую запись TLS. */
     static __thread unsigned char buf[VLESS_MIN_RECV_CAP];
-    size_t req_n = vless_build_request(uuid, VLESS_CMD_TCP, NULL, tg->ip, 80,
+    size_t req_n = vless_build_request(uuid, VLESS_CMD_TCP, tg->by_name ? tg->host : NULL, tg->ip, 80,
                                        node->flow, buf, sizeof buf);
     if (!req_n) { transport_close(&c); snprintf(why, why_n, "заголовок не собрался"); return TR_EIO; }
 
@@ -178,7 +183,8 @@ static int probe_once(const struct vless_node *node, int timeout_s, int connect_
      * данные для пересылки, и без них проверка ждала бы до таймаута. */
     char http[128];
     int http_n = snprintf(http, sizeof(http),
-                          "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tg->host);
+                          "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                          tg->by_name ? "/generate_204" : "/", tg->host);
     if (http_n <= 0 || (size_t)http_n >= sizeof http || (size_t)http_n > sizeof buf - req_n) {
         transport_close(&c);
         snprintf(why, why_n, "запрос HTTP не собрался");

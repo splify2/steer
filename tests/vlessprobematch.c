@@ -14,7 +14,7 @@ static const struct event *events;
 static int ms, start, part, opens, closes, live;
 static unsigned char response[64] = {0, 2, 0x0a, 0, 'H'};
 static int vision, transport_error, fail_after;
-static int parses;
+static int parses, by_name, mute_ip;
 
 int __real_vless_uuid_parse(const char *, unsigned char [16]);
 int __wrap_vless_uuid_parse(const char *s, unsigned char uuid[16]) {
@@ -68,6 +68,14 @@ int transport_write(struct transport *t, const unsigned char *b, size_t len) {
     assert((b[17] != 0) == vision);
     size_t off = 26u + b[17];
     assert(off < len && b[off - 8] == 1);
+    /* Первая попытка — адрес, вторая — имя в заголовке VLESS и в Host. */
+    static const char name[] = "connectivitycheck.gstatic.com";
+    int second = b[off - 5] == 2;
+    if (second) {
+        assert(b[off - 4] == sizeof name - 1 && !memcmp(b + off - 3, name, sizeof name - 1));
+        off += sizeof name - 1 - 3;
+    } else assert(b[off - 5] == 1 && !memcmp(b + off - 4, (unsigned char[]){1, 1, 1, 1}, 4));
+    by_name += second;
     size_t http_n = len - off;
     if (b[17]) {
         assert(http_n > 21 && !memcmp(b + off, b + 1, 16) && b[off + 16] == 1);
@@ -76,8 +84,9 @@ int transport_write(struct transport *t, const unsigned char *b, size_t len) {
         off += 21;
         assert(off + http_n + pad == len);
     }
-    static const char get[] = "GET / HTTP/1.1\r\nHost: ";
-    assert(http_n >= sizeof get && !memcmp(b + off, get, sizeof get - 1));
+    const char *get = second ? "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n"
+                             : "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\n";
+    assert(http_n > strlen(get) && !memcmp(b + off, get, strlen(get)));
     assert(!memcmp(b + off + http_n - 4, "\r\n\r\n", 4));
     start = ms;
     return 0;
@@ -86,6 +95,7 @@ int transport_read(struct transport *t, unsigned char *b, size_t cap, size_t *go
     (void)t;
     assert(live && cap >= sizeof(response));
     *got = 0;
+    if (mute_ip && !by_name) return TR_ECLOSED;
     if (ms < start + events[part].at) return 0;
     if (events[part].end < 0) return TR_ECLOSED;
     int offset = part ? events[part - 1].end : 0;
@@ -108,12 +118,12 @@ static int run(const char *name, const struct event *seq, int expected, int atte
     if (vision) strcpy(node.flow, "xtls-rprx-vision");
     int ttfb;
     char why[128];
-    ms = opens = closes = 0;
+    ms = opens = closes = by_name = 0;
     events = seq;
     int rc = vless_probe_timed(&node, 1, why, sizeof(why), NULL, &ttfb);
     printf("%s: rc=%d ttfb=%d elapsed=%d opens=%d closes=%d\n",
            name, rc, ttfb, ms, opens, closes);
-    return rc != expected || ttfb != 73 || ms != elapsed ||
+    return rc != expected || ttfb != 73 || ms != elapsed || by_name != attempts - 1 ||
            opens != attempts || closes != opens || live;
 }
 
@@ -131,6 +141,10 @@ int main(void) {
     fail |= run("split", split, 0, 1, 600);
     /* Штатная повторная цель получает собственное соединение и бюджет. */
     fail |= run("header only", header_only, TR_ECLOSED, 2, 600);
+    /* #57: адрес молчит, а по имени узел данные несёт — узел рабочий. */
+    mute_ip = 1;
+    fail |= run("answer by name only", whole, 0, 2, 73);
+    mute_ip = 0;
     fail |= run("delayed payload", delayed_payload, 0, 1, 880);
     fail |= run("eof", eof, TR_ECLOSED, 2, 600);
     fail |= run("timeout", late, TR_EIO, 2, 2000);
