@@ -4338,8 +4338,20 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
     if (c->rc != 0) {
         /* С причиной, а не «не открылся»: код различает «TCP не соединился»,
          * «сервер не признал ключ» и «сервер не согласился на HTTP/2». */
-        log_warn("flow to node %s did not open: %s (rc %d)", session_peer(SESS(c)), why_en(d->strerror(c->rc)),
-                 c->rc);
+        /* Клиенты повторяют соединения к молчащему узлу десятками: одна строка в пять секунд, с числом
+         * остальных; каждая — в debug. */
+        static __thread time_t said_open;
+        static __thread unsigned long more;
+        if (g_now_s - said_open >= 5) {
+            log_warn("flow to node %s did not open: %s (rc %d), %lu more since the last message",
+                     session_peer(SESS(c)), why_en(d->strerror(c->rc)), c->rc, more);
+            said_open = g_now_s;
+            more = 0;
+        } else {
+            more++;
+            log_debug("flow to node %s did not open: %s (rc %d)", session_peer(SESS(c)),
+                      why_en(d->strerror(c->rc)), c->rc);
+        }
         /* RST, а не молчание: клиент иначе ждёт до таймаута. Молчать я пробовал —
          * страница с видео перестала открываться вовсе, потому что браузер
          * использует быстрый отказ лучше, чем ожидание. */

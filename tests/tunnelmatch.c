@@ -2520,6 +2520,35 @@ static void t_pool_target_health(void) {
     check(sl->gen != gen, "health: подтверждённый отказ узла меняет поколение");
 }
 
+/* #56: узел VLESS отвечает на одиночную проверку, а рукопожатия клиентов молча рвёт. */
+static void t_pool_health_unproven(void) {
+    g_fn[0].alive = g_fn[1].alive = 1;
+    pool_new(1, BY_CONNECTION, 1, NULL);
+    g_pl.watch.health = f_health;
+    health_result = 0;
+    struct pl_slot *sl = g_pl.slot;
+    struct pl_sess *s = calloc(1, PL_HDR + sizeof(struct fsess));
+    check(s != NULL, "health: сессия для серии отказов");
+    if (!s) return;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_bind(s, 0);
+    pthread_mutex_unlock(&g_pl.mu);
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < PL_STREAK; i++) pl_seen(s, -1);
+    pl_check(0);
+    check(sl->up, "health: первая серия отказов при удачной проверке — узел ещё жив");
+    for (int i = 0; i < PL_STREAK; i++) pl_seen(s, -1);
+    pl_deliver(NULL, s, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+    pl_check(0);
+    check(sl->up, "health: узел несёт полезные байты — серия отказов не приговор");
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < PL_STREAK; i++) pl_seen(s, -1);
+    pl_check(0);
+    check(!sl->up && strstr(g_pl.why, "соединения не открываются") != NULL,
+          "health: две серии без единого соединения — узел мёртв, причина названа");
+    free(s);
+}
+
 static void t_pool_explicit_refusal(void) {
     g_fn[0].alive = g_fn[1].alive = 1;
     pool_new(1, BY_CONNECTION, 2, NULL);
@@ -4110,6 +4139,7 @@ static int pool_part(void) {
     t_pool_watch_generation();
     t_pool_watch_extension();
     t_pool_target_health();
+    t_pool_health_unproven();
     t_pool_explicit_refusal();
     t_pool_peer_path();
     t_pool_fast_recovery();
