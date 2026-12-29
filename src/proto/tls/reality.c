@@ -36,12 +36,37 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/random.h>
+#include <arpa/inet.h>
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #endif
 
 #include "scrypto.h"
 #include "reality.h"
+
+/* Сколько байт имени уходит в server_name; 0 — расширения не будет.
+ *
+ * Адрес в SNI запрещён (RFC 6066, раздел 3), и Go его не шлёт (crypto/tls, hostnameInSNI), а на
+ * нём стоят и Xray, и его сервер Reality. В подписках sni=<адрес узла> при этом обычен: у сервера
+ * тогда в serverNames разрешено пустое имя, и ClientHello с адресом внутри он не признаёт, хотя
+ * ключ верный. Скобки IPv6, зона после % и точка в конце имени снимаются по тому же правилу. */
+static size_t sni_wire_len(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    const char *h = name;
+    size_t hn = n;
+    if (hn > 1 && h[0] == '[' && h[hn - 1] == ']') { h++; hn -= 2; }
+    for (size_t i = hn; i > 1; i--)
+        if (h[i - 1] == '%') { hn = i - 1; break; }
+    char ip[INET6_ADDRSTRLEN];
+    unsigned char addr[16];
+    if (hn && hn < sizeof ip) {
+        memcpy(ip, h, hn);
+        ip[hn] = '\0';
+        if (inet_pton(AF_INET, ip, addr) == 1 || inet_pton(AF_INET6, ip, addr) == 1) return 0;
+    }
+    while (n && name[n - 1] == '.') n--;
+    return n;
+}
 
 /* base64url без выравнивания — в таком виде pbk приходит в ссылке. */
 static int b64url_decode(const char *in, unsigned char *out, size_t out_n) {
@@ -442,8 +467,8 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * Расширение с именем нулевой длины — не то же самое: такого ClientHello не строит ни
      * один браузер и ни один клиент, и сверка на сервере его не узнаёт. Живой пример —
      * подписка, где узел объявлен без `sni` во всех форматах разом (см. sub.c). */
-    if (cfg->sni && cfg->sni[0]) {
-        size_t sni_len = strlen(cfg->sni);
+    size_t sni_len = sni_wire_len(cfg->sni);
+    if (sni_len) {
         if (sni_len > sizeof b_sni - 5) return REALITY_ETOOBIG;
         struct buf sb = { b_sni, 0, sizeof(b_sni) };
         put16(&sb, (unsigned)(sni_len + 3));

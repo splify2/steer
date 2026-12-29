@@ -285,6 +285,21 @@ int main(int argc, char **argv) {
     cfg.sni = long_sni;
     if (build_cfg(&cfg, "aes", c, sizeof c)) { puts("ПРОВАЛ: собран Hello с неполным SNI"); fails++; }
     cfg = CFG;
+    /* Адрес в sni не уходит на провод, как у Xray: Hello тот же, что совсем без имени. */
+    cfg.sni = "";
+    unsigned char bare[4096];
+    size_t bare_n = build_cfg(&cfg, "aes", bare, sizeof bare);
+    const char *ip_sni[] = { "192.0.2.7", "2001:db8::7", "[2001:db8::7]", "fe80::7%eth0" };
+    for (size_t i = 0; i < sizeof ip_sni / sizeof *ip_sni; i++) {
+        cfg.sni = ip_sni[i];
+        size_t got = build_cfg(&cfg, "aes", c, sizeof c);
+        if (!bare_n || got != bare_n || memcmp(c, bare, got)) { printf("ПРОВАЛ: адрес %s ушёл в SNI\n", cfg.sni); fails++; }
+    }
+    cfg.sni = "www.example.com.";
+    if (build_cfg(&cfg, "aes", c, sizeof c) != an || memcmp(a, c, an)) { puts("ПРОВАЛ: точка в конце SNI"); fails++; }
+    cfg.sni = "192.0.2.7.example.com";
+    if (build_cfg(&cfg, "aes", c, sizeof c) <= bare_n) { puts("ПРОВАЛ: имя, похожее на адрес, потеряно"); fails++; }
+    cfg = CFG;
     const char *bad_sid[] = { "12f", "0@", "0123456789abcdef01" };
     for (size_t i = 0; i < sizeof bad_sid / sizeof *bad_sid; i++) {
         cfg.sid = bad_sid[i];
