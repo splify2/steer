@@ -75,6 +75,20 @@ jobs:
       # S2P_KEY_INDEX — индекс, S2P_KEY_PROTOCOLS — архивы протоколов, S2P_KEY_PLUGINS — открытый ключ для архивов
       # splify2-core-plugins и splify2-extended-plugins. Значение — файл .sec от `s2p keygen -o имя`. Шаг стоит до
       # сборки: без ключей выпуск не начинается (тестового ключа в выпуске нет — роутер не принял бы ни одного архива).
+      # В net1 вшита версия ядра: новый выпуск со старым номером net1 индекс не примет. Полная сверка — после
+      # сборки, через час; здесь то же видно сразу. Повтор уже вышедшей версии ядра не останавливаем.
+      - name: Номер net1 поднят
+        if: ${{ !inputs.prerelease }}
+        run: |
+          set -eu
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/index.json" https://raw.githubusercontent.com/splify2/plugins/gh-pages/index.json
+          n=$(jq -r .version plugins/net1/plugin.json)
+          jq -e --arg n "$n" --arg v "$VERSION" '
+            def has($p; $x): any(.plugins[$p].versions[]; .version == $x);
+            has("vless"; $v) or (has("net1"; $n) | not)' "$RUNNER_TEMP/index.json" >/dev/null || {
+            echo "::error::net1 $n уже опубликован с прошлым ядром — поднимите номер (build/net1/abi.lst, src/net1/s2pver.h, plugins/*/plugin.json, src/plugkit/pkembed.c)"
+            exit 1; }
+
       - name: Ключи подписи
         env:
           S2P_KEY_INDEX: ${{ secrets.S2P_KEY_INDEX }}
