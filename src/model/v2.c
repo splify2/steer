@@ -89,6 +89,8 @@ struct v2 {
     size_t clients_named, lists_named;
 };
 
+static int ips_of(struct v2 *x, const struct ynode *n, const char *where, char (**dstp)[46], size_t *cnt);
+
 /* ---- отказы -------------------------------------------------------------------------------- */
 
 /* Слова-виды узла в подстановках отказа — английскими (текст отказа остаётся русским, а подстановка уходит
@@ -458,7 +460,7 @@ static int p_client(struct v2 *x, const struct ynode *key, const struct ynode *v
     f->hosts = 1;
     const struct ynode *ad = ynode_get(val, "addr"), *mc = ynode_get(val, "mac"),
                        *ud = ynode_get(val, "uid"), *sf = ynode_get(val, "self"),
-                       *ap = ynode_get(val, "app");
+                       *ap = ynode_get(val, "app"), *dn = ynode_get(val, "dns");
     char w[96];
     /* Записей «кто» у клиента — сколько написано в addr, mac, uid и self вместе: массив берётся
      * из арены ровно такой длины, предельного числа адресов у клиента нет. */
@@ -524,6 +526,10 @@ static int p_client(struct v2 *x, const struct ynode *key, const struct ynode *v
             return fail(x, ap, "spec.phone_only_apps", "%s: приложения — только на телефоне", w);
         if (items_ok(x, ap, w)) return -1;
         unsup(x, ap, "spec.unsup_app_names", "%s — имена пакетов приложений; пока пишите uid", w);
+    }
+    if (dn) {
+        snprintf(w, sizeof(w), "%s.dns", where);
+        if (ips_of(x, dn, w, &c->dns, &c->dns_n)) return -1;
     }
     if (!c->from_n && !ap)
         return fail(x, val, "spec.client_empty", "%s: пустой клиент — нужен addr, mac, uid или self", where);
@@ -1625,6 +1631,32 @@ static int up_has_way(const struct spec *s, const struct spec_dns_up *u) {
     return u->ips_n || u->boot_n || s->dns.boot_n;
 }
 
+static int p_dns_guard(struct v2 *x, const struct ynode *n) {
+    struct spec_dns_guard *g = &x->s->dns.guard;
+    const struct ynode *v;
+    const char *sv;
+    if (want_map(x, n, "dns.guard") || keys_known(x, n, "dns.guard", V2S_DNS_GUARD)) return -1;
+    if ((v = ynode_get(n, "enabled")) && bool_of(x, v, "dns.guard.enabled", &g->enabled)) return -1;
+    if ((v = ynode_get(n, "only_external")) && bool_of(x, v, "dns.guard.only_external", &g->only_external)) return -1;
+    if ((v = ynode_get(n, "block_dot")) && bool_of(x, v, "dns.guard.block_dot", &g->block_dot)) return -1;
+    if ((v = ynode_get(n, "allow")) && ips_of(x, v, "dns.guard.allow", &g->allow, &g->allow_n)) return -1;
+    if ((v = ynode_get(n, "main"))) {
+        struct in_addr a;
+        if (str_of(x, v, "dns.guard.main", &sv)) return -1;
+        if (inet_pton(AF_INET, sv, &a) != 1)
+            return fail(x, v, "spec.dns_guard_main", "dns.guard.main: «%s» — нужен адрес IPv4", sv);
+        snprintf(g->main, sizeof(g->main), "%s", sv);
+    }
+    if ((v = ynode_get(n, "other"))) {
+        if (str_of(x, v, "dns.guard.other", &sv)) return -1;
+        if (!strcmp(sv, "block")) g->mode = DNSGUARD_BLOCK;
+        else if (!strcmp(sv, "redirect")) g->mode = DNSGUARD_REDIRECT;
+        else if (!strcmp(sv, "allow")) g->mode = DNSGUARD_ALLOW;
+        else return fail(x, v, "spec.dns_guard_other", "dns.guard.other: «%s» — нужен block, redirect или allow", sv);
+    }
+    return 0;
+}
+
 static int p_dns(struct v2 *x, const struct ynode *n) {
     struct spec *s = x->s;
     if (want_map(x, n, "dns") || keys_known(x, n, "dns", V2S_DNS)) return -1;
@@ -1660,6 +1692,7 @@ static int p_dns(struct v2 *x, const struct ynode *n) {
     }
     if ((v = ynode_get(n, "bootstrap")) && ips_of(x, v, "dns.bootstrap", &s->dns.boot, &s->dns.boot_n))
         return -1;
+    if ((v = ynode_get(n, "guard")) && p_dns_guard(x, v)) return -1;
     if ((v = ynode_get(n, "upstreams"))) {
         if (want_map(x, v, "dns.upstreams")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++) {

@@ -44,6 +44,7 @@ static const struct v2key T[] = {
       "Вместе с mac в одном клиенте не пишется.", NULL, "[\"192.168.1.50\"]" },
     { V2S_CLIENT, "mac", VT_STRS, 0, "MAC-адреса клиента.", NULL, "[\"aa:bb:cc:dd:ee:01\"]",
       .pat = "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$" },
+    { V2S_CLIENT, "dns", VT_STRS, 0, "Серверы DNS, разрешённые этому клиенту при включённом dns.guard.", NULL, "[\"1.1.1.1\"]" },
     { V2S_CLIENT, "uid", VT_STRS, VF_PHONE | VF_ITEM_NUM, "Приложения телефона: UID вида 10123 или диапазон 10000-10099.",
       NULL, "[10123]" },
     { V2S_CLIENT, "self", VT_BOOL, VF_PHONE, "Трафик всех приложений самого устройства.", NULL, "true" },
@@ -146,6 +147,16 @@ static const struct v2key T[] = {
     { V2S_DNS, "traceroute_hops", VT_BOOL, 0, "Трассировка через поддельные адреса видит настоящие узлы.", "false", "true" },
     { V2S_DNS, "mesh_clients", VT_BOOL, 0, "Устройства за Tailscale/ZeroTier, в том числе через exit-node, идут по правилам LAN; "
       "их DNS (TCP/UDP :53) перенаправляется на резолвер steer.", "false", "true" },
+
+    { V2S_DNS, "guard", VT_OBJ, 0, "Чужой DNS клиентов: что делать с запросами мимо своего сервера.", NULL, "{}", .sub = V2S_DNS_GUARD },
+
+    { V2S_DNS_GUARD, "enabled", VT_BOOL, 0, "Включить.", "false", "true" },
+    { V2S_DNS_GUARD, "main", VT_STR, 0, "Свой DNS в сети (IPv4), например AdGuard Home. Без ключа — резолвер steer.", NULL, "\"192.168.1.2\"" },
+    { V2S_DNS_GUARD, "other", VT_STR, 0, "Чужой DNS: block — отвергать, redirect — отдавать своему, allow — пропускать.",
+      "\"block\"", "\"redirect\"", "block|redirect|allow" },
+    { V2S_DNS_GUARD, "only_external", VT_BOOL, 0, "Не трогать DNS на частных адресах.", "false", "true" },
+    { V2S_DNS_GUARD, "block_dot", VT_BOOL, 0, "Закрыть клиентам порт 853 (DoT и DoQ).", "false", "true" },
+    { V2S_DNS_GUARD, "allow", VT_STRS, 0, "Серверы DNS, разрешённые всем клиентам.", NULL, "[\"1.1.1.1\"]" },
 
     { V2S_CACHE_TTL, "min", VT_INT, 0, "Ответ живёт не меньше, секунд.", "10", "10", .range = 1, .lo = 0, .hi = 86400 },
     { V2S_CACHE_TTL, "max", VT_INT, 0, "Ответ живёт не дольше, секунд.", "3600", "3600", .range = 1, .lo = 1, .hi = 604800 },

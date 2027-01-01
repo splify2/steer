@@ -117,6 +117,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@python3 -B tests/dnsmap.py "$(BUILD)/steer"
 	@sh tests/dnsgroups.sh
 	@sh tests/dnsnft.sh
+	@sh tests/dnsguard.sh
 	@sh tests/dnsdead.sh
 	@sh tests/applynft.sh
 	@sh tests/v6ns.sh

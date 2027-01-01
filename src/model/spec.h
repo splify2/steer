@@ -395,6 +395,8 @@ struct spec_client {
      * from_is_local). Адреса и MAC в одном клиенте нельзя: nft не умеет «или» внутри правила. */
     char (*from)[64];               /* арена спеки, from_n записей (NULL при 0) */
     size_t from_n;
+    char (*dns)[46];                /* DNS, разрешённые этому клиенту при dns.guard; арена */
+    size_t dns_n;
 };
 
 /* ЧТО: назначения правила. */
@@ -558,6 +560,17 @@ struct spec_dns_up {
     size_t mem_n;
 };
 enum { DNSG_NONE = 0, DNSG_RACE = 1, DNSG_FAILOVER = 2 };
+/* Что делать с чужим DNS клиентов (dns.guard.other). */
+enum { DNSGUARD_BLOCK = 0, DNSGUARD_REDIRECT = 1, DNSGUARD_ALLOW = 2 };
+struct spec_dns_guard {
+    int enabled;
+    int mode;                       /* DNSGUARD_* */
+    char main[46];                  /* свой DNS в сети (IPv4); пусто — резолвер steer */
+    int only_external;              /* не трогать DNS на частных адресах */
+    int block_dot;                  /* закрыть и порт 853 */
+    char (*allow)[46];              /* разрешённые всем, арена спеки */
+    size_t allow_n;
+};
 struct spec_dns {
     /* DNS и правила LAN для клиентов Tailscale/ZeroTier, включая exit-node. Умолчание — 0. */
     int mesh_clients;
@@ -576,6 +589,7 @@ struct spec_dns {
     unsigned other;
     char (*boot)[46];               /* общие серверы bootstrap, арена спеки */
     size_t boot_n;
+    struct spec_dns_guard guard;
 };
 
 /* Пользуется ли резолвер апстримом номер u (с нуля): он общий (`dns.upstream`), для имён вне

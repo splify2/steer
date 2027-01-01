@@ -22,6 +22,7 @@ enum v2_scope {
     V2S_OUT,            /* запись outputs.<имя>: общие ключи и ключи видов (кому — who) */
     V2S_DNS,
     V2S_CACHE_TTL,      /* dns.cache_ttl */
+    V2S_DNS_GUARD,      /* dns.guard */
     V2S_DNS_UP,         /* dns.upstreams.<имя> — сервер */
     V2S_DNS_GRP,        /* dns.upstreams.<имя> — группа серверов */
     V2S_RULE,           /* запись rules[] */

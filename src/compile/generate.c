@@ -1746,6 +1746,174 @@ static void build_guard(struct nft_table *t, const struct spec *sp, const struct
     free(used);
 }
 
+/* ---- dns.guard: чужой DNS клиентов --------------------------------------------------------
+ *
+ * По умолчанию любой запрос к 53-му порту забирает резолвер steer. dns.guard меняет судьбу запросов
+ * к ЧУЖИМ серверам и позволяет держать свой (main, например AdGuard Home). Резолвер при этом
+ * остаётся: к нему приходят запросы на адрес роутера и запросы самого main — иначе доменные
+ * правила и блокировка по именам перестали бы действовать.
+ *
+ *   разрешённые (main, allow, clients.<имя>.dns) — мимо резолвера, как спрошены;
+ *   адрес роутера — не чужой: в резолвер, а при redirect с main — в main;
+ *   block — отказ ICMP, а не молчание: клиент сразу берёт следующий сервер из своего списка;
+ *   redirect — dnat в main; IPv6 туда не завернуть, он отвергается, клиент переходит на IPv4;
+ *              без main — прежний заворот в резолвер;
+ *   allow — чужие проходят как есть.
+ *
+ * main на адресе самого роутера — это тот же резолвер: `fib daddr type local` до него не доходит.
+ * Устройства mesh при lan.from_default защита не касается: их заворот стоит отдельно. */
+#define GUARD_PRIVATE4 "{ 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }"
+#define GUARD_PRIVATE6 "{ fc00::/7, fe80::/10 }"
+
+/* Правило для клиентов семейства fam; NULL — таких клиентов нет. from_n == 0 — вся LAN. */
+static struct nft_rule *guard_rule(struct nft_chain *c, const struct spec *sp, char (*from)[64], size_t n, int fam) {
+    struct group g;
+    memset(&g, 0, sizeof(g));
+    g.from = from;
+    g.from_n = n;
+    if (!who_any_family(&g) && !who_count(&g, fam)) return NULL;
+    struct nft_rule *r = ir_rule(c);
+    if (who_any_family(&g)) ir_family(r, fam); else ir_rule_fam(r, fam);
+    if (!n) x_ifs(r, sp, 0);
+    else if (fam == 6 && !is_mac(from[0])) x_who6(r, &g, 0);
+    else x_who(r, &g, 0);
+    return r;
+}
+static struct nft_rule *guard_lan(struct nft_chain *c, const struct spec *sp, int fam) {
+    return guard_rule(c, sp, sp->lan.from, sp->lan.from_n, fam);
+}
+static size_t guard_count(char (*a)[46], size_t n, int fam) {
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) if (from_fam(a[i]) == fam) k++;
+    return k;
+}
+static void guard_daddr(struct nft_rule *r, char (*a)[46], size_t n, int fam) {
+    struct sbuf b = { .n = 0 };
+    size_t k = 0;
+    sb_add(&b, "%s daddr { ", fam == 6 ? "ip6" : "ip");
+    for (size_t i = 0; i < n; i++) if (from_fam(a[i]) == fam) sb_add(&b, "%s%s", k++ ? ", " : "", a[i]);
+    sb_add(&b, " }");
+    sb_emit(r, &b);
+}
+static void guard_ports(struct nft_rule *r, const char *ports) {
+    ir_x(r, "meta l4proto { tcp, udp }");
+    ir_x(r, "th dport %s", ports);
+}
+
+/* Разрешённые серверы: общая часть обеих цепочек. */
+static void guard_accepts(struct nft_chain *c, const struct spec *sp, const char *ports) {
+    const struct spec_dns_guard *g = &sp->dns.guard;
+    struct nft_rule *r;
+    for (int fam = 4; fam <= 6; fam += 2) {
+        for (size_t i = 0; i < sp->client_n; i++) {
+            const struct spec_client *cl = &sp->client[i];
+            if (!cl->from_n || !guard_count(cl->dns, cl->dns_n, fam)) continue;
+            if (!(r = guard_rule(c, sp, cl->from, cl->from_n, fam))) continue;
+            guard_daddr(r, cl->dns, cl->dns_n, fam);
+            guard_ports(r, ports);
+            ir_x(r, "accept");
+        }
+        if (guard_count(g->allow, g->allow_n, fam) && (r = guard_lan(c, sp, fam))) {
+            guard_daddr(r, g->allow, g->allow_n, fam);
+            guard_ports(r, ports);
+            ir_x(r, "accept");
+        }
+        if (g->only_external && (r = guard_lan(c, sp, fam))) {
+            ir_x(r, "%s daddr %s", fam == 6 ? "ip6" : "ip", fam == 6 ? GUARD_PRIVATE6 : GUARD_PRIVATE4);
+            ir_x(r, "fib daddr type != local");
+            guard_ports(r, ports);
+            ir_x(r, "accept");
+        }
+    }
+    if (g->main[0] && (r = guard_lan(c, sp, 4))) {
+        ir_x(r, "ip daddr %s", g->main);
+        ir_x(r, "fib daddr type != local");
+        guard_ports(r, ports);
+        ir_x(r, "accept");
+    }
+}
+
+/* Отказы — в цепочке фильтра раньше nat: там чужой адрес ещё не подменён. */
+static void build_dns_guard_block(struct nft_table *t, const struct spec *sp) {
+    const struct spec_dns_guard *g = &sp->dns.guard;
+    int to_main = g->mode == DNSGUARD_REDIRECT && g->main[0];
+    const char *ports = g->mode == DNSGUARD_BLOCK ? (g->block_dot ? "{ 53, 853 }" : "53")
+                                                  : (g->block_dot ? "853" : NULL);
+    if (!g->enabled || (!ports && !to_main)) return;
+    struct nft_chain *c = ir_base_chain_add(t, "prerouting_dnsguard", "filter", "prerouting", "dstnat", -3);
+    struct nft_rule *r;
+    if (g->main[0]) {          /* сам main ходит наверх, куда ему нужно */
+        r = ir_rule(c);
+        ir_x(r, "ip saddr %s", g->main);
+        ir_x(r, "accept");
+    }
+    guard_accepts(c, sp, "{ 53, 853 }");
+    for (int fam = 4; ports && fam <= 6; fam += 2) {
+        if (!(r = guard_lan(c, sp, fam))) continue;
+        ir_x(r, "fib daddr type != local");
+        guard_ports(r, ports);
+        ir_counter(r, 0, 0);
+        ir_x(r, "reject with icmpx type admin-prohibited");
+        ir_comment(r, "steer-dnsguard");
+    }
+    if (to_main && (r = guard_lan(c, sp, 6))) {
+        guard_ports(r, "53");
+        ir_counter(r, 0, 0);
+        ir_x(r, "reject with icmpx type admin-prohibited");
+        ir_comment(r, "steer-dnsguard");
+    }
+}
+
+/* Правила nat — в начале prerouting_dns, перед заворотом в резолвер. */
+static void build_dns_guard_nat(struct nft_table *t, struct nft_chain *c, const struct spec *sp) {
+    const struct spec_dns_guard *g = &sp->dns.guard;
+    struct nft_rule *r;
+    if (!g->enabled) return;
+    guard_accepts(c, sp, "53");
+    if (g->mode == DNSGUARD_ALLOW) {
+        for (int fam = 4; fam <= 6; fam += 2) {
+            if (!(r = guard_lan(c, sp, fam))) continue;
+            if (g->main[0] && fam == 4) ir_x(r, "ip saddr != %s", g->main);
+            ir_x(r, "fib daddr type != local");
+            guard_ports(r, "53");
+            ir_x(r, "accept");
+        }
+        return;
+    }
+    if (g->mode != DNSGUARD_REDIRECT || !g->main[0] || !(r = guard_lan(c, sp, 4))) return;
+    ir_x(r, "ip saddr != %s", g->main);
+    guard_ports(r, "53");
+    ir_counter(r, 0, 0);
+    ir_x(r, "dnat ip to %s", g->main);
+    ir_comment(r, "steer-dnsguard");
+
+    /* Пакет размечен ещё по чужому адресу: с меткой выхода он ушёл бы к main через туннель. */
+    c = ir_base_chain_add(t, "prerouting_dnsguard_mark", "filter", "prerouting", "dstnat", 11);
+    r = guard_lan(c, sp, 4);
+    ir_x(r, "ct status dnat");
+    ir_x(r, "ip daddr %s", g->main);
+    guard_ports(r, "53");
+    ir_markset(r, "meta mark set mark and 0x%08x", ~spec_mark_write_mask(sp));
+    r = ir_rule(c);                      /* и ответ main: он сам — клиент LAN, и метка у него своя */
+    ir_x(r, "ct status dnat");
+    ir_x(r, "ct direction reply");
+    ir_x(r, "ip saddr %s", g->main);
+    ir_x(r, "meta l4proto { tcp, udp }");
+    ir_x(r, "th sport 53");
+    ir_markset(r, "meta mark set mark and 0x%08x", ~spec_mark_write_mask(sp));
+
+    /* main в той же подсети ответил бы клиенту прямо, со своего адреса, и клиент такой ответ
+     * отбросил бы: чужой сервер он и спрашивал. Поэтому ответ обязан вернуться через роутер. */
+    c = ir_base_chain_add(t, "postrouting_dnsguard", "nat", "postrouting", "srcnat", -1);
+    r = ir_rule(c);
+    ir_x(r, "ct status dnat");
+    ir_x(r, "ct original ip daddr != %s", g->main);
+    ir_x(r, "ct original proto-dst 53");
+    ir_x(r, "ip daddr %s", g->main);
+    guard_ports(r, "53");
+    ir_x(r, "masquerade");
+}
+
 /* ПЕРЕНАПРАВЛЕНИЕ DNS СТОИТ ВСЕГДА, а не только при доменных каналах (кроме профиля без
  * резолвера — мини-сборки tgws, src/profile/tgws.c).
  *
@@ -1811,6 +1979,7 @@ static void build_dns_redirect(struct nft_table *t, const struct spec *sp) {
     struct nft_chain *c = ir_base_chain_add(t, "prerouting_dns", "nat", "prerouting",
                                             "dstnat", -2);
     static const char *const protos[2] = { "udp", "tcp" };
+    build_dns_guard_nat(t, c, sp);
     /* Подсети IPv6 в from_default (с 1.9 это законно): тогда и IPv6 забирается по адресу, а не по
      * устройству — ровно как IPv4. Без них — прежние две формы, до байта. */
     int lan6 = 0;
@@ -2563,6 +2732,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
      * (kind.c: kind_emit_all). */
     if (rs->oom) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     if (kind_emit_all(rs, sp, e) != 0) return -1;
+    build_dns_guard_block(t, sp);
     build_dns_redirect(t, sp);
     build_tcp_redir(t, sp);
     /* Остальное по-прежнему по факту доменных каналов: карта fakeip и цепочка dstnat

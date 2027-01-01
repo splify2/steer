@@ -206,6 +206,15 @@ static void client_flow(FILE *f, const struct spec_client *c) {
         }
         fputc(']', f);
     }
+    if (c->dns_n) {
+        fk(&w, "dns");
+        fputc('[', f);
+        for (size_t i = 0; i < c->dns_n; i++) {
+            if (i) fputs(", ", f);
+            yq(f, c->dns[i]);
+        }
+        fputc(']', f);
+    }
     fputs(" }", f);
 }
 
@@ -417,6 +426,11 @@ struct pv2 {
     struct names on, cn, ln;
 };
 
+/* Печатать ли dns.guard: что-то в нём отличается от умолчаний. */
+static int guard_written(const struct spec_dns_guard *g) {
+    return g->enabled || g->mode || g->main[0] || g->only_external || g->block_dot || g->allow_n;
+}
+
 static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, struct pv2 *pv);
 
 int spec_print_v2(FILE *f, const struct spec *s, struct err *e) {
@@ -537,7 +551,8 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
 
     size_t named_up = 0;
     for (size_t i = 0; i < s->dns.up_n; i++) named_up += !s->dns.up[i].inl;
-    if (s->traceroute_hops || s->dns.mesh_clients || s->dns.map_disabled || s->dns.cache || named_up || s->dns.boot_n) {
+    if (s->traceroute_hops || s->dns.mesh_clients || s->dns.map_disabled || s->dns.cache || named_up || s->dns.boot_n ||
+        guard_written(&s->dns.guard)) {
         fputs("\ndns:\n", f);
         if (s->dns.map_disabled) fputs("  export_map: false\n", f);
         if (s->dns.mesh_clients) fputs("  mesh_clients: true\n", f);
@@ -553,6 +568,20 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
             fputs("  ", f);
             fseq_s(&w, "bootstrap", s->dns.boot[0], sizeof(s->dns.boot[0]), s->dns.boot_n);
             fputc('\n', f);
+        }
+        if (guard_written(&s->dns.guard)) {
+            static const char *const modes[] = { "block", "redirect", "allow" };
+            const struct spec_dns_guard *g = &s->dns.guard;
+            fprintf(f, "  guard:\n    enabled: %s\n    other: %s\n", g->enabled ? "true" : "false", modes[g->mode]);
+            if (g->main[0]) { fputs("    main: ", f); yq(f, g->main); fputc('\n', f); }
+            if (g->only_external) fputs("    only_external: true\n", f);
+            if (g->block_dot) fputs("    block_dot: true\n", f);
+            if (g->allow_n) {
+                struct flow w = { f, 0 };
+                fputs("    ", f);
+                fseq_s(&w, "allow", g->allow[0], sizeof(g->allow[0]), g->allow_n);
+                fputc('\n', f);
+            }
         }
         if (s->dns.general && s->dns.general <= s->dns.up_n) {
             fputs("  upstream: ", f);

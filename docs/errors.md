@@ -85,6 +85,8 @@
 | `spec.device_name_long` | `1` | outputs.{1}: имя устройства длиннее 15 символов |
 | `spec.device_name_tunnel` | `1` | outputs.{1}: имя устройства выдаёт туннель (tun, wg, awg, ppp, vpn…) — уберите device, и ядро steer выберет имя само |
 | `spec.device_twice` | `1`, `2` | выход {1}: устройство {2} указано дважды |
+| `spec.dns_guard_main` | `1` | dns.guard.main: «{1}» — нужен адрес IPv4 |
+| `spec.dns_guard_other` | `1` | dns.guard.other: «{1}» — нужен block, redirect или allow |
 | `spec.dns_host_unresolvable` | `1`, `2` | {1}: имя «{2}» нечем разрешить — задайте ips (адреса сервера) или bootstrap |
 | `spec.dns_host_unresolvable_ips` | `1`, `2` | {1}: имя «{2}» нечем разрешить — задайте ips или bootstrap |
 | `spec.dns_mode_bad` | `1` | dns.mode: «{1}» — нужен fakeip или realip |
