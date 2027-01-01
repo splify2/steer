@@ -657,6 +657,7 @@ struct spec {
      * подсети, а интерфейс тот же. Умолчание — один "br-lan", выставляется в load_spec. */
     char (*lan_dev)[64];            /* арена спеки, lan_dev_n записей */
     size_t lan_dev_n;
+    int lan_offload;                /* короткий путь ядра для туннелей: files/usr/lib/steer/fastpath */
     int traceroute_hops;
     struct spec_dns dns;
     /* Спека прочитана из ПОДГОТОВЛЕННОЙ (spec.prepared.json с совпавшим ключом: хуки плагинов

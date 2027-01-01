@@ -89,7 +89,7 @@ service_stopped() {
     # живут отдельно от fw4, поэтому снятие не задевает чужой firewall; маска метки объявлена
     # в контракте (docs/contract-v1.md) и меняться не должна. Таблиц ip/ip6 steer на роутере не
     # бывает: их ставила только раскладка для ядер без nat в inet (до 5.2, телефон).
-    for t in "inet steer" "inet steer_obfs"; do
+    for t in "inet steer" "inet steer_obfs" "inet steer_fast"; do
         nft delete table $t 2>/dev/null
     done
     for t in $(awk '{print $3}' /var/lib/steer/registry 2>/dev/null); do

@@ -396,6 +396,8 @@ static int p_lan(struct v2 *x, const struct ynode *n) {
             s->lan_dev_n++;
         }
     }
+    const struct ynode *of = ynode_get(n, "offload");
+    if (of && bool_of(x, of, "lan.offload", &s->lan_offload)) return -1;
     if (ad) {
         if (items_ok(x, ad, "lan.addr") || from_reserve(x, ad, &s->lan, n_items(ad))) return -1;
         for (size_t i = 0; i < n_items(ad); i++) {

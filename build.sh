@@ -418,7 +418,7 @@ for spec in $ISAS; do
     root="build/pkg/$arch"
     rm -rf "$root"
     mkdir -p "$root/usr/sbin" "$root/usr/lib" "$root/etc/init.d" "$root/etc/steer/lists" \
-             "$root/lib/upgrade/keep.d" "$root/etc/hotplug.d/iface"
+             "$root/lib/upgrade/keep.d" "$root/etc/hotplug.d/iface" "$root/etc/hotplug.d/net"
     # Обе библиотеки — часть ядра (см. комментарий к раскладке выше): steerd и каждый модуль
     # находят их по SONAME в /usr/lib.
     cp "$libs"/libsteer.so.* "$libs"/libsteer-wolfssl.so.* "$libs"/libsteer-ngtcp2.so.* \
@@ -432,6 +432,7 @@ for spec in $ISAS; do
     # Реакция на события сети: подъём и падение интерфейса доходят до сторожа сразу, а не
     # через минуту опроса. Файл невелик, но без него правка I-137 существует только в дереве.
     cp files/etc/hotplug.d/iface/95-steer "$root/etc/hotplug.d/iface/95-steer"
+    cp files/etc/hotplug.d/net/95-steer-fastpath "$root/etc/hotplug.d/net/95-steer-fastpath"
     # Настройки объявляются системе, иначе их не существует для sysupgrade и для «Создать
     # архив» в LuCI: список файлов там собирается из /etc/sysupgrade.conf и
     # /lib/upgrade/keep.d/*, и всё, чего в нём нет, обновление прошивки «с сохранением
@@ -449,6 +450,8 @@ for spec in $ISAS; do
     _fw4_torrent=files/usr/lib/steer/fw4-torrent
     cp "$_fw4_torrent" "$root/usr/lib/steer/fw4-torrent"
     chmod 0755 "$root/usr/lib/steer/fw4-torrent"
+    cp files/usr/lib/steer/fastpath "$root/usr/lib/steer/fastpath"
+    chmod 0755 "$root/usr/lib/steer/fastpath"
     cp files/lib/upgrade/keep.d/steer-plugins "$root/lib/upgrade/keep.d/steer-plugins"
     cp files/etc/steer/plugins/repos.d/splify2.json "$root/etc/steer/plugins/repos.d/splify2.json"
     chmod 0644 "$root/lib/upgrade/keep.d/steer-plugins" "$root/etc/steer/plugins/repos.d/splify2.json"
@@ -568,7 +571,7 @@ EOF
         # окна с трафиком мимо правил (свой restart init-скрипта службы).
         printf '[ "${1:-}" = upgrade ] && exit 0\n'
         printf '/etc/init.d/steer stop 2>/dev/null\n/etc/init.d/steer disable 2>/dev/null\n'
-        printf '[ ! -x /usr/lib/steer/fw4-torrent ] || /usr/lib/steer/fw4-torrent disable || echo "steer: не удалось снять включение torrent в fw4" >&2\nexit 0\n'
+        printf '[ ! -x /usr/lib/steer/fw4-torrent ] || /usr/lib/steer/fw4-torrent disable || echo "steer: не удалось снять включение torrent в fw4" >&2\n[ ! -x /usr/lib/steer/fastpath ] || /usr/lib/steer/fastpath disable\nexit 0\n'
     } > build/scripts/steer.prerm
     # Включение входа fw4 (usr/share/nftables.d) уходит с пакетом — fw4 перечитывает набор без него.
     # opkg --force-reinstall исполняет postrm remove СТАРОГО пакета ещё до preinst нового.

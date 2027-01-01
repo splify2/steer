@@ -124,6 +124,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/ingressns.sh
 	@sh tests/torrentmatch.sh
 	@sh tests/fw4torrentmatch.sh
+	@sh tests/fastpathmatch.sh
 	@sh tests/androidmatch.sh
 	@sh tests/platmatch.sh
 	@sh tests/supervisematch.sh

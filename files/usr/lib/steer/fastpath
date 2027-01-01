@@ -1,0 +1,88 @@
+#!/bin/sh
+# Короткий путь ядра для соединений, которые steer ведёт в туннели (lan.offload, docs/spec-v2.md).
+#
+# Шифрует туннель процессор, поэтому аппаратный offload такое соединение не берёт. Но после первых
+# пакетов ядро может не проходить маршрут, NAT и цепочки firewall заново: flowtable в своей таблице.
+#
+#   update -l УСТРОЙСТВО… -t ТУННЕЛЬ…   запомнить список и поставить таблицу (зовёт apply)
+#   refresh                             пересобрать, если устройства стали другими (hotplug.d/net)
+#   disable                             снять таблицу и забыть список
+TABLE="inet steer_fast"
+STATE=/var/run/steer-fastpath
+NET=/sys/class/net
+
+# У моста пакеты приходят на порты, у VLAN — на устройство под ним. Порт DSA (lan1) остаётся собой,
+# хотя под ним тоже есть устройство.
+ingress() {
+    for _d in "$@"; do
+        [ -e "$NET/$_d" ] || continue
+        if [ -d "$NET/$_d/brif" ]; then
+            for _p in "$NET/$_d/brif"/*; do [ -e "$_p" ] && echo "${_p##*/}"; done
+        elif grep -qx 'DEVTYPE=vlan' "$NET/$_d/uevent" 2>/dev/null; then
+            for _p in "$NET/$_d"/lower_*; do [ -e "$_p" ] && ( ingress "${_p##*/lower_}" ); done
+        else
+            echo "$_d"
+        fi
+    done
+}
+present() { for _d in "$@"; do [ ! -e "$NET/$_d" ] || echo "$_d"; done; }
+quoted() { sort -u | sed 's/.*/"&"/' | tr '\n' ',' | sed 's/,$//'; }
+
+# Номер устройства в подписи: туннель, созданный заново под тем же именем, из flowtable выпал.
+signature() {
+    for _d in $(ingress $lan; present $tun); do echo "$_d:$(cat "$NET/$_d/ifindex" 2>/dev/null)"; done | sort -u | tr '\n' ' '
+}
+
+# Бит 0x80000000 в метке соединения — медленный путь: steer ещё разбирает его (торренты, очередь DPI).
+render() {
+    _ports=$(ingress $lan | quoted); _lan=$(present $lan | quoted); _tun=$(present $tun | quoted)
+    [ -n "$_ports" ] && [ -n "$_tun" ] || return 1
+    _ok="ct mark & 0x0ff00000 != 0 ct mark & 0x80000000 == 0 meta l4proto { tcp, udp } ct state established flow add @ft"
+    cat <<N
+add table $TABLE
+delete table $TABLE
+table $TABLE {
+    flowtable ft {
+        hook ingress priority filter + 1
+        devices = { $_ports,$_tun }
+        counter
+    }
+    chain forward {
+        type filter hook forward priority filter + 11; policy accept;
+        iifname { $_lan } oifname { $_tun } $_ok
+        iifname { $_tun } oifname { $_lan } $_ok
+    }
+}
+N
+}
+drop() { ! nft list table $TABLE >/dev/null 2>&1 || nft delete table $TABLE; }
+
+load() {
+    _now=$(signature)
+    if [ "$1" = refresh ] && [ "$_now" = "$(cat "$STATE.sig" 2>/dev/null)" ] && nft list table $TABLE >/dev/null 2>&1; then
+        return 0
+    fi
+    rm -f "$STATE.sig"
+    # Туннелей сейчас нет — ускорять нечего; таблицу поставит событие об их появлении.
+    _rules=$(render) || { drop; return; }
+    printf '%s\n' "$_rules" | nft -f - || { drop; return 1; }
+    printf '%s' "$_now" > "$STATE.sig"
+}
+
+mkdir -p "${STATE%/*}" && exec 9>"$STATE.lock" && flock -x 9 || exit 1
+case "$1" in
+update)
+    shift; lan=; tun=; to=
+    for a in "$@"; do
+        case "$a" in
+        -l) to=lan ;;
+        -t) to=tun ;;
+        *[!A-Za-z0-9._@-]*) exit 2 ;;
+        *) if [ "$to" = lan ]; then lan="$lan $a"; else tun="$tun $a"; fi ;;
+        esac
+    done
+    printf "lan='%s'\ntun='%s'\n" "$lan" "$tun" > "$STATE" && load ;;
+refresh) [ -f "$STATE" ] || exit 0; . "$STATE"; load refresh ;;
+disable) rm -f "$STATE" "$STATE.sig"; drop ;;
+*) echo "usage: $0 update -l DEV... -t DEV... | refresh | disable" >&2; exit 2 ;;
+esac

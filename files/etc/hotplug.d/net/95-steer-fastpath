@@ -1,0 +1,4 @@
+# Туннель или порт моста появился заново — flowtable короткого пути о нём не знает (lan.offload).
+# Пауза: порт входит в мост чуть позже, чем появляется. Без изменений refresh в ядро не идёт.
+[ "$ACTION" = add ] && [ -f /var/run/steer-fastpath ] || exit 0
+( sleep 3; /usr/lib/steer/fastpath refresh ) >/dev/null 2>&1 &

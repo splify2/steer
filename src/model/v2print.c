@@ -498,6 +498,7 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
         fseq_s(&w, "devices", s->lan_dev[0], sizeof(s->lan_dev[0]), s->lan_dev_n);
         if (s->lan.from_n)
             fseq_s(&w, "addr", s->lan.from[0], sizeof(s->lan.from[0]), s->lan.from_n);
+        if (s->lan_offload) fputs(", offload: true", f);
         fputs(" }\n", f);
     }
 

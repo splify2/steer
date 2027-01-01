@@ -208,6 +208,7 @@ int cmd_down(void) {
         run(del);
     }
     fw4_offload_update(0);
+    fastpath_update(NULL);
     registry_snapshot();
     for (size_t i = 0; i < g_oldreg_n; i++) {
         routing_drop(g_oldreg[i].mark, g_oldreg[i].table);
@@ -888,6 +889,7 @@ static void apply_offload(const struct spec *cfg, const struct groups *gr) {
     if (torrent && firewall_flow_offload_unguarded())
         log_warn("the torrent policy may not work: flow offload in fw4 is on and its rules cannot be bypassed; "
                  "see 'steer diag'");
+    fastpath_update(cfg);
 }
 
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */

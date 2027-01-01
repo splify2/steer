@@ -469,6 +469,35 @@ void fw4_offload_update(int enable) {
                  "uncommitted firewall changes", enable ? "set up" : "remove");
 }
 
+#define FASTPATH_HELPER "/usr/lib/steer/fastpath"
+
+/* lan.offload: список устройств — помощнику, таблицу inet steer_fast ведёт он (files/usr/lib/steer/fastpath). */
+void fastpath_update(const struct spec *sp) {
+    if (!plat()->fw4) return;
+    int on = sp && sp->lan_offload;
+    if (access(FASTPATH_HELPER, X_OK) != 0) {
+        if (on) log_warn("lan.offload is on, but %s is missing", FASTPATH_HELPER);
+        return;
+    }
+    const char *off[] = { FASTPATH_HELPER, "disable", NULL };
+    if (!on) {
+        if (run(off) != 0) log_warn("cannot remove the fast path of tunnel connections");
+        return;
+    }
+    const char **cmd = calloc(sp->lan_dev_n + sp->out_n + 5, sizeof(*cmd));
+    if (!cmd) return;
+    size_t n = 0;
+    cmd[n++] = FASTPATH_HELPER;
+    cmd[n++] = "update";
+    cmd[n++] = "-l";
+    for (size_t i = 0; i < sp->lan_dev_n; i++) cmd[n++] = sp->lan_dev[i];
+    cmd[n++] = "-t";
+    for (size_t i = 0; i < sp->out_n; i++)
+        if (out_has_device(&sp->out[i]) && sp->out[i].device[0]) cmd[n++] = sp->out[i].device;
+    if (run(cmd) != 0) log_warn("cannot set up the fast path of tunnel connections, they work without it");
+    free(cmd);
+}
+
 /* Наличие flowtable само по себе ничего не включает. Проверка должна стоять
  * перед действием в том же правиле; эквивалентные обходы (jump, исключение IP
  * и т. п.) намеренно не пытаемся доказать по сокращённому дампу. Это текст

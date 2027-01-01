@@ -55,6 +55,7 @@ enum fw4_offload_state {
 int fw4_offload_available(void);
 enum fw4_offload_state fw4_offload_status(void);
 void fw4_offload_update(int enable);
+void fastpath_update(const struct spec *sp);   /* NULL — снять */
 /* Сброс кэшей дампа ruleset (fwcheck.c): стенд tests/fwmatch.c изображает им свежий процесс на
  * каждую пробу, демон — свежий ответ на каждый status и diag. */
 void fwcheck_reset_cache(void);
