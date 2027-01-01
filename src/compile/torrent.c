@@ -84,9 +84,10 @@ static void torrent_tcp(struct nft_table *t, struct nft_chain *pc, const char *n
         map = ir_printf(t->rs, "%s%s%u : goto %s", map, doff == 5 ? "" : ", ", doff, tcp);
         if (!map) return;
         struct nft_chain *c = ir_chain_add(t, tcp);
-        /* HTTP-трекеры (включая announce.php); HTTPS по содержимому не виден. */
+        /* HTTP-трекеры (включая announce.php, /ann?magnet); HTTPS по содержимому не виден. */
         ir_x(ir_rule(c), "@th,%u,104 0x474554202f616e6e6f756e6365 goto %s", off, peer);
         ir_x(ir_rule(c), "@th,%u,88 0x474554202f736372617065 goto %s", off, peer);
+        ir_x(ir_rule(c), "@th,%u,72 0x474554202f616e6e3f goto %s", off, peer);
         ir_x(ir_rule(c), "@th,%u,128 0x13426974546f7272656e742070726f74 goto %s", off, tail);
         c = ir_chain_add(t, tail);
         /* BEP 3: полный префикс либо его первые 16..19 байт. Несовпадающий
@@ -108,6 +109,15 @@ static void torrent_udp(struct nft_chain *pc, const char *peer, const char *lear
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp");
     ir_x(r, "udp length 28 @th,64,16 0x4100 @th,128,32 0x00000000");
+    ir_x(r, "goto %s", peer);
+    /* SYN uTP с расширениями (1=SACK, 2=extbits), как Xray (SniffUTP): в любом состоянии и на любом порту. */
+    r = ir_rule(pc);
+    ir_x(r, "meta l4proto udp");
+    ir_x(r, "udp length >= 34 @th,64,16 0x4101 @th,128,32 0x00000000 @th,224,8 <= 0x02 @th,232,8 { 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20 }");
+    ir_x(r, "goto %s", peer);
+    r = ir_rule(pc);
+    ir_x(r, "meta l4proto udp");
+    ir_x(r, "udp length >= 38 @th,64,16 0x4102 @th,128,32 0x00000000 @th,224,8 <= 0x02 @th,232,8 0x08");
     ir_x(r, "goto %s", peer);
     /* uTP, как его узнаёт sing-box (UTP): любой тип 0..4 версии 1 и цепочка расширений; sing-box
      * смотрит ПЕРВУЮ датаграмму потока, после DNS, QUIC и STUN. Первая датаграмма — `ct state new`
@@ -137,6 +147,15 @@ static void torrent_udp(struct nft_chain *pc, const char *peer, const char *lear
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp");
     ir_x(r, "@th,64,96 { 0x64313a6164323a696432303a, 0x64313a7264323a696432303a }");
+    ir_x(r, "goto %s", learn);
+    /* DHT (BEP 42): ответ с внешним ip перед словарём r — `d2:ip6:<6B>1:rd2:id20:` и IPv6 `d2:ip18:<18B>1:rd2:id20:`. */
+    r = ir_rule(pc);
+    ir_x(r, "meta l4proto udp udp length >= 52");
+    ir_x(r, "@th,64,56 0x64323a6970363a @th,168,88 0x313a7264323a696432303a");
+    ir_x(r, "goto %s", learn);
+    r = ir_rule(pc);
+    ir_x(r, "meta l4proto udp udp length >= 65");
+    ir_x(r, "@th,64,64 0x64323a697031383a @th,272,88 0x313a7264323a696432303a");
     ir_x(r, "goto %s", learn);
 }
 

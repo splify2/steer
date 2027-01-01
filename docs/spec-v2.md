@@ -894,8 +894,8 @@ Xray-core и sing-box; Steer также проверяет DHT и HTTP-трек�
 | SYN uTP (0x41, расширения 1 и 2, timestamp_difference 0, точная длина) | да | да | да |
 | Любой пакет uTP версии 1 типа 0..4 первой датаграммой потока | нет | да (после DNS, QUIC, STUN) | да, кроме порта 53 и датаграмм с magic cookie STUN |
 | Connect к UDP-трекеру (protocol_id 0x41727101980) | нет | да | да |
-| DHT (`d1:ad2:id20:`, `d1:rd2:id20:`) | нет | нет | да |
-| Трекер по HTTP (`GET /announce`, `GET /scrape`) | нет | нет | да |
+| DHT (`d1:ad2:id20:`, `d1:rd2:id20:`, BEP 42 `d2:ip6:…`, `d2:ip18:…`) | нет | нет | да |
+| Трекер по HTTP (`GET /announce`, `GET /scrape`, `GET /ann?`) | нет | нет | да |
 | Шифрованный MSE/PE, трекер по HTTPS | нет | нет | только через память (ниже) |
 
 Правило sing-box для uTP широкое: первую датаграмму рукопожатия WireGuard (`01 00 00 00`) оно тоже зовёт

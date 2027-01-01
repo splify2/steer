@@ -358,6 +358,47 @@ import socket; u=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('0.0.
 check "память сокета: обычная датаграмма с порта торрента — отказ" "-" "$(where "$p")"
 send udp-plain 42100; p2=$p
 check "  а с другого порта — в туннель" "T" "$(where "$p2")"
+# uTP ST_SYN с расширениями на уже отвеченном (established) UDP-потоке — отказ.
+sp=31050
+rm -f "$tmp/est.ready"
+$IT python3 -c "
+import socket
+from pathlib import Path
+u=socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+u.bind(('203.0.113.9', 42200))
+Path('$tmp/est.ready').touch()
+u.settimeout(2)
+try:
+    d, a = u.recvfrom(2048)
+    u.sendto(b'ok', a)
+    u.settimeout(0.8)
+    d2, a2 = u.recvfrom(2048)
+    with open('$tmp/T.log', 'a') as f:
+        f.write('%d %d\n' % (a2[1], len(d2)))
+except Exception:
+    pass
+" >/dev/null 2>&1 & pids="$pids $!"
+i=0
+while [ ! -e "$tmp/est.ready" ] && [ "$i" -lt 40 ]; do i=$((i + 1)); sleep 0.025; done
+est_got="$($IC python3 -c "
+import socket, importlib.util
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('samples', Path('$S'))
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+u=socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.bind(('0.0.0.0', $sp))
+u.settimeout(1)
+u.sendto(b'hi', ('203.0.113.9', 42200))
+try:
+    r, _ = u.recvfrom(64)
+    if r == b'ok': print('est_ok')
+except Exception:
+    pass
+u.sendto(m.utp(4, 2, 0) + bytes([0, 8, 1, 2, 3, 4, 5, 6, 7, 8]), ('203.0.113.9', 42200))
+" 2>/dev/null)"
+check "block: established UDP-поток получил ответ до utp-syn-extbits" "est_ok" "$est_got"
+check "block: utp-syn-extbits на established UDP-потоке — отказ" "-" "$(where "$sp")"
 # Пир: SYN uTP к 42101 — затем TCP к тому же пиру с «шифрованной» нагрузкой (MSE) — отказ; к 42102 — проходит.
 send utp-syn 42101
 send tcp-tls-hello 42101; p3=$p
