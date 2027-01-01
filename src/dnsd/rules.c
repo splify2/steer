@@ -8,8 +8,8 @@
 /* rule matching                                                          */
 /* ---------------------------------------------------------------------- */
 
-static const char *ruleset_key(const void *owner, uint32_t idx) {
-    return ((const struct ruleset *)owner)->rules[idx].pattern;
+static const char *ruleset_key(const void *owner, uint32_t off) {
+    return ((const struct ruleset *)owner)->text + off;
 }
 
 /* Правила каналов сменились — индекс подбора по имени (dch_match_mask, table.c) собрать заново. */
@@ -17,19 +17,22 @@ int g_dch_stale = 1;
 
 void ruleset_free(struct ruleset *rs) {
     g_dch_stale = 1;
-    for (size_t i = 0; i < rs->n; i++) {
-        free(rs->rules[i].pattern);
-        if (rs->rules[i].re_valid)
-            regfree(&rs->rules[i].re);
+    for (size_t i = 0; i < rs->fancy_n; i++) {
+        free(rs->fancy[i].pattern);
+        if (rs->fancy[i].type == RULE_REGEX) regfree(&rs->fancy[i].re);
     }
-    free(rs->rules);
-    sindex_free(&rs->idx);
     free(rs->fancy);
-    rs->rules = NULL;
-    rs->fancy = NULL;
-    rs->fancy_n = rs->fancy_cap = 0;
-    rs->n = 0;
-    rs->cap = 0;
+    free(rs->text);
+    sindex_free(&rs->idx);
+    memset(rs, 0, sizeof(*rs));
+}
+
+const char *ruleset_plain(const struct ruleset *rs, size_t *pos, enum rule_type *type) {
+    if (*pos >= rs->text_n) return NULL;
+    *type = (enum rule_type)rs->text[*pos];
+    const char *pat = rs->text + *pos + 1;
+    *pos += strlen(pat) + 2;
+    return pat;
 }
 
 /* strip \r, comments (#...), surrounding whitespace; returns 0 for a blank
@@ -48,74 +51,79 @@ static int clean_line(char *line) {
     return line[0] != '\0';
 }
 
-int ruleset_add(struct ruleset *rs, const char *raw) {
-    g_dch_stale = 1;
-    if (rs->n == rs->cap) {                 /* число правил набора — память, не константа */
-        size_t newcap = rs->cap ? rs->cap * 2 : 64;
-        struct rule *nr = realloc(rs->rules, newcap * sizeof(*nr));
-        if (!nr) return -1;
-        rs->rules = nr;
-        rs->cap = newcap;
-    }
-    struct rule *r = &rs->rules[rs->n];
-    memset(r, 0, sizeof(*r));
+/* Запись FQDN с завершающей точкой (`foo.org.`) — законная для человека, но имя вопроса
+ * из пакета собирается без неё, и такое правило не совпадало ни с чем: канал молча не
+ * брал домен (I-318). Точка снимается. Если после этого не осталось ни буквы, ни цифры
+ * (`.`, `*.`), правила нет (-1): такая строка и прежде не совпадала ни с чем, и снятая точка
+ * не должна превращать её в «всё». */
+static int trim_dot(char *s) {
+    size_t n = strlen(s), was = n;
+    while (n > 0 && s[n - 1] == '.') s[--n] = '\0';
+    if (n == was) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (isalnum((unsigned char)s[i])) return 0;
+    return -1;
+}
 
-    if (strncmp(raw, "re:", 3) == 0) {
-        r->type = RULE_REGEX;
-        if (regcomp(&r->re, raw + 3, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0)
-            return -1; /* bad pattern: skip this rule, don't crash the daemon */
-        r->re_valid = 1;
-        r->pattern = strdup(raw + 3);
-        if (!r->pattern) { regfree(&r->re); return -1; }
-    } else if (raw[0] == '=') {
-        r->type = RULE_EXACT;
-        r->pattern = strdup(raw + 1);
-        if (!r->pattern) return -1;
-        str_lower(r->pattern);
-    } else if (strchr(raw, '*') || strchr(raw, '?')) {
-        r->type = RULE_WILDCARD;
-        r->pattern = strdup(raw);
-        if (!r->pattern) return -1;
-        str_lower(r->pattern);
-    } else {
-        r->type = RULE_NAMESPACE;
-        r->pattern = strdup(raw);
-        if (!r->pattern) return -1;
-        str_lower(r->pattern);
+static int plain_add(struct ruleset *rs, const char *name, enum rule_type type) {
+    size_t len = strlen(name), need = len + 2;
+    if (need > SIDX_IDX_MASK - 1 - rs->text_n) return -1;   /* смещение не влезет в индекс */
+    if (rs->text_n + need > rs->text_cap) {
+        size_t nc = rs->text_cap ? rs->text_cap : 1024;
+        while (nc < rs->text_n + need) nc *= 2;
+        char *nt = realloc(rs->text, nc);
+        if (!nt) return -1;
+        rs->text = nt;
+        rs->text_cap = nc;
     }
-    /* Запись FQDN с завершающей точкой (`foo.org.`) — законная для человека, но имя вопроса
-     * из пакета собирается без неё, и такое правило не совпадало ни с чем: канал молча не
-     * брал домен (I-318). Точка снимается. Если после этого не осталось ни буквы, ни цифры
-     * (`.`, `*.`), правила нет: такая строка и прежде не совпадала ни с чем, и снятая точка
-     * не должна превращать её в «всё». */
-    if (r->type != RULE_REGEX) {
-        size_t pl = strlen(r->pattern), was = pl;
-        while (pl > 0 && r->pattern[pl - 1] == '.') r->pattern[--pl] = '\0';
-        int named = 0;
-        for (size_t i = 0; i < pl; i++)
-            if (isalnum((unsigned char)r->pattern[i])) { named = 1; break; }
-        if (pl != was && !named) { free(r->pattern); r->pattern = NULL; return -1; }
-    }
-    rs->n++;
-
+    char *pat = rs->text + rs->text_n + 1;
+    pat[-1] = (char)type;
+    memcpy(pat, name, len + 1);
+    str_lower(pat);
+    if (trim_dot(pat) != 0) return -1;
     /* Место в индексе — сразу при добавлении, а не отдельным проходом после загрузки: иначе
      * появилось бы состояние «правила загружены, индекс ещё нет», в котором подбор молча
      * отвечает «не совпало». Такую ошибку не видно вовсе — трафик просто идёт мимо канала. */
-    if (r->type == RULE_EXACT || r->type == RULE_NAMESPACE) {
-        unsigned tag = r->type == RULE_EXACT ? RTAG_EXACT : RTAG_NAMESPACE;
-        if (sindex_put(&rs->idx, rs, ruleset_key, r->pattern, (uint32_t)(rs->n - 1), tag) != 0)
-            return -1;
-    } else {
-        if (rs->fancy_n == rs->fancy_cap) {
-            size_t nc = rs->fancy_cap ? rs->fancy_cap * 2 : 16;
-            uint32_t *nf = realloc(rs->fancy, nc * sizeof(*nf));
-            if (!nf) return -1;
-            rs->fancy = nf;
-            rs->fancy_cap = nc;
-        }
-        rs->fancy[rs->fancy_n++] = (uint32_t)(rs->n - 1);
-    }
+    if (sindex_put(&rs->idx, rs, ruleset_key, pat, (uint32_t)(pat - rs->text),
+                   type == RULE_EXACT ? RTAG_EXACT : RTAG_NAMESPACE) != 0)
+        return -1;
+    rs->text_n += strlen(pat) + 2;
+    rs->n++;
     return 0;
+}
+
+static int fancy_add(struct ruleset *rs, const char *raw, enum rule_type type) {
+    if (rs->fancy_n == rs->fancy_cap) {
+        size_t nc = rs->fancy_cap ? rs->fancy_cap * 2 : 16;
+        struct rule *nf = realloc(rs->fancy, nc * sizeof(*nf));
+        if (!nf) return -1;
+        rs->fancy = nf;
+        rs->fancy_cap = nc;
+    }
+    struct rule *r = &rs->fancy[rs->fancy_n];
+    memset(r, 0, sizeof(*r));
+    r->type = type;
+    r->pattern = strdup(raw);
+    if (!r->pattern) return -1;
+    int bad;
+    if (type == RULE_REGEX) {
+        bad = regcomp(&r->re, raw, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0;
+    } else {
+        str_lower(r->pattern);
+        bad = trim_dot(r->pattern) != 0;
+    }
+    if (bad) { free(r->pattern); return -1; }   /* плохое правило пропускается, демон живёт */
+    rs->fancy_n++;
+    rs->n++;
+    return 0;
+}
+
+int ruleset_add(struct ruleset *rs, const char *raw) {
+    g_dch_stale = 1;
+    if (strncmp(raw, "re:", 3) == 0) return fancy_add(rs, raw + 3, RULE_REGEX);
+    if (raw[0] == '=') return plain_add(rs, raw + 1, RULE_EXACT);
+    if (strpbrk(raw, "*?")) return fancy_add(rs, raw, RULE_WILDCARD);
+    return plain_add(rs, raw, RULE_NAMESPACE);
 }
 
 /* ---- наборы sing-box (.srs) -------------------------------------------------------------
@@ -377,27 +385,9 @@ int load_rules(const char *path, struct ruleset *rs) {
     return load_rules_into(path, rs);
 }
 
-/* namespace match: exact hostname match, or hostname ends with "." + pattern */
-static int match_namespace(const char *pattern, const char *host) {
-    size_t hl = strlen(host), pl = strlen(pattern);
-    if (hl == pl) return strcmp(host, pattern) == 0;
-    if (hl > pl + 1 && host[hl - pl - 1] == '.')
-        return strcmp(host + hl - pl, pattern) == 0;
-    return 0;
-}
-
-static int rule_matches(const struct rule *r, const char *host_lower) {
-    switch (r->type) {
-        case RULE_EXACT:
-            return strcmp(r->pattern, host_lower) == 0;
-        case RULE_NAMESPACE:
-            return match_namespace(r->pattern, host_lower);
-        case RULE_WILDCARD:
-            return fnmatch(r->pattern, host_lower, 0) == 0;
-        case RULE_REGEX:
-            return r->re_valid && regexec(&r->re, host_lower, 0, NULL, 0) == 0;
-    }
-    return 0;
+static int fancy_matches(const struct rule *r, const char *host_lower) {
+    return r->type == RULE_REGEX ? regexec(&r->re, host_lower, 0, NULL, 0) == 0
+                                 : fnmatch(r->pattern, host_lower, 0) == 0;
 }
 
 /* Совпадает ли имя с каким-нибудь правилом набора.
@@ -431,6 +421,6 @@ int ruleset_match(const struct ruleset *rs, const char *host) {
     }
 
     for (size_t i = 0; i < rs->fancy_n; i++)
-        if (rule_matches(&rs->rules[rs->fancy[i]], lower)) return 1;
+        if (fancy_matches(&rs->fancy[i], lower)) return 1;
     return 0;
 }

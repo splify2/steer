@@ -81,12 +81,19 @@ static void check_str(const char *what, const char *want, const char *got) {
 /* На первой сборке с .srs нечем расширить массив раскладок. Соседнее
  * правило из обычного списка не зависит от него. */
 static int fail_plans;
+/* Отказ буфера имён набора (ruleset.text): его первое выделение — 1024 байта с нуля. */
+static int g_text_fail, g_text_fail_hits;
 void *__real_realloc(void *, size_t);
 void *__wrap_realloc(void *ptr, size_t n) {
     if (fail_plans && !ptr &&
         (n == 2 * sizeof(struct srs_plan) || n == 2 * sizeof(int) ||
          n == 2 * sizeof(struct srs_plan *))) {
         fail_plans++;
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (g_text_fail && !ptr && n == 1024) {
+        g_text_fail_hits++;
         errno = ENOMEM;
         return NULL;
     }
@@ -268,11 +275,10 @@ static void check_table_oom_upstream_transaction(void) {
           dch_first(dch_match_mask("x.old.example")) == 0 && !dch_match_mask("new.example") &&
           g_dch[0].up == 1 && !strcmp(g_dup_cfg[0].u.host, "192.0.2.1") &&
           g_dup_cfg[0].u.port == 5301 && g_dup_other == 1 && g_dcache_cfg.entries == 11);
-    g_strdup_fail_hits = 0;
-    g_strdup_fail_for = "new.example";
+    g_text_fail = 1;
     int rc = tabfmt_feed(&feed, frame_b, strlen(frame_b));
-    g_strdup_fail_for = NULL;
-    check("  B: отказ выделения правила действительно произошёл один раз", 1, g_strdup_fail_hits);
+    g_text_fail = 0;
+    check("  B: отказ выделения правила действительно произошёл один раз", 1, g_text_fail_hits);
     check("  B с ENOMEM отклонён как полный кадр", 2, rc);
     check("  после ENOMEM остаются правило и привязки A, не B", 1,
           g_dch_n == 1 && g_dup_cfg_n == 2 && !strcmp(g_dch[0].set, "oldset") &&
@@ -384,11 +390,11 @@ int main(void) {
         struct ruleset rs;
         memset(&rs, 0, sizeof(rs));
         static const char *const raw[] = { "example.com", "=exact.example", "*.wild.example", "re:^a$" };
-        g_strdup_fail = 1;
+        g_strdup_fail = g_text_fail = 1;
         for (size_t i = 0; i < sizeof(raw) / sizeof(*raw); i++)
             check(raw[i], -1, ruleset_add(&rs, raw[i]));
-        g_strdup_fail = 0;
-        check("ruleset_add при отказе strdup: набор пуст", 0, (int)rs.n);
+        g_strdup_fail = g_text_fail = 0;
+        check("ruleset_add при отказе памяти: набор пуст", 0, (int)rs.n);
         ruleset_free(&rs);
     }
     /* Ответы проб ядра заданы явно, без `nft -c`: стенд не должен зависеть от машины. */
@@ -2309,6 +2315,23 @@ int main(void) {
         chm_t allm = dch_match_mask("x.common.big.test");
         for (size_t i = 0; i < 300; i++) if (!chm_has(allm, i)) ok300 = 0;
         check("общий индекс: 300 каналов, имя в каждом — набор из 300", 1, ok300);
+        for (size_t i = 0; i < g_dch_n; i++) ruleset_free(&g_dch[i].rules);
+
+        /* Большой список (реклама): канал подбирается своим индексом, имена в общий не копируются. */
+        dch_zero(3);
+        g_dch_n = 3;
+        for (int i = 0; i < 20000; i++) {
+            char nm[64];
+            snprintf(nm, sizeof nm, i % 7 ? "ad%d.big.test" : "=ad%d.big.test", i);
+            ruleset_add(&g_dch[0].rules, nm);
+        }
+        ruleset_add(&g_dch[1].rules, "ad5.big.test");
+        ruleset_add(&g_dch[2].rules, "small.test");
+        int okbig = dch_match_mask("x.ad5.big.test") == chm2(0, 1) && dch_match_mask("AD19999.big.test") == chm_one(0) &&
+                    dch_match_mask("ad7.big.test") == chm_one(0) && !dch_match_mask("x.ad7.big.test") &&
+                    dch_match_mask("small.test") == chm_one(2) && !dch_match_mask("ad20000.big.test");
+        check("общий индекс: большой список рядом с обычными", 1, okbig);
+        check("память: на имя не больше байта типа, нуля и запаса буфера", 1, g_dch[0].rules.text_cap <= 2 * g_dch[0].rules.text_n);
         for (size_t i = 0; i < g_dch_n; i++) ruleset_free(&g_dch[i].rules);
     }
 

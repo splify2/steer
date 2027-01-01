@@ -167,12 +167,15 @@ chm_t chm_upto(chm_t m, size_t n) {
  * поисков, сколько меток, — и получает набор каналов сразу, независимо от их числа.
  *
  * Не в индекс идут каналы, правила которых по суффиксу не найти: шаблоны и регулярные выражения
- * (fancy) и части с исключениями. Их единицы; они проверяются прежним dch_matches. Результат
+ * (fancy) и части с исключениями. Их единицы; они проверяются прежним dch_matches. Так же — каналы
+ * с большим списком (DIX_BIG): у списка уже есть свой индекс, и ещё одна запись на каждое из сотен
+ * тысяч имён рекламы стоила бы вдвое больше памяти ради одного поиска на запрос. Результат
  * тот же, что у прохода по всем каналам: набор всех, кому имя принадлежит.
  *
  * Индекс строится лениво, при первом подборе после любой смены правил: ruleset_add и ruleset_free
  * ставят g_dch_stale (rules.c), число каналов сверяется само. Ключи — указатели на шаблоны в
  * правилах каналов, не копии: правила живут до следующей смены, которая и сбросит индекс. */
+#define DIX_BIG 8192     /* правил в канале: с этого числа канал подбирается своим индексом */
 struct dix_ent { const char *pat; chm_t ns, ex; };
 static struct {
     struct sindex ix;
@@ -195,10 +198,10 @@ static void dix_reset(void) {
 }
 
 static int dix_add(const struct ruleset *rs, size_t ch, chm_t one) {
-    for (size_t k = 0; k < rs->n; k++) {
-        const struct rule *r = &rs->rules[k];
-        if (r->type != RULE_EXACT && r->type != RULE_NAMESPACE) continue;
-        uint32_t hit = sindex_get(&g_dix.ix, g_dix.e, dix_key, r->pattern);
+    enum rule_type type;
+    size_t pos = 0;
+    for (const char *pat; (pat = ruleset_plain(rs, &pos, &type)); ) {
+        uint32_t hit = sindex_get(&g_dix.ix, g_dix.e, dix_key, pat);
         struct dix_ent *en;
         if (hit) {
             en = &g_dix.e[(hit & SIDX_IDX_MASK) - 1];
@@ -211,12 +214,12 @@ static int dix_add(const struct ruleset *rs, size_t ch, chm_t one) {
                 g_dix.cap = nc;
             }
             en = &g_dix.e[g_dix.n];
-            en->pat = r->pattern;
+            en->pat = pat;
             en->ns = en->ex = 0;
-            if (sindex_put(&g_dix.ix, g_dix.e, dix_key, r->pattern, (uint32_t)g_dix.n, 1) != 0) return -1;
+            if (sindex_put(&g_dix.ix, g_dix.e, dix_key, pat, (uint32_t)g_dix.n, 1) != 0) return -1;
             g_dix.n++;
         }
-        chm_t *m = r->type == RULE_EXACT ? &en->ex : &en->ns;
+        chm_t *m = type == RULE_EXACT ? &en->ex : &en->ns;
         if (!chm_has(*m, ch)) *m = chm_or(*m, one);
     }
     return 0;
@@ -226,9 +229,13 @@ static int dix_build(void) {
     dix_reset();
     for (size_t i = 0; i < g_dch_n; i++) {
         const struct dchan *d = &g_dch[i];
+        size_t n = d->rules.n;
         int slow = d->rules.fancy_n > 0;
-        for (size_t p = 0; p < d->parts_n && !slow; p++)
+        for (size_t p = 0; p < d->parts_n && !slow; p++) {
             slow = d->parts[p].has_excl || d->parts[p].rules.fancy_n > 0;
+            n += d->parts[p].rules.n;
+        }
+        if (n >= DIX_BIG) slow = 1;
         if (slow) {
             size_t *ns = realloc(g_dix.slow, (g_dix.slow_n + 1) * sizeof(*ns));
             if (!ns) goto fail;

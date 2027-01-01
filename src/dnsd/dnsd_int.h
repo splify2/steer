@@ -166,11 +166,11 @@ struct answer_ip6 {
 
 enum rule_type { RULE_EXACT, RULE_NAMESPACE, RULE_WILDCARD, RULE_REGEX };
 
+/* Шаблон или регулярное выражение. Точных и доменных правил здесь нет: они лежат в ruleset.text. */
 struct rule {
     enum rule_type type;
-    char *pattern;   /* lowercased source pattern, kept for EXACT/NAMESPACE/WILDCARD */
-    regex_t re;      /* compiled only when type == RULE_REGEX */
-    int re_valid;
+    char *pattern;   /* в нижнем регистре; у RULE_REGEX — исходный текст */
+    regex_t re;      /* только у RULE_REGEX */
 };
 
 /* Метки типа в индексе: одно и то же имя может быть задано и точным правилом, и доменным. */
@@ -190,19 +190,24 @@ chm_t chm_andn(chm_t a, chm_t b);               /* a без каналов b */
 chm_t chm_upto(chm_t m, size_t n);              /* только каналы с номером < n */
 int chm_has(chm_t m, size_t ch);
 
+/* ПАМЯТЬ НА ПРАВИЛО. Списки рекламы — сотни тысяч имён, и запись на каждое (тип, указатель, место под
+ * regex_t, отдельный кусок кучи под строку) стоила 120 байт при двадцати байтах самого имени: 242
+ * тысячи имён занимали 40 МБ. Поэтому имена лежат подряд в одном буфере, каждое — байт типа,
+ * строка, нуль; отдельной записи у правила нет, а индекс хранит смещение строки в буфере. */
 struct ruleset {
-    struct rule *rules;
-    size_t n;
-    size_t cap;
+    size_t n;                   /* всего правил */
+    char *text;                 /* точные и доменные: [тип][имя в нижнем регистре]\0 … */
+    size_t text_n, text_cap;
     /* Точные и доменные правила — через индекс: их тысячи, и перебирать их на каждый запрос
      * незачем, имя проверяется по своим суффиксам (см. ruleset_match). */
     struct sindex idx;
-    /* Шаблоны и регулярные выражения перебираются как раньше: по суффиксу их не найти, а
-     * бывает их единицы на список. Отдельный массив номеров — чтобы перебор не шёл по всем
-     * правилам ради этих единиц. */
-    uint32_t *fancy;
+    /* Шаблоны и регулярные выражения перебираются: по суффиксу их не найти, а бывает их единицы
+     * на список. */
+    struct rule *fancy;
     size_t fancy_n, fancy_cap;
 };
+/* Обход точных и доменных правил: for (pos = 0; (pat = ruleset_plain(rs, &pos, &type)); ). */
+const char *ruleset_plain(const struct ruleset *rs, size_t *pos, enum rule_type *type);
 
 /* Адрес сервера наверху в режиме origdst — IPv4 или IPv6 (см. g_origdst). Объединение, а не
  * sockaddr_storage: слотов MAX_PENDING, и 128 байт на слот ради 28 нужных незачем. */
