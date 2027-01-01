@@ -39,13 +39,23 @@ static size_t g_rx_n, g_rx_off, g_rx_chunk = 4096;
 
 time_t stack_now_s(void) { return time(NULL); }
 static int probe_window;
+static int g_opens_n, g_answer_at, g_open_fail;
+static const char *g_answer = "HTTP";
 const char *transport_strerror(int rc) { (void)rc; return "?"; }
 int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg) {
     (void)o; (void)pc; (void)ready; (void)arg;
     abort();
 }
 int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
-    (void)n; (void)timeout_s; t->link.fd = 99; return 0;
+    (void)n; (void)timeout_s; t->link.fd = 99;
+    g_opens_n++;
+    if (g_open_fail) return TR_EIO;
+    if (g_answer_at && g_opens_n == g_answer_at) { /* ответит только эта связь */
+        g_tx_n = g_rx_off = 0;
+        g_rx = (const unsigned char *)g_answer;
+        g_rx_n = strlen(g_answer);
+    }
+    return 0;
 }
 int transport_write(struct transport *t, const unsigned char *d, size_t n) {
     (void)t;
@@ -1364,6 +1374,33 @@ static void test_probe(void) {
     g_rx_n = g_rx_off = g_tx_n = 0;
     check("проба: EOF без ответа", 1, px_probe(&node, 1, why, sizeof why, NULL, &ttfb) != 0);
     check("проба: нет данных — нет TTFB", -1, ttfb);
+    g_opens_n = 0; g_answer_at = 2; g_rx_n = g_rx_off = g_tx_n = 0;
+    check("проба: первая цель молчит, вторая ответила — узел жив", 0,
+          px_probe(&node, 1, why, sizeof why, &hs, &ttfb));
+    static const unsigned char second[] = { 1, 216, 239, 32, 21, 0, 80 };
+    check("проба: вторая связь — к 216.239.32.21:80 за generate_204", 1,
+          g_opens_n == 2 && ttfb >= 0 && !memcmp(g_tx, second, sizeof second) &&
+          !memcmp(g_tx + 7, "GET /generate_204 ", 18));
+    g_opens_n = 0; g_answer_at = 1; g_rx_n = g_rx_off = g_tx_n = 0;
+    check("проба: первая цель ответила — второй связи нет", 1,
+          px_probe(&node, 1, why, sizeof why, NULL, NULL) == 0 && g_opens_n == 1);
+    g_opens_n = 0; g_answer_at = 0; g_rx_n = g_rx_off = g_tx_n = 0;
+    check("проба: молчат обе цели — отказ после двух связей", 1,
+          px_probe(&node, 1, why, sizeof why, NULL, NULL) != 0 && g_opens_n == 2);
+    g_opens_n = 0; g_open_fail = 1;
+    check("проба: узел недоступен — вторую цель не пробуем", 1,
+          px_probe(&node, 1, why, sizeof why, NULL, NULL) != 0 && g_opens_n == 1);
+    g_open_fail = 0;
+    /* http называет цель при подключении: отказ в ней — тоже не отказ узла. */
+    struct px_node web = { .proto = PX_HTTP };
+    static const char denied[] = "HTTP/1.1 403 Forbidden\r\n\r\n";
+    g_opens_n = 0; g_answer_at = 2; g_answer = "HTTP/1.1 200 OK\r\n\r\nHTTP";
+    g_rx = (const unsigned char *)denied; g_rx_n = strlen(denied); g_rx_off = g_tx_n = 0;
+    check("проба http: в первой цели отказано, вторая ответила — узел жив", 0,
+          px_probe(&web, 1, why, sizeof why, NULL, NULL));
+    check("проба http: вторая связь просит 216.239.32.21:80", 1,
+          g_opens_n == 2 && !memcmp(g_tx, "CONNECT 216.239.32.21:80 ", 25));
+    g_answer_at = 0; g_answer = "HTTP"; g_rx_n = g_rx_off = g_tx_n = 0;
     g_tx_n = 0;
 }
 
