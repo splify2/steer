@@ -8,10 +8,14 @@
         ct mark and 0x80000000 == 0 ct mark set ct mark or 0x80000000
         meta l4proto tcp tcp doff vmap { 5 : goto torrent_block_tcp5, 6 : goto torrent_block_tcp6, 7 : goto torrent_block_tcp7, 8 : goto torrent_block_tcp8, 9 : goto torrent_block_tcp9, 10 : goto torrent_block_tcp10, 11 : goto torrent_block_tcp11, 12 : goto torrent_block_tcp12, 13 : goto torrent_block_tcp13, 14 : goto torrent_block_tcp14, 15 : goto torrent_block_tcp15 }
         meta l4proto udp udp length 28 @th,64,16 0x4100 @th,128,32 0x00000000 goto torrent_block_peer
+        meta l4proto udp udp length >= 34 @th,64,16 0x4101 @th,128,32 0x00000000 @th,224,8 <= 0x02 @th,232,8 { 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20 } goto torrent_block_peer
+        meta l4proto udp udp length >= 38 @th,64,16 0x4102 @th,128,32 0x00000000 @th,224,8 <= 0x02 @th,232,8 0x08 goto torrent_block_peer
         meta l4proto udp ct state new udp dport != 53 udp length >= 28 @th,64,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @th,96,32 != 0x2112a442 @th,72,8 0x00 goto torrent_block_peer
         meta l4proto udp ct state new udp dport != 53 udp length >= 30 @th,64,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @th,96,32 != 0x2112a442 @th,72,8 != 0x00 @th,224,8 <= 0x04 goto torrent_block_peer
         meta l4proto udp udp length >= 24 @th,64,64 0x0000041727101980 @th,128,32 0x00000000 goto torrent_block_peer
         meta l4proto udp @th,64,96 { 0x64313a6164323a696432303a, 0x64313a7264323a696432303a } goto torrent_block_learn
+        meta l4proto udp udp length >= 52 @th,64,56 0x64323a6970363a @th,168,88 0x313a7264323a696432303a goto torrent_block_learn
+        meta l4proto udp udp length >= 65 @th,64,64 0x64323a697031383a @th,272,88 0x313a7264323a696432303a goto torrent_block_learn
     }
     chain torrent_block_peer {
         meta nfproto ipv4 th dport >= 1024 add @torrent_peer { ip saddr . ip daddr . th dport }
@@ -31,6 +35,7 @@
     chain torrent_block_tcp8 {
         @th,256,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
         @th,256,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,256,72 0x474554202f616e6e3f goto torrent_block_peer
         @th,256,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail8
     }
     chain torrent_block_tail8 {

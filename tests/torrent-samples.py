@@ -51,6 +51,10 @@ SB_TRACKER = [H("00000417271019800000000078e90560"), H("000004172710198000000000
 BT_HS = b"\x13BitTorrent protocol" + bytes(8) + bytes(range(20)) + b"-qB4650-" + bytes(12)
 DNS_4100 = bytes([0x41, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                   0x01, ord('a'), 0x02, ord('c'), ord('o'), 0x00, 0x00, 0x01, 0x00, 0x01])
+DNS_4101 = (bytes([0x41, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07]) +
+            b"1234567" + bytes([0x02]) + b"co" + bytes([0x02]) + b"uk" + bytes([0x00, 0x00, 0x01, 0x00, 0x01]))
+DNS_4102 = (bytes([0x41, 0x02, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07]) +
+            b"1234567" + bytes([0x02]) + b"co" + bytes([0x02]) + b"uk" + bytes([0x00, 0x00, 0x01, 0x00, 0x01]))
 DNS_PLAIN = H("123401000001000000000000076578616d706c6503636f6d0000010001")
 QUIC_INITIAL = H("c300000001088394c8f03e5157080000449e") + bytes(1180)
 STUN_BIND = H("000100002112a442") + bytes(range(12))
@@ -70,11 +74,15 @@ SAMPLES = [
     ("tcp-bt-wrong", "tcp", H("13426974546f7272656e75"), None),            # sing-box TestSniffNotBittorrent
     ("tcp-http-announce", "tcp", ANNOUNCE, None),
     ("tcp-http-scrape", "tcp", SCRAPE, None),
+    ("tcp-http-ann", "tcp", b"GET /ann?magnet=1 HTTP/1.1\r\nHost: t.example\r\n\r\n", None),
+    ("tcp-http-annual", "tcp", b"GET /annual HTTP/1.1\r\nHost: example.com\r\n\r\n", None),
     ("tcp-http-get", "tcp", HTTP_GET, None),
     ("tcp-tls-hello", "tcp", TLS_HELLO, None),
     ("utp-syn", "udp", utp(4, 0, 0), None),
     ("utp-syn-sack", "udp", utp(4, 1, 0) + bytes([0, 4, 0xff, 0, 0xff, 0]), None),
+    ("utp-syn-sack-53", "udp", utp(4, 1, 0) + bytes([0, 4, 0xff, 0, 0xff, 0]), 53),
     ("utp-syn-extbits", "udp", utp(4, 2, 0) + bytes([0, 8, 1, 2, 3, 4, 5, 6, 7, 8]), None),
+    ("utp-syn-extbits-53", "udp", utp(4, 2, 0) + bytes([0, 8, 1, 2, 3, 4, 5, 6, 7, 8]), 53),
     ("utp-syn-extbits-badlen", "udp", utp(4, 2, 0) + bytes([0, 4, 1, 2, 3, 4]), None),
     ("utp-syn-tsdiff", "udp", utp(4, 0, 0x1234), None),
     ("utp-syn-trailing", "udp", utp(4, 0, 0, ord('x')), None),
@@ -97,7 +105,11 @@ SAMPLES = [
     ("sb-tracker-3", "udp", SB_TRACKER[2], None),
     ("dht-ping", "udp", DHT_PING, None),
     ("dht-response", "udp", DHT_RESP, None),
+    ("dht-resp-bep42", "udp", b"d2:ip6:\x01\x02\x03\x04\x1a\xe11:rd2:id20:mnopqrstuvwxyz123456e1:t2:aa1:y1:re", None),
+    ("dht-resp-bep42-v6", "udp", b"d2:ip18:" + bytes(18) + b"1:rd2:id20:mnopqrstuvwxyz123456e1:t2:aa1:y1:re", None),
     ("dns-txid-4100", "udp", DNS_4100, 53),
+    ("dns-txid-4101", "udp", DNS_4101, 53),
+    ("dns-txid-4102", "udp", DNS_4102, 53),
     ("dns-plain", "udp", DNS_PLAIN, 53),
     ("quic-initial", "udp", QUIC_INITIAL, 443),
     ("stun-binding", "udp", STUN_BIND, 3478),
@@ -225,6 +237,10 @@ def sb_udp(b):
 def steer_udp(b, dport):
     if len(b) == 20 and b[0] == 0x41 and b[1] == 0 and b[8:12] == bytes(4):
         return True
+    if len(b) >= 26 and b[:2] == b"\x41\x01" and b[8:12] == bytes(4) and b[20] <= 2 and b[21] in (4, 8, 12, 16, 20, 24, 28, 32):
+        return True
+    if len(b) >= 30 and b[:2] == b"\x41\x02" and b[8:12] == bytes(4) and b[20] <= 2 and b[21] == 8:
+        return True
     if dport != 53 and len(b) >= 20 and b[0] in (0x01, 0x11, 0x21, 0x31, 0x41) and b[4:8] != H("2112a442"):
         if b[1] == 0:
             return True
@@ -232,12 +248,18 @@ def steer_udp(b, dport):
             return True
     if len(b) >= 16 and b[:12] == H("000004172710198000000000"):
         return True
-    return b[:12] in (b"d1:ad2:id20:", b"d1:rd2:id20:")
+    if b[:12] in (b"d1:ad2:id20:", b"d1:rd2:id20:"):
+        return True
+    if len(b) >= 44 and b[:7] == b"d2:ip6:" and b[13:24] == b"1:rd2:id20:":
+        return True
+    if len(b) >= 57 and b[:8] == b"d2:ip18:" and b[26:37] == b"1:rd2:id20:":
+        return True
+    return False
 
 
 def steer_tcp(b):
     return (len(b) >= 16 and BT_HS[:20].startswith(b[:20])) or \
-        b.startswith((b"GET /announce", b"GET /scrape"))
+        b.startswith((b"GET /announce", b"GET /scrape", b"GET /ann?"))
 
 
 def verdicts(name, proto, pl, dport):
@@ -269,8 +291,8 @@ def ref():
         if steer_tcp(parts[0]) != expected or any(steer_tcp(p) for p in parts[1:]):
             print("REF-FAIL steer %s" % name)
             bad = 1
-    for name in ("tcp-bt-incomplete", "tcp-bt-wrong", "tcp-http-get", "tcp-tls-hello",
-                 "dns-txid-4100", "dns-plain", "quic-initial", "stun-binding", "stun-response",
+    for name in ("tcp-bt-incomplete", "tcp-bt-wrong", "tcp-http-get", "tcp-http-annual", "tcp-tls-hello",
+                 "dns-txid-4100", "dns-txid-4101", "dns-txid-4102", "dns-plain", "quic-initial", "stun-binding", "stun-response",
                  "udp-plain", "utp-wrong-version", "utp-type5", "utp-short", "sb-not-utp"):
         row = next(s for s in SAMPLES if s[0] == name)
         if verdicts(*row)[2]:
